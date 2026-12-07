@@ -91,7 +91,7 @@ def main() -> None:
         meta.update(size=[ny, nx], days=a.days, seed=a.seed)
     else:
         fullrun = gee(fx, a.project, a.shapefile, a.start, a.end, a.crs)
-        meta.update(project=a.project, shapefile=a.shapefile, start=a.start, end=a.end)
+        meta.update(shapefile=Path(a.shapefile).name, start=a.start, end=a.end)  # never the EE project id
         dst = BENCH / "golden" / a.name / "fullrun_nearest_old"
         dst.mkdir(parents=True, exist_ok=True)
         shutil.move(str(fullrun), dst / "out.zarr")

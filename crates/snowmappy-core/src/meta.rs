@@ -1,0 +1,188 @@
+//! Output metadata (checked by bench/check_metadata.py).
+
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::kernels::{ELEVATION_THRESHOLD_M, INVALID_CLASSES, Method, Spatial};
+use crate::store::Layout;
+use crate::time;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const URL: &str = "https://github.com/haytamelyo/SnowMapPy";
+
+// Attribution and data licence: provisional, taken from pyproject.toml.
+// The author list, emails, ORCIDs, institutions and the data licence are still to be confirmed.
+const CREATOR_NAME: &str = "Haytam Elyoussfi, Hatim Bechri, Mostafa Bousbaa";
+const CREATOR_EMAIL: &str = "haytam.elyoussfi@um6p.ma, hatim.bechri@uqtr.ca, mostafa.bousbaa@um6p.ma";
+const INSTITUTION: &str = "Mohammed VI Polytechnic University (UM6P); Université du Québec à Trois-Rivières (UQTR)";
+const DATA_LICENSE: &str = "CC-BY-4.0";
+
+const WGS84_WKT: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AXIS["Latitude",NORTH],AXIS["Longitude",EAST],AUTHORITY["EPSG","4326"]]"#;
+
+impl Method {
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Nearest => "nearest",
+            Method::Linear => "linear",
+            Method::Cubic => "cubic",
+        }
+    }
+}
+
+impl Spatial {
+    pub fn name(self) -> &'static str {
+        match self {
+            Spatial::ElevationMean => "elevation_mean",
+            Spatial::NeighborBased => "neighbor_based",
+            Spatial::None => "none",
+        }
+    }
+}
+
+pub struct Run<'a> {
+    pub method: Method,
+    pub spatial: Spatial,
+    pub aqua: bool,
+    pub crs: &'a str,
+    pub roi_name: &'a str,
+    /// The command or API call, for `history`. Must not contain credentials or a project id.
+    pub command: &'a str,
+    pub dtype: &'a str,
+    pub layout: Layout,
+    pub lat: &'a [f64],
+    pub lon: &'a [f64],
+    /// Pixels outside the ROI, row-major.
+    pub outside: &'a [bool],
+    /// Output days, epoch seconds.
+    pub times: &'a [i64],
+}
+
+fn obj(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => unreachable!(),
+    }
+}
+
+/// Cell size and outer edges (min, max) of a regularly spaced coordinate.
+fn extent(c: &[f64]) -> (f64, f64, f64) {
+    let step = if c.len() > 1 { (c[c.len() - 1] - c[0]) / (c.len() - 1) as f64 } else { 0.0 };
+    let (a, b) = (c[0] - step / 2.0, c[c.len() - 1] + step / 2.0);
+    (step, a.min(b), a.max(b))
+}
+
+fn uuid4() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // RandomState is seeded from the OS; enough for a dataset identifier without an RNG crate.
+    let r = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let (a, b) = (r(), r());
+    format!("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}", a >> 32, a >> 16 & 0xffff, a & 0xfff, b >> 48 & 0x3fff | 0x8000, b & 0xffff_ffff_ffff)
+}
+
+pub fn variable() -> Map<String, Value> {
+    obj(json!({
+        "long_name": "Gap-filled MODIS NDSI snow cover",
+        "units": "1",
+        "valid_range": [0.0, 100.0],
+        "grid_mapping": "spatial_ref",
+        "coordinates": "spatial_ref",
+        "coverage_content_type": "physicalMeasurement",
+        "comment": "NDSI x 100, MOD10A1/MYD10A1 NDSI_Snow_Cover convention: 0-100. Not a snow cover fraction.",
+    }))
+}
+
+pub fn counter(long_name: &str) -> Map<String, Value> {
+    obj(json!({"long_name": long_name, "units": "1", "coverage_content_type": "auxiliaryInformation"}))
+}
+
+/// Attributes of the y, x, time and grid-mapping variables.
+pub fn coords(crs: &str, lat: &[f64], lon: &[f64]) -> crate::Res<[Map<String, Value>; 4]> {
+    if crs != "EPSG:4326" {
+        return Err(format!("CRS {crs}: only EPSG:4326 is implemented so far").into());
+    }
+    let ((dy, y0, y1), (dx, x0, _)) = (extent(lat), extent(lon));
+    let top = if dy < 0.0 { y1 } else { y0 };
+    Ok([
+        obj(json!({"standard_name": "latitude", "long_name": "latitude", "units": "degrees_north", "axis": "Y"})),
+        obj(json!({"standard_name": "longitude", "long_name": "longitude", "units": "degrees_east", "axis": "X"})),
+        obj(json!({"standard_name": "time", "long_name": "time", "axis": "T"})),
+        obj(json!({
+            "grid_mapping_name": "latitude_longitude", "crs_wkt": WGS84_WKT, "spatial_ref": WGS84_WKT,
+            "semi_major_axis": 6378137.0, "semi_minor_axis": 6356752.314245179, "inverse_flattening": 298.257223563,
+            "reference_ellipsoid_name": "WGS 84", "longitude_of_prime_meridian": 0.0, "prime_meridian_name": "Greenwich",
+            "geographic_crs_name": "WGS 84", "horizontal_datum_name": "World Geodetic System 1984",
+            "GeoTransform": format!("{x0} {dx} 0.0 {top} 0.0 {dy}"),
+        })),
+    ])
+}
+
+pub fn global(r: &Run) -> Map<String, Value> {
+    let ((dy, lat0, lat1), (dx, lon0, lon1)) = (extent(r.lat), extent(r.lon));
+    let now = time::iso_datetime(time::now());
+    let (first, last) = (r.times[0], r.times[r.times.len() - 1]);
+    let mut roi = Sha256::new();
+    roi.update((r.lat.len() as u64).to_le_bytes());
+    roi.update((r.lon.len() as u64).to_le_bytes());
+    roi.update(r.outside.iter().map(|&o| !o as u8).collect::<Vec<_>>());
+    let roi_sha256: String = roi.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let (sensors, source) = if r.aqua {
+        ("MODIS Terra (MOD10A1) and Aqua (MYD10A1)", "MODIS/061/MOD10A1, MODIS/061/MYD10A1 and USGS/SRTMGL1_003 via Google Earth Engine")
+    } else {
+        ("MODIS Terra (MOD10A1) only (no Aqua data for this period)", "MODIS/061/MOD10A1 and USGS/SRTMGL1_003 via Google Earth Engine")
+    };
+    let config = json!({
+        "interpolation_method": r.method.name(), "spatial_correction_method": r.spatial.name(),
+        "output_dtype": r.dtype, "crs": r.crs, "roi_name": r.roi_name,
+        "start_date": time::iso_date(first - 3 * time::DAY), "end_date": time::iso_date(last + 2 * time::DAY),
+        "chunk_shape": r.layout.chunk, "shard_chunks": r.layout.shard, "zstd_level": r.layout.zstd_level,
+    });
+    obj(json!({
+        "Conventions": "CF-1.13, ACDD-1.3",
+        "title": format!("SnowMapPy gap-filled daily MODIS NDSI snow cover: {}", r.roi_name),
+        "summary": format!("Daily gap-filled NDSI snow cover (NDSI x 100) from {sensors}, produced by SnowMapPy: \
+            Terra/Aqua merge, elevation-based spatial snow correction and temporal interpolation in a 6-day moving \
+            window (3 days before, the current day, 2 days after)."),
+        "keywords": "EARTH SCIENCE > CRYOSPHERE > SNOW/ICE > SNOW COVER, EARTH SCIENCE > TERRESTRIAL HYDROSPHERE > SNOW/ICE > SNOW COVER, MODIS, NDSI, gap-filling",
+        "keywords_vocabulary": "GCMD Science Keywords",
+        "id": uuid4(),
+        "product_version": VERSION,
+        "processing_level": "L3 gap-filled",
+        "source": source,
+        "platform": if r.aqua { "Terra, Aqua" } else { "Terra" },
+        "platform_vocabulary": "GCMD Platform Keywords",
+        "instrument": "MODIS",
+        "instrument_vocabulary": "GCMD Instrument Keywords",
+        "history": format!("{now} SnowMapPy {VERSION}: {}", r.command),
+        "date_created": now,
+        "creator_name": CREATOR_NAME,
+        "creator_email": CREATOR_EMAIL,
+        "creator_url": URL,
+        "creator_type": "group",
+        "institution": INSTITUTION,
+        "acknowledgment": "MODIS snow cover data (MOD10A1, MYD10A1, Collection 6.1) are distributed by the NASA National Snow and Ice Data Center Distributed Active Archive Center (NSIDC DAAC); SRTM elevation by NASA/USGS. Data were accessed through Google Earth Engine.",
+        "references": format!("EGU25-20632, https://doi.org/10.5194/egusphere-egu25-20632; MOD10A1 C6.1, https://doi.org/10.5067/MODIS/MOD10A1.061; MYD10A1 C6.1, https://doi.org/10.5067/MODIS/MYD10A1.061; SRTMGL1, https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003; software, {URL}"),
+        "license": DATA_LICENSE,
+        "geospatial_bounds": format!("POLYGON (({lat0} {lon0}, {lat0} {lon1}, {lat1} {lon1}, {lat1} {lon0}, {lat0} {lon0}))"),
+        "geospatial_bounds_crs": "EPSG:4326",
+        "geospatial_lat_min": lat0, "geospatial_lat_max": lat1, "geospatial_lat_units": "degrees_north",
+        "geospatial_lon_min": lon0, "geospatial_lon_max": lon1, "geospatial_lon_units": "degrees_east",
+        "geospatial_lat_resolution": dy.abs(), "geospatial_lon_resolution": dx.abs(),
+        "time_coverage_start": time::iso_datetime(first),
+        "time_coverage_end": time::iso_datetime(last),
+        "time_coverage_duration": format!("P{}D", r.times.len()),
+        "time_coverage_resolution": "P1D",
+        "snowmappy_version": VERSION,
+        "snowmappy_interpolation_method": r.method.name(),
+        "snowmappy_spatial_correction_method": r.spatial.name(),
+        "snowmappy_window_days_before": 3,
+        "snowmappy_window_days_after": 2,
+        "snowmappy_elevation_threshold_m": ELEVATION_THRESHOLD_M,
+        "snowmappy_invalid_class_values": INVALID_CLASSES.map(|c| c as i64),
+        "snowmappy_invalid_class_meanings": "missing_data no_decision night inland_water ocean cloud detector_saturated",
+        "snowmappy_merge_rule": "terra_first_aqua_fills_gaps",
+        "snowmappy_aqua_available": r.aqua,
+        "snowmappy_roi_name": r.roi_name,
+        "snowmappy_roi_sha256": roi_sha256,
+        "snowmappy_config": config.to_string(),
+    }))
+}
