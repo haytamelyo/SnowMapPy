@@ -8,7 +8,8 @@ folder per run. Example (Linux/macOS; on Windows use .venv-ref\\Scripts\\python)
       --new "target/release/snowmappy-core run --from-fixture {fixture} --out {out}" --repeat 3
 
 Reports wall time, peak RSS (whole process tree), output size and file count, and the parity
-verdict from compare_outputs.py. Results go to bench/results/<timestamp>.json.
+verdict (values from compare_outputs.py; for the new
+implementation also metadata from check_metadata.py). Results go to bench/results/<timestamp>.json.
 """
 import argparse
 import json
@@ -60,7 +61,7 @@ def disk_usage(path: Path) -> tuple[int, int]:
     return sum(f.stat().st_size for f in files), len(files)
 
 
-def bench(label: str, cmd: str, fixture: Path, golden: Path | None, repeat: int) -> dict:
+def bench(label: str, cmd: str, fixture: Path, golden: Path | None, repeat: int, rename: dict) -> dict:
     walls, peaks, verdicts = [], [], []
     size = nfiles = None
     for _ in range(repeat):
@@ -71,7 +72,12 @@ def bench(label: str, cmd: str, fixture: Path, golden: Path | None, repeat: int)
             peaks.append(pk)
             size, nfiles = disk_usage(out)
             if golden:
-                verdicts.append(compare(golden, out))
+                problems = compare(golden, out, rename)
+                if label == "new":  # the new implementation must also pass the metadata judge
+                    from check_metadata import check, read
+                    for z in out.glob("*.zarr"):
+                        problems += [f"metadata: {m}" for m in check(*read(z))]
+                verdicts.append(problems)
         finally:
             shutil.rmtree(out, ignore_errors=True)
     return {
@@ -91,9 +97,12 @@ def main() -> None:
     ap.add_argument("--ref", help="reference command")
     ap.add_argument("--new", help="new implementation command")
     ap.add_argument("--repeat", type=int, default=3)
+    ap.add_argument("--rename", action="append", default=[], metavar="OLD=NEW",
+                    help="golden -> new array/dim names, passed to compare_outputs (e.g. lat=y)")
     a = ap.parse_args()
+    rename = dict(r.split("=", 1) for r in a.rename)
 
-    rows = [bench(lbl, cmd, a.fixture, a.golden, a.repeat)
+    rows = [bench(lbl, cmd, a.fixture, a.golden, a.repeat, rename)
             for lbl, cmd in (("ref", a.ref), ("new", a.new)) if cmd]
     if not rows:
         sys.exit("give --ref and/or --new")

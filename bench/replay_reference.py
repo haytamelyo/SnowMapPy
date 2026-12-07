@@ -1,6 +1,6 @@
 """Run the REFERENCE algorithm on cached fixture inputs (no Earth Engine).
 
-Run inside the reference venv. This is the baseline for both parity and timing.
+Run inside the reference venv (haytamelyo/SnowMapPy @ 5e13e83). This is the baseline for both parity and timing.
 
   python bench/replay_reference.py bench/fixtures/<name> <out_dir> [--method nearest] [--spatial old]
 """

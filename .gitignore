@@ -155,3 +155,9 @@ service_account*.json
 # md files (only for developpers, not for users)
 # =============================================================================
 DEVELOPMENT.md
+# Benchmark data and reference venv (large, machine-specific)
+bench/fixtures/
+bench/golden/
+bench/results/
+.venv-ref/
+.reference-src/
