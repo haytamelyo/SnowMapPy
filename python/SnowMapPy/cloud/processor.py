@@ -1,0 +1,559 @@
+"""
+MODIS Cloud Processing Pipeline
+================================
+
+Process MODIS snow cover data from Google Earth Engine.
+
+The two entry points, `process_modis_ndsi_cloud` and `modis_time_series_cloud`, keep the
+signatures of the published version and run on the compiled core (`SnowMapPy._core`):
+
+    - 6-day moving window: 3 days before + current day + 2 days after
+    - Terra/Aqua fusion with quality control
+    - Elevation-based snow correction
+    - Temporal interpolation
+
+Each input day is read, masked and merged once; memory holds a few days around the current
+one, and the output is written while the computation runs. Values are identical, bit for
+bit, to those of the published version (haytamelyo/SnowMapPy @ 5e13e83).
+
+Authors: Haytam Elyoussfi, Hatim Bechri
+"""
+
+import atexit
+import os
+import shutil
+import tempfile
+from typing import Literal, Optional, Tuple
+
+import numpy as np
+import xarray as xr
+
+from .. import _core
+from ..core.console import (
+    print_section, print_success, print_info, print_config, print_banner,
+    print_complete, print_warning,
+)
+
+
+# Type alias for interpolation methods
+InterpolationMethod = Literal["nearest", "linear", "cubic"]
+
+# Type alias for spatial correction methods
+# Technical names: elevation_mean (old), neighbor_based (new), none
+SpatialCorrectionMethod = Literal["old", "new", "none", "elevation_mean", "neighbor_based"]
+
+# Valid output dtypes (float only, no integer types)
+VALID_OUTPUT_DTYPES = ['float16', 'float32', 'float64']
+
+CLASS_VAR = 'NDSI_Snow_Cover_Class'
+# The returned dataset holds float64 values (see `_gap_fill`). The command line never reads it
+# and turns this off: no float64 copy is written, the stored output is returned instead.
+_RETURN_FLOAT64 = True
+
+# The published time loop and its helpers: kept for existing users, imported (with numba) on first use
+_LEGACY = ('process_files_array', '_prepare_dem_data', '_load_or_create_nan_array')
+
+
+def __getattr__(name):
+    if name in _LEGACY:
+        from . import _legacy
+        return getattr(_legacy, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _validate_output_dtype(dtype: str) -> str:
+    """
+    Validate output dtype and return normalized value.
+
+    Raises
+    ------
+    ValueError
+        If dtype is invalid (integer types or unsupported float types).
+    """
+    dtype_lower = dtype.lower().strip()
+
+    # Check for integer types and reject them
+    integer_types = ['int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64']
+    if dtype_lower in integer_types:
+        raise ValueError(
+            f"Invalid output_dtype '{dtype}'. Integer types are not supported because:\n"
+            f"  - NDSI data requires NaN representation for missing values\n"
+            f"  - Integer types cannot represent NaN\n"
+            f"  - Minimum supported dtype is 'float16' (sufficient for NDSI range 0-100)\n"
+            f"\nValid options: {', '.join(VALID_OUTPUT_DTYPES)}"
+        )
+
+    # Check for valid float types
+    if dtype_lower not in VALID_OUTPUT_DTYPES:
+        raise ValueError(
+            f"Invalid output_dtype '{dtype}'.\n"
+            f"Valid options: {', '.join(VALID_OUTPUT_DTYPES)}\n"
+            f"Recommended: 'float16' (50% memory savings, sufficient for NDSI 0-100 range)"
+        )
+
+    return dtype_lower
+
+
+def _validate_methods(interpolation_method: str, spatial_correction_method: str) -> Tuple[str, str]:
+    valid_methods = ["nearest", "linear", "cubic"]
+    if interpolation_method.lower() not in valid_methods:
+        raise ValueError(
+            f"Invalid interpolation_method '{interpolation_method}'. "
+            f"Must be one of: {valid_methods}"
+        )
+    valid_spatial = ["new", "old", "none", "elevation_mean", "neighbor_based"]
+    if spatial_correction_method.lower() not in valid_spatial:
+        raise ValueError(
+            f"Invalid spatial_correction_method '{spatial_correction_method}'. "
+            f"Must be one of: {valid_spatial}"
+        )
+    return interpolation_method.lower(), spatial_correction_method.lower()
+
+
+def _load(*arrays):
+    """Values of lazy arrays as C-contiguous float32 or float64, dask-backed ones loaded together."""
+    data = [a.data for a in arrays]
+    if any(hasattr(d, "dask") for d in data):
+        import dask
+        data = dask.compute(*data)
+    # native float32 stays float32 (widened exactly by the core); everything else becomes float64
+    return [np.ascontiguousarray(d, dtype=np.float32 if d.dtype == np.float32 else np.float64) for d in data]
+
+
+def _feed(sensors):
+    """The function the core calls for its input days.
+
+    `sensors` is [(values, classes)] for Terra and, if any, Aqua. `fetch(first, n)` yields for
+    each sensor the days of `first .. first + n` (days since 1970-01-01) that have an image, as
+    offsets from `first`, with their values and classes as (days, lat, lon) arrays. Days are
+    matched by calendar date, as in the published version.
+    """
+    sensors = [
+        (v['time'].values.astype('datetime64[D]').astype(np.int64), v.transpose('time', 'lat', 'lon'), c.transpose('time', 'lat', 'lon'))
+        for v, c in sensors
+    ]
+
+    def fetch(first, n):
+        for days, values, classes in sensors:
+            i0, i1 = (int(i) for i in np.searchsorted(days, [first, first + n]))
+            yield (days[i0:i1] - first).tolist(), *_load(values.isel(time=slice(i0, i1)), classes.isel(time=slice(i0, i1)))
+
+    return fetch
+
+
+def _window(values, n_sensors: int) -> int:
+    """Terra images per request: a stored time chunk when the data come in chunks (each chunk is
+    then loaded once), else what fits in about 256 MB; never more than 64."""
+    chunks = values.chunksizes.get('time')
+    if chunks:
+        return min(int(chunks[0]), 64)
+    frame = values.sizes['lat'] * values.sizes['lon'] * values.dtype.itemsize * 2 * n_sensors
+    return int(max(1, min(64, 256e6 // max(frame, 1))))
+
+
+def _gap_fill(start, output_zarr, file_name, *, roi_name, var_name, interpolation_method,
+              spatial_correction_method, verbose, save_pixel_counters, output_dtype, target_crs):
+    """Run the core and return what the public functions return.
+
+    `start(options)` runs it on a data source. The returned dataset holds float64 values, as
+    the published version returned them, read lazily: from the output itself when it is
+    float64, else from a temporary float64 copy written during the run (deleted at exit).
+    """
+    copy = None
+    if output_dtype != 'float64' and _RETURN_FLOAT64:
+        folder = tempfile.mkdtemp(prefix="snowmappy-")
+        atexit.register(shutil.rmtree, folder, ignore_errors=True)
+        copy = os.path.join(folder, f"{file_name}.zarr")
+
+    bar = None
+    if verbose:
+        from tqdm import tqdm
+        bar = tqdm(desc="Gap-filling", unit="day")
+
+    def progress(ingested, computed, written, days_in, days_out):
+        bar.total = days_out
+        bar.n = computed
+        bar.refresh()
+
+    options = dict(
+        method=interpolation_method, spatial=spatial_correction_method, dtype=output_dtype,
+        threads=0, chunk=(32, 64, 64), zstd_level=15,
+        crs=str(target_crs).upper() if target_crs else "EPSG:4326",
+        roi_name=roi_name, var_name=var_name, counters_csv=bool(save_pixel_counters),
+        resume=False, float64_copy=copy, progress=progress if verbose else None,
+    )
+    try:
+        start(options)
+    finally:
+        if bar is not None:
+            bar.close()
+
+    path = os.path.join(output_zarr, f"{file_name}.zarr")
+    counters = {'date': [], 'original_nan_count': [], 'spatial_filled_count': [], 'temporal_filled_count': []}
+    if save_pixel_counters:
+        with xr.open_dataset(path, engine="zarr", chunks=None) as written:
+            counters = {
+                'date': written['time'].dt.strftime('%Y-%m-%d').values.tolist(),
+                'original_nan_count': written['n_missing_initial'].values.tolist(),
+                'spatial_filled_count': written['n_filled_spatial'].values.tolist(),
+                'temporal_filled_count': written['n_filled_temporal'].values.tolist(),
+            }
+        if verbose:
+            print_success("Pixel counters saved")
+
+    ds_out = xr.open_dataset(copy or path, engine="zarr", chunks=None)[[var_name]].transpose('lat', 'lon', 'time')
+    if verbose:
+        print_success("Processing complete!")
+    return ds_out, counters
+
+
+def modis_time_series_cloud(
+    mod_ds: xr.Dataset,
+    myd_ds: xr.Dataset,
+    mod_class_ds: xr.Dataset,
+    myd_class_ds: xr.Dataset,
+    dem_ds: xr.Dataset,
+    output_zarr: str,
+    file_name: str,
+    var_name: str = 'NDSI_Snow_Cover',
+    source: str = 'cloud',
+    oparams_file: Optional[str] = None,
+    interpolation_method: InterpolationMethod = "nearest",
+    spatial_correction_method: SpatialCorrectionMethod = "old",
+    verbose: bool = True,
+    save_pixel_counters: bool = False,
+    output_dtype: str = 'float16',
+    target_crs: str = None
+) -> Tuple[xr.Dataset, dict]:
+    """
+    Process MODIS time series and save to Zarr format.
+
+    This is the main processing entry point for cloud data. It applies the
+    6-day moving window gap-filling algorithm with Terra/Aqua fusion.
+
+    Moving Window: 6 days total
+        - 3 days before current day
+        - Current day (target for gap-filling)
+        - 2 days after current day
+
+    Memory: the inputs are read a few days at a time (lazily, if they are Dask-backed or
+    opened from disk) and the output is written while the computation runs, so memory does
+    not grow with the length of the time series.
+
+    Parameters
+    ----------
+    mod_ds : xr.Dataset
+        Terra (MOD10A1) NDSI dataset (can be Dask-backed).
+    myd_ds : xr.Dataset
+        Aqua (MYD10A1) NDSI dataset (can be Dask-backed), or None for Terra only.
+    mod_class_ds : xr.Dataset
+        Terra quality class dataset (can be Dask-backed).
+    myd_class_ds : xr.Dataset
+        Aqua quality class dataset (can be Dask-backed), or None.
+    dem_ds : xr.Dataset
+        Digital Elevation Model dataset (can be Dask-backed).
+    output_zarr : str
+        Output directory for Zarr store.
+    file_name : str
+        Name for output file.
+    var_name : str
+        Variable name for NDSI data (default: 'NDSI_Snow_Cover').
+    source : str
+        Data source identifier (default: 'cloud'). Kept for backward compatibility: the
+        dimensions are found by name (lat, lon, time) in any order.
+    oparams_file : str, optional
+        Deprecated. Kept for backward compatibility, ignored.
+    interpolation_method : str
+        Temporal interpolation method. One of:
+        - "nearest": Forward/backward fill (fastest, default)
+        - "linear": Linear interpolation
+        - "cubic": Cubic spline interpolation (smoothest)
+    spatial_correction_method : str
+        Spatial snow correction method. One of:
+        - "elevation_mean" or "old": Mean snow elevation method (recommended)
+        - "neighbor_based" or "new": Checks surrounding pixels above 1000m
+        - "none": No spatial correction applied
+    verbose : bool
+        Print progress messages. Default True.
+    save_pixel_counters : bool
+        Save pixel counters to CSV. Default False.
+    output_dtype : str
+        Data type of the stored output: 'float16' (default), 'float32', or 'float64'.
+    target_crs : str, optional
+        Coordinate reference system of the grid (default: EPSG:4326).
+
+    Returns
+    -------
+    Tuple[xr.Dataset, dict]
+        Processed NDSI dataset, dims (lat, lon, time), float64, read lazily from disk; and
+        the counters dictionary (empty lists unless save_pixel_counters).
+    """
+    # Validate output dtype (rejects integer types), interpolation and spatial correction methods
+    output_dtype = _validate_output_dtype(output_dtype)
+    interpolation_method, spatial_correction_method = _validate_methods(interpolation_method, spatial_correction_method)
+    return _from_datasets(
+        mod_ds, myd_ds, mod_class_ds, myd_class_ds, dem_ds, output_zarr, file_name, roi_name=file_name,
+        var_name=var_name, interpolation_method=interpolation_method,
+        spatial_correction_method=spatial_correction_method, verbose=verbose,
+        save_pixel_counters=save_pixel_counters, output_dtype=output_dtype, target_crs=target_crs,
+    )
+
+
+def _from_datasets(mod_ds, myd_ds, mod_class_ds, myd_class_ds, dem_ds, output_zarr, file_name, *,
+                   roi_name, var_name, verbose, **options):
+    """Gap-fill datasets held by xarray (`modis_time_series_cloud`, options already validated).
+    `roi_name` is the name of the study area written in the metadata."""
+    if var_name not in mod_ds:
+        raise ValueError(f"Terra dataset does not contain variable '{var_name}'.")
+    sensors = [(mod_ds[var_name], mod_class_ds[CLASS_VAR])]
+    if myd_ds is None:
+        # Dates before July 2002: the algorithm proceeds unchanged, on Terra only
+        if verbose:
+            print_warning("Aqua data not available for this date range - using Terra only")
+    else:
+        if var_name not in myd_ds:
+            raise ValueError(f"Aqua dataset does not contain variable '{var_name}'.")
+        sensors.append((myd_ds[var_name], myd_class_ds[CLASS_VAR]))
+        mod_shape, myd_shape = ([s.sizes[d] for d in ('lat', 'lon')] for s in (mod_ds, myd_ds))
+        if mod_shape != myd_shape:
+            raise ValueError(
+                f"Terra and Aqua spatial dimensions do not match: "
+                f"Terra {tuple(mod_shape)} vs Aqua {tuple(myd_shape)}"
+            )
+
+    # DEM as (lat, lon); a time dimension, if present, is a singleton from Earth Engine
+    dem = dem_ds['elevation']
+    if 'time' in dem.dims:
+        dem = dem.isel(time=0)
+    dem = np.ascontiguousarray(dem.transpose('lat', 'lon').values, dtype=np.float64)
+    lat, lon = (np.ascontiguousarray(mod_ds[c].values, dtype=np.float64) for c in ('lat', 'lon'))
+    terra_times = mod_ds['time'].values.astype('datetime64[s]').astype(np.int64).tolist()
+
+    if verbose:
+        print_info("Applying spatio-temporal gap-filling algorithm...")
+
+    def start(options):
+        return _core.run_feed(
+            _feed(sensors), lat, lon, dem, terra_times, len(sensors) == 2,
+            _window(sensors[0][0], len(sensors)), str(output_zarr), file_name, options,
+        )
+
+    return _gap_fill(start, output_zarr, file_name, roi_name=roi_name, var_name=var_name, verbose=verbose, **options)
+
+
+def process_modis_ndsi_cloud(
+    project_name: str,
+    shapefile_path: str,
+    start_date: str,
+    end_date: str,
+    output_path: str,
+    file_name: Optional[str] = None,
+    crs: str = "EPSG:4326",
+    save_original_data: bool = False,
+    terra_file_name: str = "MOD",
+    aqua_file_name: str = "MYD",
+    dem_file_name: str = "DEM",
+    interpolation_method: InterpolationMethod = "nearest",
+    spatial_correction_method: SpatialCorrectionMethod = "old",
+    save_pixel_counters: bool = False,
+    verbose: bool = True,
+    output_dtype: str = 'float16'
+) -> Tuple[xr.Dataset, dict]:
+    """
+    Complete cloud processing pipeline for MODIS NDSI data from Google Earth Engine.
+
+    This is the main entry point for processing MODIS snow cover data. It handles:
+    1. Loading data from Google Earth Engine (with server-side reprojection)
+    2. Date validation against MODIS data availability (2000-02-24 onwards)
+    3. Clipping to study area
+    4. Gap-filling using 6-day moving window (3 before + current + 2 after)
+    5. Terra/Aqua sensor fusion
+    6. Elevation-based snow correction
+    7. Temporal interpolation
+    8. Saving results to Zarr format
+    9. Saving pixel counters to CSV
+
+    Each day is downloaded once, and the computation runs while the download goes on.
+    Memory does not grow with the length of the time series.
+
+    Parameters
+    ----------
+    project_name : str
+        Google Earth Engine project name for authentication.
+    shapefile_path : str
+        Path to shapefile defining the study area.
+    start_date : str
+        Start date in 'YYYY-MM-DD' format.
+        Note: MODIS data starts from 2000-02-24. Earlier dates will be adjusted.
+    end_date : str
+        End date in 'YYYY-MM-DD' format.
+        Note: Dates after latest available data will be adjusted.
+    output_path : str
+        Directory for output files.
+    file_name : str, optional
+        Name for output time series file. If None, defaults to
+        '<shapefile_name>_NDSI' (e.g., 'study_area_NDSI').
+    crs : str
+        Coordinate reference system (default: 'EPSG:4326').
+        Reprojection is handled on the GEE server.
+    save_original_data : bool
+        Save original Terra/Aqua data before processing (streamed to disk). The
+        gap-filling then reads the saved copies, so nothing is downloaded twice.
+    terra_file_name : str
+        Name for Terra data file if saving.
+    aqua_file_name : str
+        Name for Aqua data file if saving.
+    dem_file_name : str
+        Name for DEM file if saving.
+    interpolation_method : str
+        Temporal interpolation method:
+        - "nearest": Forward/backward fill (fastest)
+        - "linear": Linear interpolation
+        - "cubic": Cubic spline interpolation
+    spatial_correction_method : str
+        Spatial snow correction method:
+        - "elevation_mean" or "old": Mean snow elevation method (recommended)
+        - "neighbor_based" or "new": Checks surrounding pixels above 1000m
+        - "none": No spatial correction
+    save_pixel_counters : bool
+        Save pixel counters to CSV for debugging. Default False.
+    verbose : bool
+        Print progress messages.
+    output_dtype : str
+        Data type of the stored output: 'float16' (default), 'float32', or 'float64'.
+        Float16 preserves NaN values and is sufficient for NDSI data (0-100 range).
+
+    Returns
+    -------
+    Tuple[xr.Dataset, dict]
+        Processed NDSI time series dataset and pixel counters.
+
+    Examples
+    --------
+    >>> from SnowMapPy import process_modis_ndsi_cloud
+    >>>
+    >>> result, counters = process_modis_ndsi_cloud(
+    ...     project_name="my-gee-project",
+    ...     shapefile_path="study_area.shp",
+    ...     start_date="2020-01-01",
+    ...     end_date="2020-12-31",
+    ...     output_path="./output",
+    ...     crs="EPSG:32629",  # UTM Zone 29N - reprojected on GEE server
+    ...     interpolation_method="linear",
+    ...     spatial_correction_method="elevation_mean",
+    ...     save_original_data=True,
+    ...     output_dtype="float16"
+    ... )
+    """
+    from .loader import load_modis_cloud_data
+
+    # Validate before any download
+    output_dtype = _validate_output_dtype(output_dtype)
+    interpolation_method, spatial_correction_method = _validate_methods(interpolation_method, spatial_correction_method)
+
+    # Default file_name to shapefile name + _NDSI
+    roi_name = os.path.splitext(os.path.basename(shapefile_path))[0]
+    if file_name is None:
+        file_name = f"{roi_name}_NDSI"
+
+    if verbose:
+        print_banner()
+        print_section("Processing Parameters")
+        print_config("Study area", os.path.basename(shapefile_path))
+        print_config("Date range", f"{start_date} to {end_date}")
+        print_config("Output", f"{file_name}.zarr")
+        print_config("Target CRS", crs)
+        print_config("Interpolation", interpolation_method)
+        print_config("Spatial correction", spatial_correction_method)
+        print()
+
+    # Load data from Google Earth Engine (reprojection happens on GEE server!)
+    if verbose:
+        print_info("Preparing MODIS Terra and Aqua collections...")
+
+    (ds_terra_value_clipped, ds_aqua_value_clipped,
+     ds_terra_class_clipped, ds_aqua_class_clipped,
+     ds_dem_clipped, roi_checker) = load_modis_cloud_data(
+        project_name, shapefile_path, start_date, end_date, crs
+    )
+
+    # Standardize dimension order to (lat, lon, time) for ALL datasets
+    # GEE/xee may return projected CRS data as (time, X, Y) which becomes
+    # (time, lon, lat) after renaming. This must be standardized BEFORE
+    # saving original data so it matches the processed output dimension order.
+    spatial_dims = [d for d in ds_terra_value_clipped.dims if d != 'time']
+    if list(ds_terra_value_clipped.dims).index(spatial_dims[0]) != 0 or \
+       list(ds_terra_value_clipped.dims) != ['lat', 'lon', 'time']:
+        target_order = ('lat', 'lon', 'time')
+        ds_terra_value_clipped = ds_terra_value_clipped.transpose(*target_order)
+        ds_terra_class_clipped = ds_terra_class_clipped.transpose(*target_order)
+        # Only transpose Aqua if available
+        if ds_aqua_value_clipped is not None:
+            ds_aqua_value_clipped = ds_aqua_value_clipped.transpose(*target_order)
+            ds_aqua_class_clipped = ds_aqua_class_clipped.transpose(*target_order)
+
+        # DEM may have a singleton time dimension from GEE - squeeze it out first
+        if 'time' in ds_dem_clipped.dims:
+            ds_dem_clipped = ds_dem_clipped.isel(time=0, drop=True)
+        # Now transpose DEM to (lat, lon)
+        dem_dims = [d for d in ds_dem_clipped.dims if d in ('lat', 'lon')]
+        if len(dem_dims) == 2 and list(ds_dem_clipped.dims) != ['lat', 'lon']:
+            ds_dem_clipped = ds_dem_clipped.transpose('lat', 'lon')
+
+    common = dict(
+        interpolation_method=interpolation_method, spatial_correction_method=spatial_correction_method,
+        verbose=verbose, save_pixel_counters=save_pixel_counters, output_dtype=output_dtype, target_crs=crs,
+    )
+
+    if not save_original_data:
+        if verbose:
+            print_info("Running time series analysis...")
+        time_series, counters = _from_datasets(
+            ds_terra_value_clipped, ds_aqua_value_clipped,
+            ds_terra_class_clipped, ds_aqua_class_clipped,
+            ds_dem_clipped, output_path, file_name,
+            roi_name=roi_name, var_name='NDSI_Snow_Cover', **common
+        )
+    else:
+        # Save original data (streaming to Zarr), then gap-fill from the saved copies
+        if verbose:
+            print_info("Saving original data...")
+
+        # Rechunk to Zarr-compatible chunks
+        n_lat = len(ds_terra_value_clipped.lat)
+        n_lon = len(ds_terra_value_clipped.lon)
+        n_time = len(ds_terra_value_clipped.time)
+        zarr_chunks = {'lat': n_lat, 'lon': n_lon, 'time': min(64, n_time)}
+
+        def store(name):
+            return os.path.join(output_path, f"{name}.zarr")
+
+        ds_terra_value_clipped.chunk(zarr_chunks).to_zarr(store(terra_file_name), mode="w")
+        if ds_aqua_value_clipped is not None:
+            ds_aqua_value_clipped.chunk(zarr_chunks).to_zarr(store(aqua_file_name), mode="w")
+        ds_dem_clipped.chunk({'lat': n_lat, 'lon': n_lon}).to_zarr(store(dem_file_name), mode="w")
+        ds_terra_class_clipped.chunk(zarr_chunks).to_zarr(store(f"{terra_file_name}_class"), mode="w")
+        if ds_aqua_class_clipped is not None:
+            ds_aqua_class_clipped.chunk(zarr_chunks).to_zarr(store(f"{aqua_file_name}_class"), mode="w")
+
+        if verbose:
+            print_success("Original data saved")
+            print_info("Running time series analysis...")
+            if ds_aqua_value_clipped is None:
+                print_warning("Aqua data not available for this date range - using Terra only")
+            print_info("Applying spatio-temporal gap-filling algorithm...")
+
+        aqua = None if ds_aqua_value_clipped is None else (store(aqua_file_name), store(f"{aqua_file_name}_class"))
+
+        def start(options):
+            return _core.run_stores(
+                store(terra_file_name), store(f"{terra_file_name}_class"), aqua,
+                store(dem_file_name), str(output_path), file_name, options,
+            )
+
+        time_series, counters = _gap_fill(start, output_path, file_name, roi_name=roi_name, var_name='NDSI_Snow_Cover', **common)
+
+    if verbose:
+        print_complete("Processing complete!")
+
+    return time_series, counters

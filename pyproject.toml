@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
 
 [project]
 name = "SnowMapPy"
-version = "0.0.1"
+dynamic = ["version"]  # the version of crates/snowmappy-py
 description = "MODIS NDSI snow cover processing for Google Earth Engine"
 readme = "README.md"
 license = "MIT"
@@ -69,9 +69,10 @@ snowmappy = "SnowMapPy.cli:main"
 [project.optional-dependencies]
 dev = ["pytest>=6.0", "flake8>=3.8", "black>=21.0", "matplotlib>=3.5.0"]
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["SnowMapPy*"]
-
-[tool.setuptools.package-data]
-"*" = ["*.md", "*.txt", "*.yml", "*.yaml"]
+# The package is python/SnowMapPy plus the compiled core as SnowMapPy._core: one abi3 wheel per
+# platform for Python >= 3.11. Build: `maturin build --release`; in a venv: `maturin develop --release`.
+[tool.maturin]
+manifest-path = "crates/snowmappy-py/Cargo.toml"
+python-source = "python"
+module-name = "SnowMapPy._core"
+features = ["pyo3/extension-module"]

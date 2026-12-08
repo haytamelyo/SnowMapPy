@@ -8,7 +8,9 @@
 pub mod kernels;
 pub mod meta;
 pub mod pipeline;
+pub mod roi;
 pub mod store;
 pub mod time;
 
-pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Res<T> = Result<T, Error>;

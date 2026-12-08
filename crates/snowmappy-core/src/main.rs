@@ -2,11 +2,13 @@
 //!   snowmappy-core run --from-fixture <dir> --out <dir> [--method nearest|linear|cubic]
 //!       [--spatial old|new|none] [--threads N] [--dtype float16|float32|float64]
 //!       [--chunk T,Y,X] [--zstd LEVEL] [--time-last] [--name out] [--timings]
+//!       [--resume] [--stop-after DAYS]   (stop once DAYS output days are stored: for tests)
+//!       [--checkpoint-seconds S]         (force the output state to disk at most every S seconds; default 1)
 
 use std::path::PathBuf;
 
 use snowmappy_core::kernels::{Method, Spatial};
-use snowmappy_core::pipeline::{Options, run_cached};
+use snowmappy_core::pipeline::{Options, Progress, run_cached};
 use snowmappy_core::store::Layout;
 
 fn triple(s: &str) -> Result<[usize; 3], String> {
@@ -39,6 +41,8 @@ fn main() -> snowmappy_core::Res<()> {
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
     let roi_name = input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stop_after: Option<usize> = get("--stop-after").map(str::parse).transpose()?;
+    let go_on = |p: Progress| stop_after.is_none_or(|days| p.written < days);
     let opt = Options {
         method,
         spatial,
@@ -50,7 +54,12 @@ fn main() -> snowmappy_core::Res<()> {
         },
         crs: fixture["crs"].as_str().unwrap_or("EPSG:4326"),
         roi_name: &roi_name,
+        var_name: snowmappy_core::store::VAR,
         counters_csv: true,
+        float64_copy: None,
+        resume: args.iter().any(|a| a == "--resume"),
+        checkpoint: std::time::Duration::from_secs_f64(get("--checkpoint-seconds").map(str::parse).transpose()?.unwrap_or(1.0)),
+        progress: Some(&go_on),
     };
     let name = get("--name").unwrap_or("out");
     let spent = match get("--dtype").unwrap_or("float16") {

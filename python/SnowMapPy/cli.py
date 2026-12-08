@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SnowMapPy v0.0.1 - Interactive Command Line Interface
+SnowMapPy - Interactive Command Line Interface
 
 Process MODIS NDSI data from Google Earth Engine with an interactive,
 user-friendly command-line interface.
@@ -29,6 +29,7 @@ try:
 except ImportError:
     QUESTIONARY_AVAILABLE = False
 
+from ._core import __version__
 from .core.console import (
     suppress_warnings, print_banner, print_section, print_config,
     print_success, print_error, print_info, print_complete, green, red, cyan
@@ -319,7 +320,6 @@ def run_interactive():
         # =====================================================================
         print()
         print_section("Configuration Summary")
-        print_config("GEE Project", project_name)
         print_config("Shapefile", shapefile_path)
         print_config("Date Range", f"{start_date} to {end_date}")
         print_config("Output", f"{output_path}/{output_name}.zarr")
@@ -347,7 +347,9 @@ def run_interactive():
         start_time = time.time()
         
         # Import processor
-        from .cloud.processor import process_modis_ndsi_cloud
+        from .cloud import processor
+        processor._RETURN_FLOAT64 = False  # the returned dataset is not used here
+        process_modis_ndsi_cloud = processor.process_modis_ndsi_cloud
         
         # Map technical names to internal names
         spatial_map = {
@@ -393,9 +395,14 @@ def run_interactive():
 def run_cli():
     """Main entry point for the CLI."""
     import argparse
-    
+
+    # A redirected Windows console cannot encode the symbols of the messages: print '?' rather than stop
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(errors='replace')
+
     parser = argparse.ArgumentParser(
-        description="SnowMapPy v0.0.1 - High-Performance MODIS NDSI Processing",
+        description=f"SnowMapPy v{__version__} - High-Performance MODIS NDSI Processing",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Interactive Mode (recommended):
@@ -425,8 +432,9 @@ Examples:
                         help='Spatial correction method (default: elevation_mean)')
     parser.add_argument('--crs', type=str, default='EPSG:4326', help='CRS (default: EPSG:4326)')
     parser.add_argument('--save-original', action='store_true', help='Save original data')
-    parser.add_argument('--save-counters', action='store_true', help='Save pixel counters CSV')
-    parser.add_argument('--version', action='version', version='SnowMapPy v0.0.1')
+    parser.add_argument('--save-counters', '--export-counters-csv', dest='save_counters', action='store_true',
+                        help='Save pixel counters CSV')
+    parser.add_argument('--version', action='version', version=f'SnowMapPy v{__version__}')
     
     args = parser.parse_args()
     
@@ -466,7 +474,9 @@ Examples:
     print_banner()
     
     try:
-        from .cloud.processor import process_modis_ndsi_cloud
+        from .cloud import processor
+        processor._RETURN_FLOAT64 = False  # the returned dataset is not used here
+        process_modis_ndsi_cloud = processor.process_modis_ndsi_cloud
         
         result, counters = process_modis_ndsi_cloud(
             project_name=args.project,

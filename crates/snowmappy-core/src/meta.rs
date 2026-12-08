@@ -39,6 +39,7 @@ impl Spatial {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Run<'a> {
     pub method: Method,
     pub spatial: Spatial,

@@ -1,0 +1,17 @@
+[package]
+name = "snowmappy-py"
+version = "0.1.0"
+edition = "2024"
+description = "Python bindings of the SnowMapPy core (the SnowMapPy._core module)"
+license = "MIT"
+publish = false
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+half = "2"
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+rayon = "1"
+snowmappy-core = { path = "../snowmappy-core" }

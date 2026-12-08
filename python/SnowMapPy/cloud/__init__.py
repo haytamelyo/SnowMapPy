@@ -14,26 +14,18 @@ Authors: Haytam Elyoussfi, Hatim Bechri
 Version: 2.0.0
 """
 
-from .processor import (
-    modis_time_series_cloud,
-    process_modis_ndsi_cloud,
-    process_files_array
-)
-from .loader import load_modis_cloud_data
-from .auth import initialize_earth_engine
+from .._lazy import lazy
 
-
-__all__ = [
-    # Main entry points
-    'process_modis_ndsi_cloud',
-    'modis_time_series_cloud',
-    
-    # Processing
-    'process_files_array',
-    
+# submodule -> the public names it provides, resolved on first use
+__getattr__, __all__ = lazy(__name__, {
+    # Main entry points, and the published time loop
+    ".processor": [
+        'process_modis_ndsi_cloud',
+        'modis_time_series_cloud',
+        'process_files_array',
+    ],
     # Data loading
-    'load_modis_cloud_data',
-    
+    ".loader": ['load_modis_cloud_data'],
     # Authentication
-    'initialize_earth_engine',
-] 
+    ".auth": ['initialize_earth_engine'],
+})

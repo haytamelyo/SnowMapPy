@@ -1,12 +1,13 @@
 //! Zarr I/O: cached raw stores in (the reference's `save_original_data` layout), the output store out.
 
-use std::{ops::Range, path::Path, sync::Arc};
+use std::{ops::Range, path::{Path, PathBuf}, sync::Arc};
 
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 use zarrs::array::{Array, ArrayBuilder, ArrayMetadataOptions, ArraySubset, DataType, Element, FillValue, codec::ZstdCodec, data_type};
 use zarrs::filesystem::FilesystemStore;
 
+use crate::pipeline::Source;
 use crate::{Res, kernels, time};
 
 struct Var {
@@ -156,7 +157,7 @@ fn read_coord(store: &Arc<FilesystemStore>, name: &str) -> Res<Vec<f64>> {
 }
 
 /// `elevation` of a DEM store as a row-major (lat, lon) f64 frame.
-pub fn read_dem(path: &Path) -> Res<Vec<f64>> {
+fn read_dem(path: &Path) -> Res<Vec<f64>> {
     let var = Var::open(&open_store(path)?, "elevation")?;
     let (dims, shape, raw) = (var.dims(), var.shape(), var.read_all()?);
     match dims[..] {
@@ -254,6 +255,59 @@ impl Sensor {
     }
 }
 
+/// The reference's `save_original_data` stores as the source of a run.
+pub struct Cached {
+    terra: Sensor,
+    aqua: Option<Sensor>,
+    dem: PathBuf,
+}
+
+impl Cached {
+    /// `terra` and `aqua` are the value store and the class store of each sensor.
+    pub fn open(terra: [&Path; 2], aqua: Option<[&Path; 2]>, dem: &Path) -> Res<Cached> {
+        let terra = Sensor::open(terra[0], terra[1])?;
+        let aqua = aqua.map(|a| Sensor::open(a[0], a[1])).transpose()?;
+        if aqua.as_ref().is_some_and(|a| (a.lat.len(), a.lon.len()) != (terra.lat.len(), terra.lon.len())) {
+            return Err("Terra and Aqua are on different grids".into());
+        }
+        Ok(Cached { terra, aqua, dem: dem.to_path_buf() })
+    }
+
+    /// `MOD.zarr`, `MOD_class.zarr`, `DEM.zarr` and, when there, `MYD.zarr` and `MYD_class.zarr` in `dir`.
+    pub fn in_dir(dir: &Path) -> Res<Cached> {
+        let [terra, terra_class, aqua, aqua_class, dem] = ["MOD", "MOD_class", "MYD", "MYD_class", "DEM"].map(|n| dir.join(format!("{n}.zarr")));
+        Cached::open([&terra, &terra_class], aqua.exists().then_some([&aqua, &aqua_class]), &dem)
+    }
+}
+
+impl Source for Cached {
+    fn lat(&self) -> &[f64] {
+        &self.terra.lat
+    }
+    fn lon(&self) -> &[f64] {
+        &self.terra.lon
+    }
+    fn dem(&self) -> Res<Vec<f64>> {
+        read_dem(&self.dem)
+    }
+    fn terra_times(&self) -> &[i64] {
+        &self.terra.secs
+    }
+    fn has_aqua(&self) -> bool {
+        self.aqua.is_some()
+    }
+    /// A stored time chunk, so that each chunk is decoded once, but at most 64 days.
+    fn window(&self) -> usize {
+        self.terra.chunk_t().min(64)
+    }
+    fn fill(&self, first: i64, frames: &mut [Vec<f64>], outside: &[bool], pool: &rayon::ThreadPool) -> Res<()> {
+        pool.install(|| {
+            self.terra.scatter(first, frames, outside, false)?;
+            self.aqua.as_ref().map_or(Ok(()), |a| a.scatter(first, frames, outside, true))
+        })
+    }
+}
+
 /// Stored element type of the output variable (the reference's `output_dtype`).
 pub trait Out: Copy + PartialEq + Send + Sync + 'static {
     const NAME: &'static str;
@@ -308,10 +362,13 @@ const REDUNDANT: usize = 8;
 /// Writes the output store. The data variable is one shard file (several along time only when
 /// the index would pass `SHARD_ENTRIES`), filled by appending: the index sits at the start of
 /// the file and is rewritten after each block of days, so the store can be read at any moment
-/// and memory holds one block, never a shard.
+/// and memory holds one block, never a shard. After each block the root says how many days are
+/// stored, so a run that was stopped can go on from its last complete block.
 pub struct Writer {
     store: Arc<FilesystemStore>,
-    root: std::path::PathBuf,
+    root: PathBuf,
+    /// Name of the data variable.
+    var: String,
     /// Days, rows, columns.
     shape: [usize; 3],
     /// Inner chunk: days, rows, columns.
@@ -320,6 +377,8 @@ pub struct Writer {
     shard_blocks: usize,
     level: i32,
     time_last: bool,
+    /// Attributes of the root group.
+    attrs: Map<String, Value>,
 }
 
 /// Array metadata without the `_zarrs` attribute the library adds by default.
@@ -327,28 +386,62 @@ fn plain() -> ArrayMetadataOptions {
     ArrayMetadataOptions::default().with_include_zarrs_metadata(false)
 }
 
+/// Name of the data variable in the cached inputs, and the usual one in the output.
 pub const VAR: &str = "NDSI_Snow_Cover";
+/// What `Writer::create` takes: the `.zarr` folder, the name of the data variable, the names of
+/// the spatial dimensions, (lat, lon), the output days in epoch seconds, the layout, the
+/// attributes (data variable; y, x, time and grid mapping; root group), and whether to resume.
+pub type Create<'a> =
+    (&'a Path, &'a str, [&'a str; 2], (&'a [f64], &'a [f64]), &'a [i64], Layout, (Map<String, Value>, [Map<String, Value>; 4], Map<String, Value>), bool);
+/// Root attributes present only while a store is being written.
+const STATUS: &str = "snowmappy_status";
+const DAYS_WRITTEN: &str = "snowmappy_days_written";
+/// Root attributes that differ between two runs of the same job.
+const VOLATILE: [&str; 5] = ["id", "history", "date_created", STATUS, DAYS_WRITTEN];
+
+/// Replace a small file in one step: a temporary file, forced to disk, renamed over it. On
+/// Windows the rename fails while a reader has the old file open, so it is tried again.
+fn replace(path: &Path, bytes: &[u8]) -> Res<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let mut tries = 0;
+    while let Err(e) = std::fs::rename(&tmp, path) {
+        tries += 1;
+        if tries == 100 || e.kind() != std::io::ErrorKind::PermissionDenied {
+            return Err(e.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// Days already stored at `path` by an earlier run of the same job: same data array (shape,
+/// type, layout) and same root attributes apart from the `VOLATILE` ones. A finished store
+/// counts as all its days.
+fn stored_days(path: &Path, var: &str, array: &Value, attrs: &Map<String, Value>) -> Option<usize> {
+    let read = |p: &Path| serde_json::from_str::<Value>(&std::fs::read_to_string(p).ok()?).ok();
+    // the new metadata goes through text like the stored one, so that numbers compare equal
+    let text = |v: &Value| serde_json::from_str::<Value>(&v.to_string()).ok();
+    let stable = |v: &Value| -> Option<Map<String, Value>> {
+        Some(v.as_object()?.iter().filter(|(k, _)| !VOLATILE.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
+    };
+    let root = read(&path.join("zarr.json"))?;
+    let same = read(&path.join(var).join("zarr.json"))? == text(array)?
+        && stable(&root["attributes"])? == stable(&text(&Value::Object(attrs.clone()))?)?;
+    same.then(|| root["attributes"][DAYS_WRITTEN].as_u64().or(array["shape"][0].as_u64()).unwrap_or(0) as usize)
+}
 
 impl Writer {
-    /// Create `<path>` (a `.zarr` directory) with coordinates and an empty data variable of
-    /// `times.len()` days. An existing Zarr store at `path` is replaced; anything else there is
-    /// an error, so a wrong path never deletes other data. `yx` are the spatial dimension names.
-    pub fn create<T: Out>(
-        path: &Path,
-        yx: [&str; 2],
-        (lat, lon): (&[f64], &[f64]),
-        times: &[i64],
-        layout: Layout,
-        var_attrs: Map<String, Value>,
-        coord_attrs: [Map<String, Value>; 4],
-    ) -> Res<Writer> {
-        if path.exists() {
-            if !path.join("zarr.json").is_file() && !path.join(".zgroup").is_file() {
-                return Err(format!("{} exists and is not a Zarr store; not overwriting it", path.display()).into());
-            }
-            std::fs::remove_dir_all(path)?;
-        }
-        let store = open_store(path)?;
+    /// Create a `.zarr` folder with coordinates and an empty data variable of `times.len()`
+    /// days, and return it with 0. An existing Zarr store at the path is replaced; anything else
+    /// there is an error, so a wrong path never deletes other data. With `resume`, a store left
+    /// by an earlier run of the same job is kept instead, and the number of days it holds is
+    /// returned: the next `write_days` starts there.
+    pub fn create<T: Out>((path, var, yx, (lat, lon), times, layout, (var_attrs, coord_attrs, attrs), resume): Create) -> Res<(Writer, usize)> {
         let [y_attrs, x_attrs, t_attrs, crs_attrs] = coord_attrs;
         let shape = [times.len(), lat.len(), lon.len()];
         let chunk: [usize; 3] = std::array::from_fn(|a| layout.chunk[a].clamp(1, shape[a].max(1)));
@@ -375,10 +468,25 @@ impl Writer {
             }}],
             "attributes": var_attrs, "dimension_names": ["time", yx[0], yx[1]],
         });
-        std::fs::create_dir_all(path.join(VAR))?;
-        std::fs::write(path.join(VAR).join("zarr.json"), serde_json::to_string_pretty(&array)?)?;
-
-        let w = Writer { store, root: path.to_path_buf(), shape, chunk, shard_blocks, level: layout.zstd_level, time_last: layout.time_last };
+        let stored = if resume { stored_days(path, var, &array, &attrs) } else { None };
+        if stored.is_none() && path.exists() {
+            if !path.join("zarr.json").is_file() && !path.join(".zgroup").is_file() {
+                return Err(format!("{} exists and is not a Zarr store; not overwriting it", path.display()).into());
+            }
+            std::fs::remove_dir_all(path)?;
+        }
+        let (level, time_last) = (layout.zstd_level, layout.time_last);
+        let w = Writer { store: open_store(path)?, root: path.to_path_buf(), var: var.into(), shape, chunk, shard_blocks, level, time_last, attrs };
+        if let Some(days) = stored {
+            // whole blocks only, unless every day is there
+            let days = if days < shape[0] { days / chunk[0] * chunk[0] } else { shape[0] };
+            w.rewind(days)?;
+            return Ok((w, days));
+        }
+        std::fs::create_dir_all(path.join(var))?;
+        // a root from the first moment: a run stopped right here leaves a store, not an unknown folder
+        std::fs::write(path.join("zarr.json"), r#"{"zarr_format": 3, "node_type": "group"}"#)?;
+        std::fs::write(path.join(var).join("zarr.json"), serde_json::to_string_pretty(&array)?)?;
         w.put(yx[0], &[yx[0]], lat.to_vec(), data_type::float64(), f64::NAN, y_attrs)?;
         w.put(yx[1], &[yx[1]], lon.to_vec(), data_type::float64(), f64::NAN, x_attrs)?;
         // whole days when every time is at midnight (always, for MODIS dailies), else seconds
@@ -392,12 +500,58 @@ impl Writer {
             w.put("time", &["time"], times.to_vec(), data_type::int64(), 0i64, t_attrs)?;
         }
         w.put("spatial_ref", &[], vec![0i64], data_type::int64(), 0i64, crs_attrs)?;
-        Ok(w)
+        Ok((w, 0))
     }
 
     /// Days per block: `write_days` takes one block at a time.
     pub fn block_days(&self) -> usize {
         self.chunk[0]
+    }
+
+    fn shard_path(&self, shard: usize) -> PathBuf {
+        self.root.join(&self.var).join("c").join(shard.to_string()).join("0").join("0")
+    }
+
+    /// Bytes of shard index for one block: 16 per inner chunk.
+    fn block_index(&self) -> usize {
+        self.shape[1].div_ceil(self.chunk[1]) * self.shape[2].div_ceil(self.chunk[2]) * 16
+    }
+
+    /// Forget everything after the first `days` days (whole blocks): the index entries and the
+    /// bytes a stopped run left behind, so that the next block lands where it would have in one go.
+    fn rewind(&self, days: usize) -> Res<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let (per_block, blocks) = (self.block_index(), self.shape[0].div_ceil(self.chunk[0]));
+        for shard in 0..blocks.div_ceil(self.shard_blocks) {
+            let path = self.shard_path(shard);
+            let kept = days.div_ceil(self.chunk[0]).saturating_sub(shard * self.shard_blocks).min(self.shard_blocks);
+            if kept == 0 {
+                if path.exists() {
+                    std::fs::remove_file(&path)?;
+                }
+                continue;
+            }
+            let damaged = || format!("{} is damaged; run the job again without resume", path.display());
+            let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path).map_err(|_| damaged())?;
+            let mut index = vec![0u8; self.shard_blocks * per_block];
+            file.read_exact(&mut index).map_err(|_| damaged())?;
+            index[kept * per_block..].fill(0xFF);
+            let head = index.len() as u64 + 4;
+            let mut end = head;
+            for entry in index[..kept * per_block].chunks_exact(16).filter(|e| e.iter().any(|b| *b != 0xFF)) {
+                let (at, len) = (u64::from_le_bytes(entry[..8].try_into()?), u64::from_le_bytes(entry[8..].try_into()?));
+                end = end.max(at.saturating_add(len));
+                if at < head || end > file.metadata()?.len() {
+                    return Err(damaged().into());
+                }
+            }
+            file.set_len(end)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&index)?;
+            file.write_all(&crc32c::crc32c(&index).to_le_bytes())?;
+            file.sync_data()?;
+        }
+        Ok(())
     }
 
     /// One inner chunk of a block, encoded (bytes, zstd, crc32c), or `None` when it holds no
@@ -445,11 +599,11 @@ impl Writer {
         let chunks: Vec<Option<Vec<u8>>> =
             (0..gy * gx).into_par_iter().map(|i| self.encode(data, i / gx, i % gx)).collect::<Res<_>>()?;
 
-        let dir = self.root.join(VAR).join("c").join((block / self.shard_blocks).to_string()).join("0");
-        std::fs::create_dir_all(&dir)?;
-        let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("0"))?;
+        let path = self.shard_path(block / self.shard_blocks);
+        std::fs::create_dir_all(path.parent().ok_or("no shard folder")?)?;
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         // index: (offset, length) per inner chunk in C order, all ones = not stored; then its crc32c
-        let mut index = vec![0xFFu8; self.shard_blocks * gy * gx * 16];
+        let mut index = vec![0xFFu8; self.shard_blocks * self.block_index()];
         if file.metadata()?.len() == 0 {
             file.write_all(&index)?;
             file.write_all(&crc32c::crc32c(&index).to_le_bytes())?;
@@ -475,8 +629,33 @@ impl Writer {
         file.seek(SeekFrom::Start(first as u64))?;
         file.write_all(&index[first..first + gy * gx * 16])?;
         file.seek(SeekFrom::Start(index.len() as u64))?;
-        file.write_all(&crc32c::crc32c(&index).to_le_bytes())?;
+        Ok(file.write_all(&crc32c::crc32c(&index).to_le_bytes())?)
+    }
+
+    /// Force the shard files that hold output days `from..to` to disk. To call before
+    /// `checkpoint` says that those days are there.
+    pub fn sync_days(&self, from: usize, to: usize) -> Res<()> {
+        let per_shard = self.chunk[0] * self.shard_blocks;
+        for shard in from / per_shard..to.div_ceil(per_shard) {
+            // write access: Windows refuses to flush a read-only handle
+            std::fs::OpenOptions::new().write(true).open(self.shard_path(shard))?.sync_data()?;
+        }
         Ok(())
+    }
+
+    /// Replace the values of a one-chunk int32 array made by `put`, in one step.
+    pub fn set_i32(&self, name: &str, values: &[i32]) -> Res<()> {
+        let dir = self.root.join(name).join("c");
+        std::fs::create_dir_all(&dir)?;
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        replace(&dir.join("0"), &zstd::bulk::compress(&bytes, 3)?)
+    }
+
+    pub fn get_i32(&self, name: &str) -> Res<Vec<i32>> {
+        match Var::open(&self.store, name)?.read_all()? {
+            Raw::I32(v) => Ok(v),
+            _ => Err(format!("{name} must be int32").into()),
+        }
     }
 
     /// Store one small array as a single chunk.
@@ -498,8 +677,14 @@ impl Writer {
         Ok(array.store_chunk(&vec![0; dims.len()], values)?)
     }
 
-    /// Write the root group with `attrs` and zarr-python style inline consolidated metadata.
-    pub fn finish(self, attrs: Map<String, Value>) -> Res<()> {
+    /// Write the root group: its attributes and zarr-python style inline consolidated metadata.
+    /// `written` is the number of days stored so far; `None` marks the store as complete.
+    pub fn checkpoint(&self, written: Option<usize>) -> Res<()> {
+        let mut attrs = self.attrs.clone();
+        if let Some(days) = written {
+            attrs.insert(STATUS.into(), json!("incomplete"));
+            attrs.insert(DAYS_WRITTEN.into(), json!(days));
+        }
         let mut nodes = Map::new();
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -511,6 +696,6 @@ impl Writer {
             "zarr_format": 3, "node_type": "group", "attributes": attrs,
             "consolidated_metadata": {"kind": "inline", "must_understand": false, "metadata": nodes},
         });
-        Ok(std::fs::write(self.root.join("zarr.json"), serde_json::to_string_pretty(&root)?)?)
+        replace(&self.root.join("zarr.json"), serde_json::to_string_pretty(&root)?.as_bytes())
     }
 }
