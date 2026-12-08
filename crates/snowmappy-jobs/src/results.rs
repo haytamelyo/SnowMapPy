@@ -1,10 +1,13 @@
-//! Reading a result back, for the app's map and later for agents: what a store holds, one day
-//! as a picture, one pixel as a series. Display only: nothing here defines or changes a value.
+//! Reading a result back, for the app's map and for agents: what a store holds, one day as a
+//! picture, one pixel as a series; and saving days as a GeoTIFF or a pixel as a CSV file.
+//! Nothing here defines or changes a value.
 
+use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use snowmappy_core::{Res, time};
 use zarrs::array::{Array, ArraySubset};
@@ -43,8 +46,11 @@ pub struct Picture {
     pub bounds: [f64; 4],
 }
 const MISSING: u8 = 101;
-/// Most values `monthly` decodes in one read (about 256 MB as float32).
+/// Most values decoded in one read (about 256 MB as float32).
 const BLOCK: usize = 64_000_000;
+/// Most bytes of values, before compression, in one GeoTIFF: the format places everything
+/// with 32-bit offsets (4.29 GB), and what is left over is room for the directory.
+const TIFF_LIMIT: usize = 4_000_000_000;
 
 /// A small array as numbers, whatever integer or float type it is stored in.
 fn column(files: &Arc<FilesystemStore>, root: &Value, name: &str) -> Res<Vec<f64>> {
@@ -271,6 +277,126 @@ impl Store {
             // NaN has no JSON form: it becomes null
             "values": values.iter().map(|&v| if v.is_nan() { Value::Null } else { json!(v) }).collect::<Vec<_>>(),
         }))
+    }
+}
+
+/// Saving a result for programs that do not read Zarr. The numbers written are the stored ones.
+impl Store {
+    /// Days `steps` as one GeoTIFF for GIS programs: a band per day, named by its date; 32-bit
+    /// floats, NaN where there is no value; rows from north to south; longitude and latitude
+    /// on WGS 84; Deflate. float16 and uint8 values fit in 32-bit floats exactly, and a
+    /// float64 store is refused rather than rounded.
+    pub fn geotiff(&self, steps: Range<usize>, out: &Path) -> Res<Value> {
+        let bands = steps.len();
+        if self.node()["data_type"] == "float64" {
+            return Err("this result is stored as 64-bit numbers and the GeoTIFF written here holds 32-bit ones: it is not saved rather than rounded".into());
+        }
+        if steps.is_empty() || steps.end > self.written {
+            return Err(format!("nothing to save: the result has {} saved days", self.written).into());
+        }
+        let most = (TIFF_LIMIT / (4 * self.pixels())).min(u16::MAX as usize);
+        if bands > most {
+            return Err(format!("{bands} days of this grid are more than one GeoTIFF file holds: save at most {most} days at a time").into());
+        }
+        let written = self.tiff(steps.clone(), out).and_then(|()| Ok(std::fs::metadata(out)?.len()));
+        if written.is_err() {
+            let _ = std::fs::remove_file(out); // not half a file
+        }
+        Ok(json!({
+            "file": out, "days": bands, "first_day": self.date(steps.start), "last_day": self.date(steps.end - 1),
+            "megabytes": (written? as f64 / 1e4).round() / 100.0,
+        }))
+    }
+
+    /// The file of `geotiff`: the bands, each one compressed strip, then the directory.
+    fn tiff(&self, steps: Range<usize>, out: &Path) -> Res<()> {
+        let (rows, cols, bands) = (self.lat.len(), self.lon.len(), steps.len());
+        let mut file = std::io::BufWriter::new(std::fs::File::create(out)?);
+        file.write_all(b"II*\0\0\0\0\0")?; // little-endian TIFF; where the directory is comes last
+        let north_first = self.lat[0] >= self.lat[rows - 1];
+        let (mut offsets, mut counts, mut at) = (Vec::with_capacity(bands), Vec::with_capacity(bands), 8u32);
+        let together = (BLOCK / self.pixels()).max(1);
+        for start in steps.clone().step_by(together) {
+            let block = self.values([start..(start + together).min(steps.end), 0..rows, 0..cols])?;
+            // compressing is most of the work: the bands of a block are packed side by side
+            let pack = |band: &[f32]| -> std::io::Result<Vec<u8>> {
+                let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                for row in 0..rows {
+                    let line = &band[(if north_first { row } else { rows - 1 - row }) * cols..][..cols];
+                    packed.write_all(&line.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                }
+                packed.finish()
+            };
+            for packed in block.par_chunks(rows * cols).map(pack).collect::<std::io::Result<Vec<_>>>()? {
+                offsets.push(at);
+                counts.push(packed.len() as u32);
+                file.write_all(&packed)?;
+                at += packed.len() as u32;
+            }
+        }
+
+        let [ascii, short, long, double] = [2u16, 3, 4, 12]; // the format's numbers for the types of values
+        let shorts = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let longs = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let doubles = |v: &[f64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let [west, _, _, north] = self.bounds();
+        let names: String = steps.clone().enumerate().map(|(band, t)| format!("<Item name=\"DESCRIPTION\" sample=\"{band}\" role=\"description\">{}</Item>", self.date(t))).collect();
+        let names = format!("<GDALMetadata>{names}</GDALMetadata>\0").into_bytes();
+        // tag, type, number of values, values: in the order of the tags, as the format asks
+        let mut tags: Vec<(u16, u16, usize, Vec<u8>)> = vec![
+            (256, long, 1, longs(&[cols as u32])),
+            (257, long, 1, longs(&[rows as u32])),
+            (258, short, bands, shorts(&vec![32; bands])),
+            (259, short, 1, shorts(&[8])), // Deflate
+            (262, short, 1, shorts(&[1])), // grey values, 0 the darkest
+            (273, long, bands, longs(&offsets)),
+            (277, short, 1, shorts(&[bands as u16])),
+            (278, long, 1, longs(&[rows as u32])), // a band is one strip
+            (279, long, bands, longs(&counts)),
+            (284, short, 1, shorts(&[2])), // the bands one after the other
+            (338, short, bands - 1, shorts(&vec![0; bands - 1])), // the bands after the first are data, not transparency
+            (339, short, bands, shorts(&vec![3; bands])), // floating point
+            (33550, double, 3, doubles(&[self.step[1], self.step[0], 0.0])), // size of a pixel
+            (33922, double, 6, doubles(&[0.0, 0.0, 0.0, west, north, 0.0])), // the top left corner
+            (34735, short, 16, shorts(&[1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326])), // longitude and latitude on WGS 84; a value stands for a pixel's area
+            (42112, ascii, names.len(), names),      // GDAL: the name of each band
+            (42113, ascii, 4, b"nan\0".to_vec()), // GDAL: the value that means none
+        ];
+        tags.retain(|tag| tag.2 > 0);
+        let mut directory = (tags.len() as u16).to_le_bytes().to_vec();
+        for (tag, kind, count, mut value) in tags {
+            if value.len() > 4 {
+                // too long for the directory: written here, on an even place, and pointed at
+                file.write_all(&[0][..at as usize % 2])?;
+                at += at % 2;
+                file.write_all(&value)?;
+                let place = at;
+                at += value.len() as u32;
+                value = place.to_le_bytes().to_vec();
+            }
+            value.resize(4, 0);
+            directory.extend([&tag.to_le_bytes()[..], &kind.to_le_bytes(), &(count as u32).to_le_bytes(), &value].concat());
+        }
+        file.write_all(&[0][..at as usize % 2])?;
+        at += at % 2;
+        file.write_all(&directory)?;
+        file.write_all(&[0; 4])?; // no other image follows
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&at.to_le_bytes())?;
+        Ok(file.flush()?)
+    }
+
+    /// The series of the pixel at a position as a CSV file: a line per day written so far, an
+    /// empty value where the pixel has none.
+    pub fn pixel_csv(&self, lon: f64, lat: f64, out: &Path) -> Res<Value> {
+        let pixel = self.pixel(lon, lat)?;
+        let (lat, lon) = (pixel["lat"].as_f64().unwrap_or(lat), pixel["lon"].as_f64().unwrap_or(lon));
+        let mut text = String::from("date,latitude,longitude,ndsi_snow_cover\n");
+        for (t, value) in pixel["values"].as_array().into_iter().flatten().enumerate() {
+            text += &format!("{},{lat},{lon},{}\n", self.date(t), value.as_f64().map_or(String::new(), |v| v.to_string()));
+        }
+        std::fs::write(out, text)?;
+        Ok(json!({"file": out, "days": self.written, "row": pixel["row"], "col": pixel["col"], "lat": lat, "lon": lon}))
     }
 }
 

@@ -90,6 +90,9 @@ jobs:
       - name: Reading a result back (summary, pixel series, pictures) equals xarray
         run: $NEW bench/results_check.py --fixtures synth_small synth_odd
 
+      - name: Saving a result as GeoTIFF and CSV, read back with GDAL
+        run: $NEW bench/export_check.py --fixtures synth_small synth_odd
+
       - name: MCP server, spoken to as an assistant's host does (tools, refusals, cancel, resume)
         run: $NEW bench/mcp_check.py --short synth_odd --long synth256_480
 

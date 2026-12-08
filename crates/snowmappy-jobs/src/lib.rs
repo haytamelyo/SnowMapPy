@@ -380,6 +380,7 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
 ///   status ID | cancel ID | resume ID | list        (all take [--jobs DIR])
 ///   job-run JOBS ID [--resume]                      (the worker; started by start and resume)
 ///   info STORE | pixel STORE LON LAT | picture STORE STEP OUT.png      (reading a result back)
+///   geotiff STORE FIRST_STEP LAST_STEP OUT.tif | pixel-csv STORE LON LAT OUT.csv      (saving it for other programs)
 pub fn cli(args: &[String]) -> Res<String> {
     let get = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str);
     let jobs = || get("--jobs").map_or_else(default_folder, |d| Ok(PathBuf::from(d)));
@@ -412,10 +413,16 @@ pub fn cli(args: &[String]) -> Res<String> {
         Some("resume") => pretty(resume(&jobs()?, id()?, &me)?),
         Some("list") => pretty(Value::Array(list(&jobs()?)?)),
         Some("info") => pretty(results::Store::open(Path::new(arg(1, "the result folder")?))?.info()?),
-        Some("pixel") => {
+        Some(what @ ("pixel" | "pixel-csv")) => {
             let degrees = |i, what| arg(i, what)?.parse::<f64>().map_err(|_| format!("{what} must be a number").into());
             let (lon, lat): (Res<f64>, Res<f64>) = (degrees(2, "the longitude"), degrees(3, "the latitude"));
-            pretty(results::Store::open(Path::new(arg(1, "the result folder")?))?.pixel(lon?, lat?)?)
+            let store = results::Store::open(Path::new(arg(1, "the result folder")?))?;
+            pretty(if what == "pixel" { store.pixel(lon?, lat?)? } else { store.pixel_csv(lon?, lat?, Path::new(arg(4, "the CSV file to write")?))? })
+        }
+        Some("geotiff") => {
+            let step = |i, what| arg(i, what)?.parse::<usize>().map_err(|_| format!("{what} must be a whole number, 0 for the first day").into());
+            let (first, last): (Res<usize>, Res<usize>) = (step(2, "the first time step"), step(3, "the last time step"));
+            pretty(results::Store::open(Path::new(arg(1, "the result folder")?))?.geotiff(first?..last? + 1, Path::new(arg(4, "the GeoTIFF file to write")?))?)
         }
         Some("picture") => {
             let step = arg(2, "the time step")?.parse().map_err(|_| "the time step must be a whole number, 0 for the first day")?;
@@ -423,6 +430,6 @@ pub fn cli(args: &[String]) -> Res<String> {
             fs::write(arg(3, "the PNG file to write")?, picture.png()?)?;
             pretty(json!({"width": picture.width, "height": picture.height, "bounds": picture.bounds}))
         }
-        _ => Err("usage: snowmappy-job start|status|cancel|resume|list|info|pixel|picture (see crates/snowmappy-jobs/src/lib.rs)".into()),
+        _ => Err("usage: snowmappy-job start|status|cancel|resume|list|info|pixel|picture|geotiff|pixel-csv (see crates/snowmappy-jobs/src/lib.rs)".into()),
     }
 }
