@@ -40,10 +40,10 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Core tests, core program, job runner
+      - name: Core tests, core program, job runner, MCP server
         run: |
           cargo test --release -p snowmappy-core
-          cargo build --release -p snowmappy-core -p snowmappy-jobs
+          cargo build --release -p snowmappy-core -p snowmappy-jobs -p snowmappy-mcp
 
       - name: Two environments (the reference never shares one with the new package)
         run: |
@@ -89,6 +89,9 @@ jobs:
 
       - name: Reading a result back (summary, pixel series, pictures) equals xarray
         run: $NEW bench/results_check.py --fixtures synth_small synth_odd
+
+      - name: MCP server, spoken to as an assistant's host does (tools, refusals, cancel, resume)
+        run: $NEW bench/mcp_check.py --short synth_odd --long synth256_480
 
   wheels:
     name: Wheel (${{ matrix.os }})

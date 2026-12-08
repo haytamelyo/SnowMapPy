@@ -1,0 +1,273 @@
+"""Check the MCP server (crates/snowmappy-mcp) by speaking to it as an AI assistant's host does.
+
+  .venv/Scripts/python bench/mcp_check.py [--short synth256] [--long synth256_1920]
+
+The server is started on stdio with two allowed folders (the fixtures and a temporary one) and
+its own jobs folder. Checked, through the protocol only:
+  1. the handshake, and that every tool has a description and an input schema;
+  2. a run is validated, started, followed to "done", and its output passes both judges;
+  3. paths outside the allowed folders are refused (inputs, output, result, `..`, relative),
+     and so is a result that already exists;
+  4. `summarize_output` equals what xarray computes for the same months;
+  5. `preview_image` is a PNG of the right size, `pixel_series` equals the stored values,
+     `inspect_metadata` marks file content as such;
+  6. cancel and resume through the tools end in an output that passes both judges;
+  7. a job started through the server goes on after the server is closed;
+  8. no answer is larger than the limit.
+Exit 0 only if everything passes.
+"""
+import argparse
+import base64
+import io
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import xarray as xr
+from PIL import Image
+
+import check_metadata
+import compare_outputs
+
+BENCH = Path(__file__).resolve().parent
+ap = argparse.ArgumentParser()
+ap.add_argument("--short", default="synth256")
+ap.add_argument("--long", default="synth256_1920", help="fixture slow enough on one thread to be cancelled mid-run; with more than 1,000 days the thinning of a long pixel series is checked too")
+ap.add_argument("--bin", default=str(BENCH.parent / "target/release/snowmappy-mcp"))
+a = ap.parse_args()
+tmp = Path(tempfile.mkdtemp(prefix="snowmcp-"))
+out, jobs = tmp / "out", tmp / "jobs"
+out.mkdir()
+failed, largest = [], 0
+
+
+class Host:
+    """The assistant's side of the conversation: JSON-RPC, one message per line."""
+
+    def __init__(self):
+        command = [str(Path(a.bin).resolve()), "--allow-dir", str(BENCH / "fixtures"), "--allow-dir", str(out), "--jobs", str(jobs)]
+        self.server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        self.lines, self.sent = queue.Queue(), 0
+        threading.Thread(target=lambda: [self.lines.put(line) for line in self.server.stdout], daemon=True).start()
+        hello = self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "mcp_check", "version": "0"}})
+        self.name = hello["serverInfo"]["name"]
+        self.say({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def say(self, message: dict) -> None:
+        self.server.stdin.write(json.dumps(message) + "\n")
+        self.server.stdin.flush()
+
+    def ask(self, method: str, params: dict) -> dict:
+        self.sent += 1
+        self.say({"jsonrpc": "2.0", "id": self.sent, "method": method, "params": params})
+        while True:
+            answer = json.loads(self.lines.get(timeout=120))
+            if answer.get("id") == self.sent:
+                assert "result" in answer, answer
+                return answer["result"]
+
+    def call(self, tool: str, **arguments) -> tuple[bool, object, list]:
+        """A tool call: (worked, the JSON of its text answer or the error text, all content)."""
+        global largest
+        result = self.ask("tools/call", {"name": tool, "arguments": arguments})
+        text = next((c["text"] for c in result["content"] if c["type"] == "text"), "")
+        largest = max(largest, len(text))
+        worked = not result.get("isError", False)
+        return worked, (json.loads(text) if worked else text), result["content"]
+
+    def close(self) -> int:
+        self.server.stdin.close()
+        return self.server.wait(timeout=30)
+
+
+def step(name: str, problems, note: str = "") -> None:
+    problems = [problems] if isinstance(problems, str) else list(problems)
+    print(f"{name}: {'FAIL ' + '; '.join(problems) if problems else 'PASS'}{f' ({note})' if note and not problems else ''}")
+    failed.extend(problems)
+
+
+def judged(fixture: str, job: str) -> list:
+    problems = compare_outputs.compare(BENCH / "golden" / fixture / "nearest_old", out / job)
+    return problems + check_metadata.check(*check_metadata.read(out / job / "out.zarr"))
+
+
+def follow(host: Host, job: str, until, seconds: float = 300) -> dict:
+    end = time.monotonic() + seconds
+    while True:
+        worked, status, _ = host.call("job_status", job_id=job)
+        assert worked, status
+        if until(status) or time.monotonic() > end:
+            return status
+        time.sleep(0.2)
+
+
+ended = lambda s: s["state"] in ("done", "failed", "cancelled", "interrupted")
+short, long = str(BENCH / "fixtures" / a.short), str(BENCH / "fixtures" / a.long)
+host = Host()
+try:
+    # 1. handshake and tools
+    tools = host.ask("tools/list", {})["tools"]
+    names = sorted(t["name"] for t in tools)
+    expected = sorted(["describe_options", "auth_status", "validate_job", "start_job", "job_status", "cancel_job", "resume_job", "list_jobs", "summarize_output", "preview_image", "pixel_series", "inspect_metadata"])
+    bare = [t["name"] for t in tools if not t.get("description") or t.get("inputSchema", {}).get("type") != "object"]
+    worked, options, _ = host.call("describe_options")
+    step("handshake and tools", ([] if host.name == "snowmappy" else [f"server name {host.name}"]) + ([] if names == expected else [f"tools {names}"])
+         + ([f"no description or schema: {bare}"] if bare else []) + ([] if worked and len(options["allowed_folders"]) == 2 else ["describe_options"]), f"{len(tools)} tools")
+
+    # 2. validate, start, follow
+    worked, plan, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), name="named")
+    times = xr.open_zarr(Path(short) / "MOD.zarr")["time"].values  # a day without an image is still a day of the run
+    days = int((times[-1] - times[0]) / np.timedelta64(1, "D")) + 1
+    problems = [] if worked and plan["ok"] and plan["days_in_result"] == days - 5 and Path(plan["result"]) == out / "plain" / "named.zarr" else [f"validate: {plan}"]
+    worked, refusal, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), method="spline")
+    problems += [] if not worked and "spline" in refusal else ["an unknown method was accepted"]
+    worked, refusal, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), method="linear", dtype="uint8")
+    problems += [] if not worked and "nearest" in refusal else ["uint8 was accepted with linear"]
+    worked, started, _ = host.call("start_job", from_cached=short, out_dir=str(out / "plain"))
+    assert worked, started
+    status = follow(host, started["job_id"], ended)
+    problems += [] if status["state"] == "done" and status["written"] == days - 5 else [f"ended {status}"]
+    worked, listed, _ = host.call("list_jobs", state="done")
+    problems += [] if worked and [(j["job_id"], Path(j["result"]), j["days_saved"]) for j in listed] == [(started["job_id"], out / "plain" / "out.zarr", days - 5)] else [f"list_jobs: {listed}"]
+    step("validate, start, follow to done", problems or judged(a.short, "plain"), f"{days - 5} days")
+
+    # 3. refusals
+    store = str(out / "plain" / "out.zarr")
+    outside = tempfile.mkdtemp(prefix="snowmcp-outside-")
+    refusals = {
+        "inputs outside": host.call("start_job", from_cached=outside, out_dir=str(out)),
+        "output outside": host.call("start_job", from_cached=short, out_dir=outside),
+        "output through ..": host.call("start_job", from_cached=short, out_dir=str(out / ".." / ".." / Path(outside).name)),
+        "new output folder through ..": host.call("start_job", from_cached=short, out_dir=str(out / "new" / ".." / ".." / "elsewhere")),
+        "relative path": host.call("start_job", from_cached="fixtures", out_dir=str(out)),
+        "result outside": host.call("summarize_output", store=str(Path(outside) / "x.zarr")),
+        "picture of a result outside": host.call("preview_image", store=str(Path(outside) / "x.zarr"), date="2020-01-05"),
+        "existing result": host.call("start_job", from_cached=short, out_dir=str(out / "plain")),
+        "name with a folder in it": host.call("start_job", from_cached=short, out_dir=str(out), name="../elsewhere"),
+        "a folder that is not a result": host.call("summarize_output", store=short),
+        "unknown job": host.call("job_status", job_id="../../etc"),
+    }
+    accepted = [why for why, (worked, _, _) in refusals.items() if worked]
+    vague = [why for why in ("inputs outside", "output outside", "output through ..", "new output folder through ..", "result outside") if "may use" not in str(refusals[why][1])]
+    worked, listed, _ = host.call("list_jobs")
+    problems = [f"accepted: {accepted}"] * bool(accepted) + [f"no reason given: {vague}"] * bool(vague) + ([] if len(listed) == 1 else ["a refused job was started"])
+    problems += [] if not os.listdir(outside) and not (tmp / "elsewhere").exists() else ["something was written outside"]
+    worked, plan, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), overwrite=True)
+    problems += [] if worked else [f"overwrite, when asked for, is refused: {plan}"]
+    # a job somebody else started outside the allowed folders: seen, but not stopped or continued
+    theirs = subprocess.run([str(Path(a.bin).with_name("snowmappy-job")), "start", "--from-cached", short, "--out", outside, "--jobs", str(jobs)], capture_output=True, text=True)
+    assert theirs.returncode == 0, theirs.stderr
+    theirs = json.loads(theirs.stdout)["id"]
+    seen, _, _ = host.call("job_status", job_id=theirs)
+    for tool in ("cancel_job", "resume_job"):
+        worked, refusal, _ = host.call(tool, job_id=theirs)
+        problems += [] if not worked and "may use" in refusal else [f"{tool} on a job outside the allowed folders: {refusal}"]
+    problems += [] if seen and follow(host, theirs, ended)["state"] == "done" else ["a job started elsewhere is not seen, or was stopped"]
+    step("refusals", problems, f"{len(refusals) + 2} refused")
+    shutil.rmtree(outside, ignore_errors=True)
+
+    # 4. the summary against xarray
+    ds = xr.open_zarr(store)
+    var = ds["NDSI_Snow_Cover"]
+    worked, summary, _ = host.call("summarize_output", store=store, threshold=40)
+    problems = [] if worked else [str(summary)]
+    if worked:
+        size = sum(f.stat().st_size for f in Path(store).rglob("*") if f.is_file())
+        problems += [] if (summary["rows"], summary["cols"], summary["days"], summary["files_on_disk"]) == (ds.sizes["lat"], ds.sizes["lon"], ds.sizes["time"], sum(f.is_file() for f in Path(store).rglob("*"))) else ["grid, days or files"]
+        problems += [] if abs(summary["megabytes_on_disk"] - size / 1e6) < 0.01 else ["size on disk"]
+        months = ds["time"].dt.strftime("%Y-%m").values
+        region = ~np.isnan(xr.open_zarr(Path(short) / "DEM.zarr")["elevation"].values)  # the region is where the elevation model has a value
+        for month in summary["months"]:
+            mine = months == month["month"]
+            values = var.values[mine].astype("float64")
+            want = [mine.sum(), np.nanmean(values), np.nanmean(values[~np.isnan(values)] > 40), *(int(ds[n].values[mine].sum()) for n in ("n_missing_initial", "n_filled_spatial", "n_filled_temporal")), np.isnan(values[:, region]).sum()]
+            got = [month["days"], month["mean"], month["share_above_threshold"], month["missing_initial"], month["filled_spatial"], month["filled_temporal"], month["left_without_value"]]
+            problems += [] if np.allclose(got, want, rtol=1e-9, atol=0) else [f"{month['month']}: {got} is not {want}"]
+        problems += [] if [m["month"] for m in summary["months"]] == sorted(set(months)) else ["months"]
+    first, last = str(ds["time"].values[10])[:10], str(ds["time"].values[20])[:10]
+    worked, part, _ = host.call("summarize_output", store=store, **{"from": first, "to": last})
+    problems += [] if worked and sum(m["days"] for m in part["months"]) == 11 else [f"a date range: {part}"]
+    step("summarize_output equals xarray", problems, f"{len(summary['months'])} months" if worked else "")
+
+    # 5. picture, pixel series, metadata
+    day = str(ds["time"].values[30])[:10]
+    worked, about, content = host.call("preview_image", store=store, date=day)
+    problems = [] if worked and content[0]["type"] == "image" and content[0]["mimeType"] == "image/png" else [f"preview_image: {about}"]
+    if not problems:
+        image = Image.open(io.BytesIO(base64.b64decode(content[0]["data"])))
+        problems += [] if image.size == (about["width"], about["height"]) and max(image.size) <= 1024 and about["date"] == day else ["picture size"]
+        _, small, content = host.call("preview_image", store=store, date=day, max_size=64)
+        problems += [] if max(Image.open(io.BytesIO(base64.b64decode(content[0]["data"]))).size) <= 64 else ["max_size is not kept"]
+    worked, refusal, _ = host.call("preview_image", store=store, date="1999-01-01")
+    problems += [] if not worked and "runs from" in refusal else ["a day outside the result was drawn"]
+    lon, lat = float(ds["lon"].values[100]), float(ds["lat"].values[40])
+    worked, pixel, _ = host.call("pixel_series", store=store, lon=lon, lat=lat, **{"from": first})
+    series = np.array([np.nan if v is None else v for v in pixel["values_by_day"].values()]) if worked else None
+    problems += [] if worked and (pixel["row"], pixel["col"], pixel["days_between_values"]) == (40, 100, 1) and list(pixel["values_by_day"]) == [str(t)[:10] for t in ds["time"].values[10:]] \
+        and np.array_equal(series, var.values[10:, 40, 100].astype("float64"), equal_nan=True) else [f"pixel_series: {str(pixel)[:200]}"]
+    worked, meta, _ = host.call("inspect_metadata", store=store)
+    problems += [] if worked and meta["untrusted_file_content"]["store"].get("title") == ds.attrs.get("title") and "NDSI_Snow_Cover" in meta["untrusted_file_content"] else ["inspect_metadata"]
+    # a store somebody else wrote, with a very long attribute: the answer is refused, not cut short
+    big = out / "big.zarr"
+    shutil.copytree(store, big)
+    node = json.loads((big / "zarr.json").read_text(encoding="utf-8"))
+    node["attributes"]["comment"] = "x" * 200_000
+    (big / "zarr.json").write_text(json.dumps(node), encoding="utf-8")
+    worked, refusal, _ = host.call("inspect_metadata", store=str(big))
+    problems += [] if not worked and "limit" in refusal else ["an answer over the size limit was sent"]
+    step("picture, pixel series, metadata", problems)
+
+    # 6. cancel and resume
+    worked, started, _ = host.call("start_job", from_cached=long, out_dir=str(out / "stopped"), threads=1)
+    assert worked, started
+    job = started["job_id"]
+    follow(host, job, lambda s: s.get("written", 0) > 0 or ended(s))
+    host.call("cancel_job", job_id=job)
+    status = follow(host, job, ended)
+    kept = status.get("written", 0)
+    problems = [] if status["state"] == "cancelled" and 0 < kept < status["days_out"] else [f"after cancel: {status['state']}, {kept} of {status.get('days_out')} days"]
+    worked, partial, _ = host.call("summarize_output", store=str(out / "stopped" / "out.zarr"))
+    problems += [] if worked and partial["written"] == kept and sum(m["days"] for m in partial["months"]) == kept else ["the part of a cancelled job is not summarised"]
+    worked, answer, _ = host.call("resume_job", job_id=job)
+    problems += [] if worked else [f"resume refused: {answer}"]
+    status = follow(host, job, lambda s: s["state"] == "done" or (ended(s) and s["state"] != "cancelled"))
+    problems += [] if status["state"] == "done" else [f"after resume: {status['state']}: {status.get('error')}"]
+    whole, thinned = xr.open_zarr(out / "stopped" / "out.zarr"), ""
+    if not problems and whole.sizes["time"] > 1000:  # of a long series every n-th day is given, and the answer says so
+        every = -(-whole.sizes["time"] // 1000)
+        worked, pixel, _ = host.call("pixel_series", store=str(out / "stopped" / "out.zarr"), lon=float(whole["lon"].values[100]), lat=float(whole["lat"].values[40]))
+        got = np.array([np.nan if v is None else v for v in pixel["values_by_day"].values()]) if worked else None
+        same = worked and pixel["days_between_values"] == every and list(pixel["values_by_day"]) == [str(t)[:10] for t in whole["time"].values[::every]]
+        problems += [] if same and np.array_equal(got, whole["NDSI_Snow_Cover"].values[::every, 40, 100].astype("float64"), equal_nan=True) else ["a long pixel series is not thinned as the answer says"]
+        thinned = f"; pixel series of {whole.sizes['time']} days given every {every} days"
+    step("cancel and resume", problems or judged(a.long, "stopped"), f"stopped at {kept} of {status.get('days_out')} days{thinned}")
+
+    # 7. a job outlives the server
+    worked, started, _ = host.call("start_job", from_cached=long, out_dir=str(out / "outlives"), threads=1)
+    assert worked, started
+    follow(host, started["job_id"], lambda s: s.get("written", 0) > 0 or ended(s))
+    code = host.close()
+    host = Host()
+    status = follow(host, started["job_id"], lambda s: True)
+    problems = [] if code == 0 else [f"the server ended with code {code}"]
+    problems += [] if status["state"] == "computing" else [f"right after the server closed the job was {status['state']}"]
+    status = follow(host, started["job_id"], ended)
+    problems += [] if status["state"] == "done" else [f"it ended {status['state']}"]
+    step("a job goes on after the server is closed", problems or judged(a.long, "outlives"))
+
+    step("size of answers", [] if largest <= 100_000 else [f"an answer of {largest} bytes"], f"largest {largest} bytes")
+finally:
+    try:
+        host.close()
+    except Exception:
+        pass
+    shutil.rmtree(tmp, ignore_errors=True)
+sys.exit(1 if failed else 0)

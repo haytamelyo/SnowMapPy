@@ -43,6 +43,8 @@ pub struct Picture {
     pub bounds: [f64; 4],
 }
 const MISSING: u8 = 101;
+/// Most values `monthly` decodes in one read (about 256 MB as float32).
+const BLOCK: usize = 64_000_000;
 
 /// A small array as numbers, whatever integer or float type it is stored in.
 fn column(files: &Arc<FilesystemStore>, root: &Value, name: &str) -> Res<Vec<f64>> {
@@ -142,6 +144,73 @@ impl Store {
             "filled_spatial": counter("n_filled_spatial").unwrap_or(Value::Null),
             "filled_temporal": counter("n_filled_temporal").unwrap_or(Value::Null),
         }))
+    }
+
+    /// Days in the result, and how many of them hold data so far.
+    pub fn days(&self) -> (usize, usize) {
+        (self.days.len(), self.written)
+    }
+
+    /// The ISO date of a time step.
+    pub fn date(&self, step: usize) -> String {
+        time::iso_date(self.days[step] * time::DAY)
+    }
+
+    /// The time step of an ISO date (`2020-02-14`).
+    pub fn step_of(&self, date: &str) -> Res<usize> {
+        let part = |i: usize| date.split('-').nth(i).and_then(|p| p.parse::<i64>().ok());
+        let day = match (part(0), part(1), part(2), date.split('-').count()) {
+            (Some(y), Some(m @ 1..=12), Some(d @ 1..=31), 3) => time::days_from_civil(y, m, d),
+            _ => return Err(format!("{date:?} is not a date like 2020-02-14").into()),
+        };
+        self.days.binary_search(&day).map_err(|_| format!("{date} is not in the result, which runs from {} to {}", self.date(0), self.date(self.days.len() - 1)).into())
+    }
+
+    /// The attributes of the store and of its data variable, as written.
+    pub fn attributes(&self) -> Value {
+        json!({"store": self.root["attributes"], &self.var: self.node()["attributes"]})
+    }
+
+    /// Per calendar month of the time steps `steps`: the mean of the values, the share of
+    /// them above `threshold`, the gap counters summed, and the pixel-days of the region left
+    /// without a value (outside the region nothing ever has one). Missing values count in
+    /// neither mean nor share. Every value of those days is decoded, at most `BLOCK` values
+    /// at a time, so what is held in memory does not grow with the grid or the days.
+    pub fn monthly(&self, steps: Range<usize>, threshold: f32) -> Res<Vec<Value>> {
+        let counters = ["n_missing_initial", "n_filled_spatial", "n_filled_temporal"].map(|name| column(&self.files, &self.root, name).ok());
+        let region = column(&self.files, &self.root, "n_pixels_roi").ok().and_then(|v| v.first().copied());
+        let month = |t: usize| time::civil_from_days(self.days[t]);
+        let (mut months, mut from) = (Vec::new(), steps.start);
+        while from < steps.end {
+            let (year, number, _) = month(from);
+            let to = (from..steps.end).find(|&t| (month(t).0, month(t).1) != (year, number)).unwrap_or(steps.end);
+            let (mut sum, mut values, mut above) = (0f64, 0u64, 0u64);
+            let days = (BLOCK / self.pixels()).max(1);
+            for start in (from..to).step_by(days) {
+                for v in self.values([start..(start + days).min(to), 0..self.lat.len(), 0..self.lon.len()])? {
+                    if !v.is_nan() {
+                        sum += f64::from(v);
+                        values += 1;
+                        above += u64::from(v > threshold);
+                    }
+                }
+            }
+            let total = |c: &Option<Vec<f64>>| c.as_ref().map(|c| c[from.min(c.len())..to.min(c.len())].iter().sum::<f64>());
+            months.push(json!({
+                "month": format!("{year:04}-{number:02}"), "days": to - from,
+                "mean": (values > 0).then(|| sum / values as f64),
+                "share_above_threshold": (values > 0).then(|| above as f64 / values as f64),
+                "missing_initial": total(&counters[0]), "filled_spatial": total(&counters[1]), "filled_temporal": total(&counters[2]),
+                "left_without_value": region.map(|pixels| pixels * (to - from) as f64 - values as f64),
+            }));
+            from = to;
+        }
+        Ok(months)
+    }
+
+    /// Values in one day of the grid.
+    pub fn pixels(&self) -> usize {
+        self.lat.len() * self.lon.len()
     }
 
     /// Stored values of a block as f32, NaN where there is none. Time, rows, columns.
