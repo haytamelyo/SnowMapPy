@@ -1,7 +1,7 @@
 //! Development CLI of the core: runs the pipeline on cached raw stores (no network).
 //!   snowmappy-core run --from-fixture <dir> --out <dir> [--method nearest|linear|cubic]
 //!       [--spatial old|new|none] [--threads N] [--dtype float16|float32|float64]
-//!       [--chunk T,Y,X] [--shard T,Y,X] [--zstd LEVEL] [--name out] [--timings]
+//!       [--chunk T,Y,X] [--zstd LEVEL] [--time-last] [--name out] [--timings]
 
 use std::path::PathBuf;
 
@@ -44,9 +44,9 @@ fn main() -> snowmappy_core::Res<()> {
         spatial,
         threads: get("--threads").map(str::parse).transpose()?.unwrap_or(0),
         layout: Layout {
-            chunk: triple(get("--chunk").unwrap_or("32,256,256"))?,
-            shard: triple(get("--shard").unwrap_or("4,64,64"))?,
-            zstd_level: get("--zstd").map(str::parse).transpose()?.unwrap_or(3),
+            chunk: triple(get("--chunk").unwrap_or("32,64,64"))?,
+            zstd_level: get("--zstd").map(str::parse).transpose()?.unwrap_or(15),
+            time_last: args.iter().any(|a| a == "--time-last"),
         },
         crs: fixture["crs"].as_str().unwrap_or("EPSG:4326"),
         roi_name: &roi_name,

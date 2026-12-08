@@ -91,7 +91,7 @@ pub fn run_cached<T: Out>(input: &Path, out_dir: &Path, name: &str, opt: &Option
         meta::coords(opt.crs, &lat, &lon)?,
     )?;
 
-    let block_days = (opt.layout.chunk[0] * opt.layout.shard[0]).clamp(1, n_out);
+    let block_days = writer.block_days();
     let mut block = vec![T::NAN; block_days * npx];
     let mut counts = vec![Counts::default(); n_out];
     let mut scratch: Vec<Vec<f64>> = (0..threads).map(|_| vec![0.0; npx]).collect();

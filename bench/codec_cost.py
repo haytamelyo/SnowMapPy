@@ -1,6 +1,7 @@
 """CPU cost of the zstd level, without any Zarr library in the way.
 
   python bench/codec_cost.py <existing_output.zarr> [--start 2018-09-01 --end 2020-08-31]
+      [--layouts 64:first:12,256:last:9]     (spatial chunk : byte order : zstd level)
 
 Cuts real gap-filled output into inner chunks and compresses each with zstd on one thread, for
 the layouts short-listed by bench/layout_study.py. Reports compressed size, compression and
@@ -19,6 +20,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("src")
 ap.add_argument("--start", default="2018-09-01")
 ap.add_argument("--end", default="2020-08-31")
+ap.add_argument("--layouts", default="256:last:3,256:last:9,128:last:9,128:last:19,256:first:19,128:first:15,128:first:19,"
+                                     "64:first:15,64:first:19")
 a = ap.parse_args()
 
 src = xr.open_zarr(a.src, mask_and_scale=False)
@@ -29,9 +32,8 @@ data = zarr.open_group(a.src, mode="r")["NDSI_Snow_Cover"][sel].transpose([var.d
 nt, ny, nx = data.shape
 print(f"{a.src}: {data.shape} {data.dtype}, {data.nbytes / 2**20:.0f} MB raw\n")
 print("| Chunk | Bytes | zstd | MB | Chunks stored | Compress (s) | MB/s | Decompress (s) |\n|---|---|---|---|---|---|---|---|")
-for (ct, cy, cx), time_last, level in [((32, 256, 256), True, 3), ((32, 256, 256), True, 9), ((32, 128, 128), True, 9),
-                                       ((32, 128, 128), True, 19), ((32, 256, 256), False, 19), ((32, 128, 128), False, 15),
-                                       ((32, 128, 128), False, 19), ((32, 64, 64), False, 15), ((32, 64, 64), False, 19)]:
+for size, order, level in (item.split(":") for item in a.layouts.split(",")):
+    (ct, cy, cx), time_last, level = (32, int(size), int(size)), order == "last", int(level)
     codec, size, stored, raw, t_c, t_d = Zstd(level=level), 0, 0, 0, 0.0, 0.0
     for t in range(0, nt, ct):
         for y in range(0, ny, cy):

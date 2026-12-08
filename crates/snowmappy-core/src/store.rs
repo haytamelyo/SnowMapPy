@@ -4,7 +4,7 @@ use std::{ops::Range, path::Path, sync::Arc};
 
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
-use zarrs::array::{Array, ArrayBuilder, ArrayMetadataOptions, ArraySubset, DataType, Element, ElementOwned, FillValue, codec::ZstdCodec, data_type};
+use zarrs::array::{Array, ArrayBuilder, ArrayMetadataOptions, ArraySubset, DataType, Element, FillValue, codec::ZstdCodec, data_type};
 use zarrs::filesystem::FilesystemStore;
 
 use crate::{Res, kernels, time};
@@ -255,61 +255,71 @@ impl Sensor {
 }
 
 /// Stored element type of the output variable (the reference's `output_dtype`).
-pub trait Out: Element + ElementOwned + Copy + Send + Sync + Into<FillValue> + 'static {
+pub trait Out: Copy + PartialEq + Send + Sync + 'static {
     const NAME: &'static str;
     const NAN: Self;
-    fn data_type() -> DataType;
+    /// Bytes per element.
+    const SIZE: usize;
     /// Round to nearest even, as numpy's `astype`.
     fn from_f64(v: f64) -> Self;
+    /// Little-endian bytes into `dst` (`SIZE` long).
+    fn put_le(self, dst: &mut [u8]);
 }
 
-impl Out for half::f16 {
-    const NAME: &'static str = "float16";
-    const NAN: Self = half::f16::NAN;
-    fn data_type() -> DataType {
-        data_type::float16()
-    }
-    fn from_f64(v: f64) -> Self {
-        half::f16::from_bits(kernels::f16_bits(v))
-    }
+macro_rules! out {
+    ($t:ty, $name:literal, $size:literal, $from:expr) => {
+        impl Out for $t {
+            const NAME: &'static str = $name;
+            const NAN: Self = <$t>::NAN;
+            const SIZE: usize = $size;
+            fn from_f64(v: f64) -> Self {
+                $from(v)
+            }
+            fn put_le(self, dst: &mut [u8]) {
+                dst.copy_from_slice(&self.to_le_bytes())
+            }
+        }
+    };
 }
+out!(half::f16, "float16", 2, |v| half::f16::from_bits(kernels::f16_bits(v)));
+out!(f32, "float32", 4, |v| v as f32);
+out!(f64, "float64", 8, |v| v);
 
-impl Out for f32 {
-    const NAME: &'static str = "float32";
-    const NAN: Self = f32::NAN;
-    fn data_type() -> DataType {
-        data_type::float32()
-    }
-    fn from_f64(v: f64) -> Self {
-        v as f32
-    }
-}
-
-impl Out for f64 {
-    const NAME: &'static str = "float64";
-    const NAN: Self = f64::NAN;
-    fn data_type() -> DataType {
-        data_type::float64()
-    }
-    fn from_f64(v: f64) -> Self {
-        v
-    }
-}
-
-/// Chunking of the data variable, in (time, y, x) elements. One shard is one file.
+/// Storage of the data variable: inner chunk in (time, y, x) elements, zstd level, and whether
+/// a chunk's bytes are stored time-last (the `transpose` codec) instead of in dimension order.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     pub chunk: [usize; 3],
-    /// Shard shape in chunks; `[1, 1, 1]` writes plain (unsharded) chunks.
-    pub shard: [usize; 3],
     pub zstd_level: i32,
+    pub time_last: bool,
 }
 
+/// Most inner chunks in one shard file: bounds the shard index at 2 MB.
+const SHARD_ENTRIES: usize = 131_072;
+
+/// Every chunk is first compressed at this fast zstd level. Only chunks it shrinks at least
+/// `REDUNDANT` times are compressed again at `Layout::zstd_level`. Real snow cover is that
+/// redundant (the 5th percentile of stored chunks of three basins is above 20 times) and a strong
+/// level costs little there; on noise-like data a strong level costs 20 times the time for a
+/// few percent (measured with bench/layout_study.py). Readers see plain zstd frames.
+const FAST_LEVEL: i32 = 3;
+const REDUNDANT: usize = 8;
+
+/// Writes the output store. The data variable is one shard file (several along time only when
+/// the index would pass `SHARD_ENTRIES`), filled by appending: the index sits at the start of
+/// the file and is rewritten after each block of days, so the store can be read at any moment
+/// and memory holds one block, never a shard.
 pub struct Writer {
     store: Arc<FilesystemStore>,
     root: std::path::PathBuf,
-    data: Array<FilesystemStore>,
-    frame: [u64; 2],
+    /// Days, rows, columns.
+    shape: [usize; 3],
+    /// Inner chunk: days, rows, columns.
+    chunk: [usize; 3],
+    /// Blocks of `chunk[0]` days per shard file.
+    shard_blocks: usize,
+    level: i32,
+    time_last: bool,
 }
 
 /// Array metadata without the `_zarrs` attribute the library adds by default.
@@ -341,20 +351,34 @@ impl Writer {
         let store = open_store(path)?;
         let [y_attrs, x_attrs, t_attrs, crs_attrs] = coord_attrs;
         let shape = [times.len(), lat.len(), lon.len()];
-        let chunk: Vec<u64> = (0..3).map(|a| layout.chunk[a].min(shape[a]).max(1) as u64).collect();
-        let mut b = ArrayBuilder::new(shape.map(|s| s as u64).to_vec(), chunk.clone(), T::data_type(), Into::<FillValue>::into(T::NAN));
-        if layout.shard != [1, 1, 1] {
-            // a shard is a whole number of chunks; it may overhang the array edge
-            let shard: Vec<u64> = (0..3).map(|a| chunk[a] * (layout.shard[a] as u64).min((shape[a] as u64).div_ceil(chunk[a]))).collect();
-            b = ArrayBuilder::new(shape.map(|s| s as u64).to_vec(), shard, T::data_type(), Into::<FillValue>::into(T::NAN));
-            b.subchunk_shape(chunk);
+        let chunk: [usize; 3] = std::array::from_fn(|a| layout.chunk[a].clamp(1, shape[a].max(1)));
+        // a shard is a whole number of inner chunks; it may overhang the array edge
+        let grid: [usize; 3] = std::array::from_fn(|a| shape[a].div_ceil(chunk[a]).max(1));
+        let shard_blocks = (SHARD_ENTRIES / (grid[1] * grid[2])).clamp(1, grid[0]);
+        let mut codecs = vec![
+            json!({"name": "bytes", "configuration": {"endian": "little"}}),
+            json!({"name": "zstd", "configuration": {"level": layout.zstd_level, "checksum": false}}),
+            json!({"name": "crc32c"}),
+        ];
+        if layout.time_last {
+            codecs.insert(0, json!({"name": "transpose", "configuration": {"order": [1, 2, 0]}}));
         }
-        b.bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(layout.zstd_level, false))]);
-        b.dimension_names(Some(["time", yx[0], yx[1]])).attributes(var_attrs);
-        let data = b.build(store.clone(), &format!("/{VAR}"))?;
-        data.store_metadata_opt(&plain())?;
+        let array = json!({
+            "zarr_format": 3, "node_type": "array", "shape": shape, "data_type": T::NAME,
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [shard_blocks * chunk[0], grid[1] * chunk[1], grid[2] * chunk[2]]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "sharding_indexed", "configuration": {
+                "chunk_shape": chunk, "codecs": codecs,
+                "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}],
+                "index_location": "start",
+            }}],
+            "attributes": var_attrs, "dimension_names": ["time", yx[0], yx[1]],
+        });
+        std::fs::create_dir_all(path.join(VAR))?;
+        std::fs::write(path.join(VAR).join("zarr.json"), serde_json::to_string_pretty(&array)?)?;
 
-        let w = Writer { store, root: path.to_path_buf(), data, frame: [lat.len() as u64, lon.len() as u64] };
+        let w = Writer { store, root: path.to_path_buf(), shape, chunk, shard_blocks, level: layout.zstd_level, time_last: layout.time_last };
         w.put(yx[0], &[yx[0]], lat.to_vec(), data_type::float64(), f64::NAN, y_attrs)?;
         w.put(yx[1], &[yx[1]], lon.to_vec(), data_type::float64(), f64::NAN, x_attrs)?;
         // whole days when every time is at midnight (always, for MODIS dailies), else seconds
@@ -369,6 +393,90 @@ impl Writer {
         }
         w.put("spatial_ref", &[], vec![0i64], data_type::int64(), 0i64, crs_attrs)?;
         Ok(w)
+    }
+
+    /// Days per block: `write_days` takes one block at a time.
+    pub fn block_days(&self) -> usize {
+        self.chunk[0]
+    }
+
+    /// One inner chunk of a block, encoded (bytes, zstd, crc32c), or `None` when it holds no
+    /// value: such chunks are not stored and read back as the fill value.
+    fn encode<T: Out>(&self, data: &[T], ty: usize, tx: usize) -> Res<Option<Vec<u8>>> {
+        let ([_, ny, nx], [ct, cy, cx]) = (self.shape, self.chunk);
+        let (rows, cols) = (cy.min(ny - ty * cy), cx.min(nx - tx * cx));
+        // the chunk is padded with the fill value past the array edge and past the last day
+        let mut bytes = vec![0u8; ct * cy * cx * T::SIZE];
+        bytes.chunks_exact_mut(T::SIZE).for_each(|b| T::NAN.put_le(b));
+        let mut empty = true;
+        for (t, day) in data.chunks_exact(ny * nx).enumerate() {
+            for y in 0..rows {
+                let src = &day[(ty * cy + y) * nx + tx * cx..][..cols];
+                empty &= src.iter().all(|v| v != v);
+                for (x, v) in src.iter().enumerate() {
+                    let at = if self.time_last { (y * cx + x) * ct + t } else { (t * cy + y) * cx + x };
+                    v.put_le(&mut bytes[at * T::SIZE..][..T::SIZE]);
+                }
+            }
+        }
+        if empty {
+            return Ok(None);
+        }
+        // the one-shot call tells zstd the size, so it picks the parameters of that size class
+        let mut out = zstd::bulk::compress(&bytes, self.level.min(FAST_LEVEL))?;
+        if self.level > FAST_LEVEL && out.len() * REDUNDANT <= bytes.len() {
+            out = zstd::bulk::compress(&bytes, self.level)?;
+        }
+        out.extend(crc32c::crc32c(&out).to_le_bytes());
+        Ok(Some(out))
+    }
+
+    /// Store one block: output days `t0..t0 + data.len() / frame`, where `t0` is a multiple of
+    /// `block_days()` and the block is full unless it is the last one. `data` is time-major,
+    /// frames row-major. Chunks are appended to the shard file, then the index is updated.
+    pub fn write_days<T: Out>(&self, t0: usize, data: &[T]) -> Res<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let ([_, ny, nx], [ct, cy, cx]) = (self.shape, self.chunk);
+        let (gy, gx) = (ny.div_ceil(cy), nx.div_ceil(cx));
+        let block = t0 / ct;
+        if t0 % ct != 0 || data.is_empty() || data.len() % (ny * nx) != 0 || data.len() > ct * ny * nx {
+            return Err(format!("write_days: not a block (day {t0}, {} values)", data.len()).into());
+        }
+        let chunks: Vec<Option<Vec<u8>>> =
+            (0..gy * gx).into_par_iter().map(|i| self.encode(data, i / gx, i % gx)).collect::<Res<_>>()?;
+
+        let dir = self.root.join(VAR).join("c").join((block / self.shard_blocks).to_string()).join("0");
+        std::fs::create_dir_all(&dir)?;
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("0"))?;
+        // index: (offset, length) per inner chunk in C order, all ones = not stored; then its crc32c
+        let mut index = vec![0xFFu8; self.shard_blocks * gy * gx * 16];
+        if file.metadata()?.len() == 0 {
+            file.write_all(&index)?;
+            file.write_all(&crc32c::crc32c(&index).to_le_bytes())?;
+        } else {
+            file.read_exact(&mut index)?;
+        }
+        let mut at = file.seek(SeekFrom::End(0))?;
+        let first = block % self.shard_blocks * gy * gx * 16;
+        let mut appended = Vec::new();
+        for (entry, chunk) in index[first..first + gy * gx * 16].chunks_exact_mut(16).zip(&chunks) {
+            match chunk {
+                Some(bytes) => {
+                    entry[..8].copy_from_slice(&at.to_le_bytes());
+                    entry[8..].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    appended.extend_from_slice(bytes);
+                    at += bytes.len() as u64;
+                }
+                None => entry.fill(0xFF),
+            }
+        }
+        file.write_all(&appended)?;
+        // only now do readers see the block: its index entries, then the checksum of the index
+        file.seek(SeekFrom::Start(first as u64))?;
+        file.write_all(&index[first..first + gy * gx * 16])?;
+        file.seek(SeekFrom::Start(index.len() as u64))?;
+        file.write_all(&crc32c::crc32c(&index).to_le_bytes())?;
+        Ok(())
     }
 
     /// Store one small array as a single chunk.
@@ -388,13 +496,6 @@ impl Writer {
         let array = b.build(self.store.clone(), &format!("/{name}"))?;
         array.store_metadata_opt(&plain())?;
         Ok(array.store_chunk(&vec![0; dims.len()], values)?)
-    }
-
-    /// Store output days `t0..t0 + data.len() / frame` (time-major, row-major frames).
-    pub fn write_days<T: Out>(&self, t0: usize, data: &[T]) -> Res<()> {
-        let [ny, nx] = self.frame;
-        let t = t0 as u64..t0 as u64 + data.len() as u64 / (ny * nx);
-        Ok(self.data.store_array_subset(&ArraySubset::new_with_ranges(&[t, 0..ny, 0..nx]), data)?)
     }
 
     /// Write the root group with `attrs` and zarr-python style inline consolidated metadata.

@@ -132,7 +132,7 @@ pub fn global(r: &Run) -> Map<String, Value> {
         "interpolation_method": r.method.name(), "spatial_correction_method": r.spatial.name(),
         "output_dtype": r.dtype, "crs": r.crs, "roi_name": r.roi_name,
         "start_date": time::iso_date(first - 3 * time::DAY), "end_date": time::iso_date(last + 2 * time::DAY),
-        "chunk_shape": r.layout.chunk, "shard_chunks": r.layout.shard, "zstd_level": r.layout.zstd_level,
+        "chunk_shape": r.layout.chunk, "zstd_level": r.layout.zstd_level,
     });
     obj(json!({
         "Conventions": "CF-1.13, ACDD-1.3",

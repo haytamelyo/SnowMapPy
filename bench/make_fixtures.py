@@ -98,6 +98,7 @@ def main() -> None:
     ap.add_argument("--project"), ap.add_argument("--shapefile")
     ap.add_argument("--start"), ap.add_argument("--end")
     ap.add_argument("--crs", default="EPSG:4326")
+    ap.add_argument("--combos", help="golden outputs to make, e.g. nearest_old,cubic_new (default: all 9)")
     a = ap.parse_args()
 
     fx = BENCH / "fixtures" / a.name
@@ -120,6 +121,8 @@ def main() -> None:
     from replay_reference import replay
     for m in METHODS:
         for s in SPATIAL:
+            if a.combos and f"{m}_{s}" not in a.combos.split(","):
+                continue
             dst = BENCH / "golden" / a.name / f"{m}_{s}"
             replay(fx, dst, "out", m, s, a.crs)
             print("golden:", dst)
