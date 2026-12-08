@@ -34,13 +34,48 @@ pub struct Counts {
 /// Ingest, once per sensor pixel: NaN outside the ROI (DEM is NaN) and where the class is invalid.
 #[inline]
 pub fn masked(value: f64, class: f64, outside_roi: bool) -> f64 {
-    if outside_roi || INVALID_CLASSES.contains(&class) { f64::NAN } else { value }
+    // every invalid class is >= 200: one comparison settles the common cases (NaN, valid classes)
+    if outside_roi || (class >= 200.0 && INVALID_CLASSES.contains(&class)) { f64::NAN } else { value }
 }
 
 /// Ingest merge: Aqua only where Terra is NaN and Aqua is not.
 #[inline]
 pub fn merge(terra: f64, aqua: f64) -> f64 {
     if terra.is_nan() && !aqua.is_nan() { aqua } else { terra }
+}
+
+/// float64 to float16 bits, rounded to nearest-even in one step from all 52 mantissa bits, as
+/// numpy's `astype(float16)` (`npy_doublebits_to_halfbits`). `half::f16::from_f64` must not be
+/// used: on x86 it converts through f32 and so rounds twice, which moves values that lie just
+/// off a float16 tie.
+pub fn f16_bits(v: f64) -> u16 {
+    let d = v.to_bits();
+    let sign = ((d >> 48) & 0x8000) as u16;
+    let (exp, man) = (d & 0x7ff0_0000_0000_0000, d & 0x000f_ffff_ffff_ffff);
+    if exp >= 0x40f0_0000_0000_0000 {
+        // too large for float16, infinite or NaN (a NaN keeps its top payload bits and stays NaN)
+        if exp == 0x7ff0_0000_0000_0000 && man != 0 {
+            return sign + (0x7c00 + (man >> 42) as u16).max(0x7c01);
+        }
+        return sign + 0x7c00;
+    }
+    if exp <= 0x3f00_0000_0000_0000 {
+        // subnormal float16 or signed zero
+        if exp < 0x3e60_0000_0000_0000 {
+            return sign;
+        }
+        let mut sig = (0x0010_0000_0000_0000 + man) << ((exp >> 52) - 998);
+        if sig & 0x003f_ffff_ffff_ffff != 0x0010_0000_0000_0000 {
+            sig += 0x0010_0000_0000_0000; // half a unit, except on an exact tie whose kept bit is even
+        }
+        return sign + (sig >> 53) as u16;
+    }
+    let mut sig = man;
+    if sig & 0x0000_07ff_ffff_ffff != 0x0000_0200_0000_0000 {
+        sig += 0x0000_0200_0000_0000;
+    }
+    // a carry out of the mantissa increments the exponent, up to infinity
+    sign + ((exp - 0x3f00_0000_0000_0000) >> 42) as u16 + (sig >> 42) as u16
 }
 
 /// One output day from merged days t-3..=t+2 (`win[3]` is day t; frames are row-major `ny * nx`).
@@ -180,4 +215,39 @@ fn interpolate(s: &[f64; 6], method: Method) -> f64 {
         + (-p0 + p2) * u
         + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
         + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (float64 bits, float16 bits) from numpy 2.3.5 `astype(float16)`: values just off and
+    /// exactly on float16 ties, signed zeros, NaN, subnormals, underflow and overflow.
+    const NUMPY: [(u64, u16); 24] = [
+        (0x40518200000112e1, 0x5461), (0x4051820000000000, 0x5460), (0x4051860000000000, 0x5462),
+        (0x405181fffffeed1f, 0x5460), (0x4059000000000000, 0x5640), (0x0000000000000000, 0x0000),
+        (0x8000000000000000, 0x8000), (0x7ff8000000000000, 0x7e00), (0x3e45798ee2308c3a, 0x0000),
+        (0x40effe0000000000, 0x7c00), (0x40effdffae147ae1, 0x7bff), (0x3e70000000000000, 0x0001),
+        (0x3e60000000000000, 0x0000), (0x3e60000000000001, 0x0001), (0x3fd5555555555555, 0x3555),
+        (0x4040aaaaaaaaaaab, 0x502b), (0x4058fe0000000000, 0x5640), (0x4058ff0000000000, 0x5640),
+        (0x3e88000000000000, 0x0003), (0x3f10000000000000, 0x0400), (0x3f0ff80000000000, 0x03ff),
+        (0xc004000000000000, 0xc100), (0x7e37e43c8800759c, 0x7c00), (0x7ff0000000000000, 0x7c00),
+    ];
+
+    #[test]
+    fn float16_rounding_matches_numpy() {
+        for (d, h) in NUMPY {
+            assert_eq!(f16_bits(f64::from_bits(d)), h, "{d:#018x}");
+        }
+        // Optional bulk check: SNOWMAPPY_F16_VECTORS=<dir> holding f16_in.bin (float64) and
+        // f16_expected.bin (uint16), both little-endian, written from numpy.
+        let Ok(dir) = std::env::var("SNOWMAPPY_F16_VECTORS") else { return };
+        let read = |name: &str| std::fs::read(std::path::Path::new(&dir).join(name)).unwrap();
+        let (input, expected) = (read("f16_in.bin"), read("f16_expected.bin"));
+        assert_eq!(input.len() / 8, expected.len() / 2);
+        for (d, h) in input.chunks_exact(8).zip(expected.chunks_exact(2)) {
+            let (d, h) = (f64::from_le_bytes(d.try_into().unwrap()), u16::from_le_bytes(h.try_into().unwrap()));
+            assert_eq!(f16_bits(d), h, "{:#018x}", d.to_bits());
+        }
+    }
 }

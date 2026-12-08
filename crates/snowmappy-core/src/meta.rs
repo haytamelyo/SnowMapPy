@@ -45,8 +45,6 @@ pub struct Run<'a> {
     pub aqua: bool,
     pub crs: &'a str,
     pub roi_name: &'a str,
-    /// The command or API call, for `history`. Must not contain credentials or a project id.
-    pub command: &'a str,
     pub dtype: &'a str,
     pub layout: Layout,
     pub lat: &'a [f64],
@@ -152,7 +150,12 @@ pub fn global(r: &Run) -> Map<String, Value> {
         "platform_vocabulary": "GCMD Platform Keywords",
         "instrument": "MODIS",
         "instrument_vocabulary": "GCMD Instrument Keywords",
-        "history": format!("{now} SnowMapPy {VERSION}: {}", r.command),
+        // Written from the run parameters, never from the command line or call arguments: those
+        // can carry an Earth Engine project id and local paths.
+        "history": format!(
+            "{now} SnowMapPy {VERSION}: gap-fill interpolation_method={} spatial_correction_method={} output_dtype={} crs={}",
+            r.method.name(), r.spatial.name(), r.dtype, r.crs
+        ),
         "date_created": now,
         "creator_name": CREATOR_NAME,
         "creator_email": CREATOR_EMAIL,

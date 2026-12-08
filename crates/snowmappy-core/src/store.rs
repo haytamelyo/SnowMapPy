@@ -62,6 +62,17 @@ impl Var {
     fn read_all(&self) -> Res<Raw> {
         self.read(&self.array.shape().iter().map(|&s| 0..s).collect::<Vec<_>>())
     }
+
+    /// One stored chunk, decoded (full chunk shape, padded with the fill value at the array edge).
+    fn chunk(&self, index: &[u64]) -> Res<Raw> {
+        Ok(match self.meta["data_type"].as_str() {
+            Some("float64") => Raw::F64(self.array.retrieve_chunk(index)?),
+            Some("float32") => Raw::F32(self.array.retrieve_chunk(index)?),
+            Some("int64") => Raw::I64(self.array.retrieve_chunk(index)?),
+            Some("int32") => Raw::I32(self.array.retrieve_chunk(index)?),
+            other => return Err(format!("unsupported data type {other:?}").into()),
+        })
+    }
 }
 
 fn open_store(path: &Path) -> Res<Arc<FilesystemStore>> {
@@ -96,18 +107,19 @@ pub fn read_dem(path: &Path) -> Res<Vec<f64>> {
 }
 
 /// One sensor's cached raw stores: NDSI values and classes on a lat/lon/time grid (any dim order).
-/// Frames are read one input time chunk at a time, so every chunk is decoded exactly once.
 pub struct Sensor {
     val: Var,
     cls: Var,
     /// Epoch seconds of every time step, ascending.
     pub secs: Vec<i64>,
+    /// Calendar day (days since 1970-01-01) of every time step.
+    pub days: Vec<i64>,
     pub lat: Vec<f64>,
     pub lon: Vec<f64>,
+    /// Positions of the lat, lon and time dimensions in the stored arrays.
     axes: [usize; 3],
-    chunk_t: usize,
-    first: usize,
-    frames: Vec<Option<Vec<f64>>>,
+    /// Stored chunk shape, in the arrays' dimension order.
+    chunk: [usize; 3],
 }
 
 impl Sensor {
@@ -118,50 +130,70 @@ impl Sensor {
         let axis = |n: &str| dims.iter().position(|d| *d == n).ok_or(format!("{}: no {n} dimension", values.display()));
         let axes = [axis("lat")?, axis("lon")?, axis("time")?];
         let secs = read_time(&vs)?;
-        if cls.dims() != dims || cls.shape() != val.shape() || read_time(&cs)? != secs {
+        let chunk_of = |v: &Var| v.array.chunk_shape_usize(&[0, 0, 0]).map_err(|e| e.to_string());
+        let chunk: [usize; 3] = chunk_of(&val)?.try_into().map_err(|_| "NDSI_Snow_Cover must have 3 dimensions")?;
+        if cls.dims() != dims || cls.shape() != val.shape() || chunk_of(&cls)? != chunk || read_time(&cs)? != secs {
             return Err(format!("{} and {} are on different grids", values.display(), classes.display()).into());
         }
-        let chunk_t = val.meta["chunk_grid"]["configuration"]["chunk_shape"][axes[2]].as_u64().unwrap_or(1) as usize;
         let (lat, lon) = (read_coord(&vs, "lat")?, read_coord(&vs, "lon")?);
-        Ok(Sensor { val, cls, secs, lat, lon, axes, chunk_t, first: 0, frames: Vec::new() })
+        let days = secs.iter().map(|s| s.div_euclid(time::DAY)).collect();
+        Ok(Sensor { val, cls, secs, days, lat, lon, axes, chunk })
     }
 
-    /// The masked frame of calendar day `day` (days since 1970-01-01), `None` if the sensor has
-    /// no image that day. `outside[p]` marks pixels outside the ROI (DEM is NaN).
-    pub fn take(&mut self, day: i64, outside: &[bool]) -> Res<Option<Vec<f64>>> {
-        let Ok(i) = self.secs.binary_search_by_key(&day, |s| s.div_euclid(time::DAY)) else { return Ok(None) };
-        if !(self.first..self.first + self.frames.len()).contains(&i) {
-            self.load(i / self.chunk_t, outside)?;
-        }
-        Ok(self.frames[i - self.first].take())
+    /// Time steps per stored chunk.
+    pub fn chunk_t(&self) -> usize {
+        self.chunk[self.axes[2]]
     }
 
-    fn load(&mut self, block: usize, outside: &[bool]) -> Res<()> {
+    /// Put the masked values of calendar days `day0..day0 + frames.len()` into `frames`
+    /// (row-major `lat x lon` each), decoding every stored chunk once. `outside[p]` marks pixels
+    /// outside the ROI. With `merge`, a value only replaces a NaN (the Terra/Aqua merge);
+    /// otherwise every pixel of a day that has an image is overwritten. Days without an image
+    /// are left untouched.
+    pub fn scatter(&self, day0: i64, frames: &mut [Vec<f64>], outside: &[bool], merge: bool) -> Res<()> {
         let [ay, ax, at] = self.axes;
         let (ny, nx) = (self.lat.len(), self.lon.len());
-        let t = block * self.chunk_t..((block + 1) * self.chunk_t).min(self.secs.len());
-        let mut shape = [0; 3];
-        (shape[ay], shape[ax], shape[at]) = (ny, nx, t.len());
-        let ranges: Vec<_> = (0..3).map(|a| if a == at { t.start as u64..t.end as u64 } else { 0..shape[a] as u64 }).collect();
-        let (val, cls) = rayon::join(|| self.val.read(&ranges), || self.cls.read(&ranges));
-        let (val, cls) = (val?, cls?);
-        let strides = [shape[1] * shape[2], shape[2], 1];
-        let (sy, sx, st) = (strides[ay], strides[ax], strides[at]);
-        self.first = t.start;
-        self.frames = (0..t.len())
-            .into_par_iter()
-            .map(|d| {
-                let mut frame = vec![0.0; ny * nx];
-                for (y, row) in frame.chunks_exact_mut(nx).enumerate() {
-                    for (x, v) in row.iter_mut().enumerate() {
-                        let i = y * sy + x * sx + d * st;
-                        *v = kernels::masked(val.get(i), cls.get(i), outside[y * nx + x]);
+        let (cy, cx, ct) = (self.chunk[ay], self.chunk[ax], self.chunk[at]);
+        let i0 = self.days.partition_point(|d| *d < day0);
+        let i1 = self.days.partition_point(|d| *d < day0 + frames.len() as i64);
+        if i0 == i1 {
+            return Ok(());
+        }
+        // one task per band of chunk rows: bands[b][f] holds the rows of frame f in band b
+        let mut bands: Vec<Vec<&mut [f64]>> = (0..ny.div_ceil(cy)).map(|_| Vec::with_capacity(frames.len())).collect();
+        for frame in frames.iter_mut() {
+            frame.chunks_mut(cy * nx).zip(&mut bands).for_each(|(rows, band)| band.push(rows));
+        }
+        let strides = [self.chunk[1] * self.chunk[2], self.chunk[2], 1];
+        bands.into_par_iter().enumerate().try_for_each(|(by, mut band)| -> Res<()> {
+            for bx in 0..nx.div_ceil(cx) {
+                for bt in i0 / ct..=(i1 - 1) / ct {
+                    let mut index = [0u64; 3];
+                    (index[ay], index[ax], index[at]) = (by as u64, bx as u64, bt as u64);
+                    let (val, cls) = (self.val.chunk(&index)?, self.cls.chunk(&index)?);
+                    // the part of the chunk that is inside the array and the days asked for
+                    let mut ext = [0..0, 0..0, 0..0];
+                    ext[ay] = 0..cy.min(ny - by * cy);
+                    ext[ax] = 0..cx.min(nx - bx * cx);
+                    ext[at] = i0.max(bt * ct) - bt * ct..i1.min((bt + 1) * ct) - bt * ct;
+                    // frame of each time step of the chunk that is asked for
+                    let t_first = ext[at].start;
+                    let slot: Vec<usize> = ext[at].clone().map(|t| (self.days[bt * ct + t] - day0) as usize).collect();
+                    for a in ext[0].clone() {
+                        for b in ext[1].clone() {
+                            for c in ext[2].clone() {
+                                let (i, p) = (a * strides[0] + b * strides[1] + c, [a, b, c]);
+                                let (y, x, f) = (p[ay], bx * cx + p[ax], slot[p[at] - t_first]);
+                                let v = kernels::masked(val.get(i), cls.get(i), outside[(by * cy + y) * nx + x]);
+                                let dst = &mut band[f][y * nx + x];
+                                *dst = if merge { kernels::merge(*dst, v) } else { v };
+                            }
+                        }
                     }
                 }
-                Some(frame)
-            })
-            .collect();
-        Ok(())
+            }
+            Ok(())
+        })
     }
 }
 
@@ -181,7 +213,7 @@ impl Out for half::f16 {
         data_type::float16()
     }
     fn from_f64(v: f64) -> Self {
-        half::f16::from_f64(v)
+        half::f16::from_bits(kernels::f16_bits(v))
     }
 }
 
@@ -231,8 +263,9 @@ fn plain() -> ArrayMetadataOptions {
 pub const VAR: &str = "NDSI_Snow_Cover";
 
 impl Writer {
-    /// Create `<path>` (a `.zarr` directory, replaced if present) with coordinates and an empty
-    /// data variable of `times.len()` days. `yx` are the spatial dimension names.
+    /// Create `<path>` (a `.zarr` directory) with coordinates and an empty data variable of
+    /// `times.len()` days. An existing Zarr store at `path` is replaced; anything else there is
+    /// an error, so a wrong path never deletes other data. `yx` are the spatial dimension names.
     pub fn create<T: Out>(
         path: &Path,
         yx: [&str; 2],
@@ -243,6 +276,9 @@ impl Writer {
         coord_attrs: [Map<String, Value>; 4],
     ) -> Res<Writer> {
         if path.exists() {
+            if !path.join("zarr.json").is_file() && !path.join(".zgroup").is_file() {
+                return Err(format!("{} exists and is not a Zarr store; not overwriting it", path.display()).into());
+            }
             std::fs::remove_dir_all(path)?;
         }
         let store = open_store(path)?;
@@ -290,6 +326,7 @@ impl Writer {
     ) -> Res<()> {
         let shape: Vec<u64> = dims.iter().map(|_| values.len() as u64).collect();
         let mut b = ArrayBuilder::new(shape.clone(), shape.iter().map(|&s| s.max(1)).collect::<Vec<_>>(), dtype, Into::<FillValue>::into(fill));
+        b.bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(3, false))]);
         b.dimension_names(Some(dims.iter().copied())).attributes(attrs);
         let array = b.build(self.store.clone(), &format!("/{name}"))?;
         array.store_metadata_opt(&plain())?;

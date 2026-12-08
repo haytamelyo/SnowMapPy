@@ -1,7 +1,7 @@
 //! Development CLI of the core: runs the pipeline on cached raw stores (no network).
 //!   snowmappy-core run --from-fixture <dir> --out <dir> [--method nearest|linear|cubic]
 //!       [--spatial old|new|none] [--threads N] [--dtype float16|float32|float64]
-//!       [--chunk T,Y,X] [--shard T,Y,X] [--zstd LEVEL] [--name out]
+//!       [--chunk T,Y,X] [--shard T,Y,X] [--zstd LEVEL] [--name out] [--timings]
 
 use std::path::PathBuf;
 
@@ -50,14 +50,17 @@ fn main() -> snowmappy_core::Res<()> {
         },
         crs: fixture["crs"].as_str().unwrap_or("EPSG:4326"),
         roi_name: &roi_name,
-        command: &format!("snowmappy-core {}", args.join(" ")),
         counters_csv: true,
     };
     let name = get("--name").unwrap_or("out");
-    match get("--dtype").unwrap_or("float16") {
+    let spent = match get("--dtype").unwrap_or("float16") {
         "float16" => run_cached::<half::f16>(&input, &out, name, &opt),
         "float32" => run_cached::<f32>(&input, &out, name, &opt),
         "float64" => run_cached::<f64>(&input, &out, name, &opt),
         d => Err(format!("output dtype must be float16, float32 or float64, got {d:?}").into()),
+    }?;
+    if args.iter().any(|a| a == "--timings") {
+        eprintln!("{spent:.3?}");
     }
+    Ok(())
 }
