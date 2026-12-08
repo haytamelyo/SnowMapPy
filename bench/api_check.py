@@ -6,8 +6,9 @@ For each fixture (default: synth_small, synth_terra, synth_edge) x 9 option comb
 call of `modis_time_series_cloud` is made with the reference (in its own venv) and with the new
 package, on the same datasets. It checks that
   - the store written by the new package passes both judges against the golden;
-  - the returned dataset has the reference's dims, dtype (float64), coordinates and values,
-    bit for bit (NaN in the same places, same sign of zero);
+  - the returned dataset has the reference's dims, dtype (float64) and coordinates, and the
+    values of the reference's saved store, bit for bit (NaN in the same places, same sign of
+    zero); the reference itself returns the values from before the rounding to float16;
   - the returned counters dictionary is equal.
 Once per fixture, `process_modis_ndsi_cloud` runs with the Earth Engine loader replaced by the
 fixture, with and without `save_original_data`: both judges again, and the saved originals must
@@ -133,8 +134,11 @@ for name in a.fixtures:
             problems += [f"{tag}: {p}" for p in judged(golden / tag, out)[:1]]
             problems += [f"{tag}: returned {k} {info[k] if k != 'counters' else 'differ'}, reference {want[k] if k != 'counters' else ''}"
                          for k in ("dims", "dtype", "time", "counters") if info[k] != want[k]]
+            # since 1.0.0 the functions return the values of the saved file:
+            # the reference's own saved store is the expected result, not its in-memory array
+            saved = xr.open_zarr(ref / tag / "out.zarr")[VAR].transpose("lat", "lon", "time").values.astype(np.float64)
             for k, got in arrays.items():
-                exp = want_arrays[k]
+                exp = saved if k == "values" else want_arrays[k]
                 if got.shape != exp.shape or got.dtype != exp.dtype or not same_bits(got, exp).all():
                     problems.append(f"{tag}: returned {k} differs from the reference's")
         # without counters: empty lists and no CSV, as the reference
@@ -153,21 +157,20 @@ for name in a.fixtures:
             if save:
                 problems += [f"saved originals: {p}" for p in compare(fixture, out)[:1]]
 
-        # the command line, on the same stand-in loader (it writes no float64 copy)
+        # the command line, on the same stand-in loader
         from SnowMapPy import cli
-        from SnowMapPy.cloud import processor
         out, argv = tmp / "cli", sys.argv
         sys.argv = ["snowmappy", "-p", "no-project", "-s", __file__, "--start", "2000-01-01", "--end", "2000-12-31",
                     "-o", str(out), "-n", "out", "--export-counters-csv"]
         try:
             code = cli.run_cli()
         finally:
-            sys.argv, processor._RETURN_FLOAT64 = argv, True
+            sys.argv = argv
         problems += [f"command line: {p}" for p in ([f"exit code {code}"] if code else judged(golden / "nearest_old", out))[:1]]
     except Exception as e:  # a crash is a failure of this fixture, not of the whole check
         problems.append(f"{type(e).__name__}: {str(e)[-300:]}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     failed += bool(problems)
-    print(f"{name}: {'FAIL ' + '; '.join(problems[:5]) if problems else 'PASS (9 combos through the API, returned values equal the reference; top-level function and command line)'}")
+    print(f"{name}: {'FAIL ' + '; '.join(problems[:5]) if problems else 'PASS (9 combos through the API, returned values equal the store saved by the reference; top-level function and command line)'}")
 sys.exit(1 if failed else 0)

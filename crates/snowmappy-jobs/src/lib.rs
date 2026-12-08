@@ -1,0 +1,428 @@
+//! Jobs on disk: one folder per job under a jobs folder that the desktop
+//! app, the MCP server and the command line share. A job runs in its own worker process, so it
+//! outlives whoever started it; everything known about a job is read from its folder:
+//!
+//!   job.json     the validated request, written once (no token, no project id)
+//!   lock         held by the worker while it lives
+//!   status.json  state and progress, replaced by the worker about once a second
+//!   cancel       empty marker: the worker stops at the next block and keeps what is written
+//!   log.txt      what happened, one line per event
+//!
+//! States: queued, computing, done, failed, cancelled, and interrupted (the worker is gone and
+//! the job is not finished). Cancelled, failed and interrupted jobs can be resumed.
+
+pub mod results;
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use snowmappy_core::kernels::{Method, Spatial};
+use snowmappy_core::pipeline::{Options, Progress, Source, run_cached};
+use snowmappy_core::store::{Cached, Layout, VAR};
+pub use snowmappy_core::Res;
+use snowmappy_core::time;
+
+const FINISHED: [&str; 3] = ["done", "failed", "cancelled"];
+/// A job that was just started shows as queued for this long before a free lock means "interrupted".
+const START_GRACE: i64 = 15;
+
+/// The jobs folder: `SNOWMAPPY_JOBS` if set, else `%LOCALAPPDATA%\SnowMapPy\jobs` on Windows
+/// and `~/.local/share/SnowMapPy/jobs` elsewhere.
+pub fn default_folder() -> Res<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    var("SNOWMAPPY_JOBS")
+        .or_else(|| var("LOCALAPPDATA").map(|d| d.join("SnowMapPy").join("jobs")))
+        .or_else(|| var("HOME").map(|d| d.join(".local/share/SnowMapPy/jobs")))
+        .ok_or_else(|| "no place for the jobs folder: set SNOWMAPPY_JOBS".into())
+}
+
+fn text<'a>(request: &'a Value, key: &str, default: &'a str) -> Res<&'a str> {
+    match &request[key] {
+        Value::Null => Ok(default),
+        Value::String(s) => Ok(s),
+        other => Err(format!("{key} must be text, got {other}").into()),
+    }
+}
+
+/// What a folder of saved inputs holds: its days, its grid and its sensors.
+pub fn inspect(input: &Path) -> Res<Value> {
+    if let Some(missing) = ["MOD.zarr", "MOD_class.zarr", "DEM.zarr"].iter().find(|n| !input.join(n).is_dir()) {
+        return Err(format!("{missing} not found in {}", input.display()).into());
+    }
+    let source = Cached::in_dir(input)?;
+    let times = source.terra_times();
+    let (first, last) = (*times.first().ok_or("no Terra image")?, times[times.len() - 1]);
+    Ok(json!({
+        "first_day": time::iso_date(first), "last_day": time::iso_date(last), "days": (last - first) / time::DAY + 1,
+        "rows": source.lat().len(), "cols": source.lon().len(), "aqua": source.has_aqua(),
+    }))
+}
+
+/// Check a request and fill in its defaults: what `job.json` holds (with `input`, what
+/// `inspect` found). Runs nothing.
+/// Keys: `from_cached` (folder of raw stores), `out_dir`, `name` (default "out"), `method`
+/// (nearest, linear, cubic), `spatial` (elevation_mean, neighbor_based, none), `dtype`
+/// (float16, float32, float64, uint8), `threads` (compute threads; 0, the default: all cores),
+/// `crs` (EPSG:4326 only for now), `overwrite`.
+pub fn validate(request: &Value) -> Res<Value> {
+    let known = ["from_cached", "out_dir", "name", "method", "spatial", "dtype", "threads", "crs", "overwrite"];
+    if let Some(key) = request.as_object().ok_or("the request must be a JSON object")?.keys().find(|k| !known.contains(&k.as_str())) {
+        return Err(format!("unknown key {key:?}; known keys: {}", known.join(", ")).into());
+    }
+    let input = text(request, "from_cached", "")?;
+    if input.is_empty() {
+        return Err("this build runs on inputs already on disk only: give from_cached, a folder holding MOD.zarr, MOD_class.zarr, DEM.zarr (and MYD.zarr, MYD_class.zarr)".into());
+    }
+    let found = inspect(Path::new(input))?;
+    if found["days"].as_i64().unwrap_or(0) < 6 {
+        return Err(format!("{input} holds {} days: at least 6 are needed (3 before and 2 after each output day)", found["days"]).into());
+    }
+    let (out_dir, name) = (text(request, "out_dir", "")?, text(request, "name", "out")?);
+    if out_dir.is_empty() {
+        return Err("out_dir is required: the folder that will hold <name>.zarr".into());
+    }
+    if !matches!(Path::new(name).components().collect::<Vec<_>>()[..], [std::path::Component::Normal(_)]) {
+        return Err(format!("name must be a plain file name, got {name:?}").into());
+    }
+    let method = text(request, "method", "nearest")?;
+    if !["nearest", "linear", "cubic"].contains(&method) {
+        return Err(format!("method must be nearest, linear or cubic, got {method:?}").into());
+    }
+    let spatial = match text(request, "spatial", "elevation_mean")? {
+        "old" | "elevation_mean" => "elevation_mean",
+        "new" | "neighbor_based" => "neighbor_based",
+        "none" => "none",
+        s => return Err(format!("spatial must be elevation_mean, neighbor_based or none, got {s:?}").into()),
+    };
+    let dtype = text(request, "dtype", "float16")?;
+    if !["float16", "float32", "float64", "uint8"].contains(&dtype) {
+        return Err(format!("dtype must be float16, float32, float64 or uint8, got {dtype:?}").into());
+    }
+    if dtype == "uint8" && method != "nearest" {
+        return Err("dtype uint8 is for the nearest method only: the other methods give fractions".into());
+    }
+    let threads = match &request["threads"] {
+        Value::Null => 0,
+        n => n.as_u64().ok_or(format!("threads must be a whole number, 0 for all cores, got {n}"))?,
+    };
+    let crs = text(request, "crs", "EPSG:4326")?;
+    if crs != "EPSG:4326" {
+        return Err(format!("crs {crs}: jobs run in EPSG:4326 only for now (the Python package handles other coordinate systems)").into());
+    }
+    let overwrite = request["overwrite"].as_bool().unwrap_or(false);
+    let output = Path::new(out_dir).join(format!("{name}.zarr"));
+    if output.exists() && !overwrite {
+        return Err(format!("{} exists: choose another name or set overwrite", output.display()).into());
+    }
+    Ok(json!({
+        "from_cached": input, "input": found, "out_dir": out_dir, "name": name, "method": method, "spatial": spatial,
+        "dtype": dtype, "threads": threads, "crs": crs, "overwrite": overwrite,
+    }))
+}
+
+/// Replace a small file in one step. Another process may be reading it: Windows then refuses
+/// the rename for a moment, so it is tried again.
+fn replace(path: &Path, content: &str) -> Res<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, content)?;
+    for _ in 0..100 {
+        match fs::rename(&tmp, path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::thread::sleep(Duration::from_millis(20)),
+            done => return Ok(done?),
+        }
+    }
+    Err(format!("cannot replace {}", path.display()).into())
+}
+
+fn log(dir: &Path, line: &str) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(dir.join("log.txt")) {
+        let _ = writeln!(file, "{} {line}", time::iso_datetime(time::now()));
+    }
+}
+
+/// A job folder must be a plain name under the jobs folder.
+fn folder(jobs: &Path, id: &str) -> Res<PathBuf> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(format!("{id:?} is not a job id").into());
+    }
+    Ok(jobs.join(id))
+}
+
+/// Start the worker of a job, detached: it goes on when this process ends.
+fn spawn(worker: &Path, jobs: &Path, id: &str, resume: bool) -> Res<()> {
+    let mut cmd = Command::new(worker);
+    cmd.arg("job-run").arg(jobs).arg(id).args(resume.then_some("--resume"));
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        unsafe extern "system" {
+            fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        }
+        // A child gets every inheritable handle of its parent. If this process writes to a
+        // pipe, the worker would hold that pipe open and its reader would wait for the worker.
+        for handle in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+            unsafe { SetHandleInformation(handle, 1, 0) }; // HANDLE_FLAG_INHERIT off
+        }
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200); // no console window, its own process group
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0); // its own process group: Ctrl-C in the terminal that started it does not reach it
+    }
+    cmd.spawn().map_err(|e| format!("cannot start the worker {}: {e}", worker.display()))?;
+    Ok(())
+}
+
+/// Validate a request, write its job folder and start its worker (`worker` is a program that
+/// answers `job-run <jobs> <id>`, such as the one calling this). Returns the job id.
+pub fn start(jobs: &Path, request: &Value, worker: &Path) -> Res<String> {
+    let request = validate(request)?;
+    let now = time::now();
+    let stamp: String = time::iso_datetime(now).chars().filter(char::is_ascii_digit).collect();
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.subsec_millis();
+    let id = format!("{}-{}-{millis:03}", &stamp[..8], &stamp[8..14]);
+    let dir = folder(jobs, &id)?;
+    fs::create_dir_all(jobs)?;
+    fs::create_dir(&dir).map_err(|e| format!("cannot make the job folder {}: {e}", dir.display()))?;
+    fs::write(dir.join("job.json"), serde_json::to_string_pretty(&request)?)?;
+    replace(&dir.join("status.json"), &json!({"state": "queued", "heartbeat": now}).to_string())?;
+    log(&dir, "queued");
+    spawn(worker, jobs, &id, false)?;
+    Ok(id)
+}
+
+/// The content of `status.json`, with the job id and its request. A job whose worker is gone
+/// before the end reads as "interrupted".
+pub fn status(jobs: &Path, id: &str) -> Res<Value> {
+    let dir = folder(jobs, id)?;
+    let read = |name: &str| -> Res<Value> {
+        Ok(serde_json::from_str(&fs::read_to_string(dir.join(name)).map_err(|_| format!("no job {id}"))?)?)
+    };
+    let mut status = read("status.json")?;
+    let unfinished = |status: &Value| {
+        let state = status["state"].as_str().unwrap_or("");
+        let just_started = state == "queued" && time::now() - status["heartbeat"].as_i64().unwrap_or(0) < START_GRACE;
+        !FINISHED.contains(&state) && !just_started
+    };
+    if unfinished(&status) {
+        // the worker holds the lock for as long as it lives, and writes its last state before it lets go
+        let free = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("lock")).is_ok_and(|f| f.try_lock().is_ok());
+        if free {
+            // it may have ended between the two looks: with the lock free, what the file says now is its last word
+            status = read("status.json")?;
+            if unfinished(&status) {
+                status["state"] = json!("interrupted");
+            }
+        }
+    }
+    status["id"] = json!(id);
+    status["request"] = read("job.json")?;
+    Ok(status)
+}
+
+/// Ask a job to stop. Its worker finishes the block in work; what is written stays readable.
+pub fn cancel(jobs: &Path, id: &str) -> Res<Value> {
+    let current = status(jobs, id)?;
+    if !FINISHED.contains(&current["state"].as_str().unwrap_or("")) {
+        File::create(folder(jobs, id)?.join("cancel"))?;
+    }
+    status(jobs, id)
+}
+
+/// Go on with a cancelled, failed or interrupted job from what its output already holds.
+pub fn resume(jobs: &Path, id: &str, worker: &Path) -> Res<Value> {
+    let state = status(jobs, id)?["state"].as_str().unwrap_or("").to_owned();
+    if !["cancelled", "failed", "interrupted"].contains(&state.as_str()) {
+        return Err(format!("job {id} is {state}: only a cancelled, failed or interrupted job can be resumed").into());
+    }
+    let dir = folder(jobs, id)?;
+    let _ = fs::remove_file(dir.join("cancel"));
+    replace(&dir.join("status.json"), &json!({"state": "queued", "heartbeat": time::now()}).to_string())?;
+    log(&dir, "queued again (resume)");
+    spawn(worker, jobs, id, true)?;
+    status(jobs, id)
+}
+
+/// Every job of the folder, newest first.
+pub fn list(jobs: &Path) -> Res<Vec<Value>> {
+    let mut ids: Vec<String> = match fs::read_dir(jobs) {
+        Ok(entries) => entries.flatten().filter(|e| e.path().join("job.json").is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+        Err(_) => Vec::new(),
+    };
+    ids.sort_by(|a, b| b.cmp(a));
+    Ok(ids.iter().filter_map(|id| status(jobs, id).ok()).collect())
+}
+
+/// The worker: run one job to its end, keeping `status.json` current. One job computes at a
+/// time; the others wait as "queued".
+pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
+    let dir = folder(jobs, id)?;
+    let open = |path: PathBuf| OpenOptions::new().write(true).create(true).truncate(false).open(path);
+    let (lock, queue) = (open(dir.join("lock"))?, open(jobs.join("queue.lock"))?);
+    // `status` takes this lock for an instant to see if a worker lives, hence the second tries
+    let mut tries = 0;
+    while lock.try_lock().is_err() {
+        tries += 1;
+        if tries == 20 {
+            return Err(format!("job {id} is already running").into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    while queue.try_lock().is_err() {
+        if dir.join("cancel").exists() {
+            let _ = fs::remove_file(dir.join("cancel"));
+            replace(&dir.join("status.json"), &json!({"state": "cancelled", "heartbeat": time::now()}).to_string())?;
+            log(&dir, "cancelled while queued");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let job: Value = serde_json::from_str(&fs::read_to_string(dir.join("job.json"))?)?;
+    let field = |key: &str| job[key].as_str().unwrap_or_default();
+    let (start, cancelled, peak) = (Instant::now(), AtomicBool::new(false), Mutex::new(0u64));
+    let (written_at, last) = (Mutex::new(None::<Instant>), Mutex::new(None::<Progress>));
+    let write = |state: &str, p: Option<Progress>, error: Option<&str>| {
+        let ram = memory_stats::memory_stats().map_or(0, |m| m.physical_mem as u64);
+        let mut peak = peak.lock().unwrap();
+        *peak = ram.max(*peak);
+        let mut status = json!({
+            "state": state, "heartbeat": time::now(), "elapsed_s": (start.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            "ram_mb": ram >> 20, "peak_ram_mb": *peak >> 20, "pid": std::process::id(),
+            "output": Path::new(field("out_dir")).join(format!("{}.zarr", field("name"))),
+        });
+        if let Some(p) = p {
+            for (key, days) in [("days_in", p.days_in), ("days_out", p.days_out), ("ingested", p.ingested), ("computed", p.computed), ("written", p.written)] {
+                status[key] = json!(days);
+            }
+        }
+        if let Some(error) = error {
+            status["error"] = json!(error);
+        }
+        let _ = replace(&dir.join("status.json"), &status.to_string());
+    };
+    // about once a second: the status, and a look at the cancel marker
+    let progress = |p: Progress| {
+        *last.lock().unwrap() = Some(p);
+        let mut at = written_at.lock().unwrap();
+        if at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            *at = Some(Instant::now());
+            write("computing", Some(p), None);
+            if dir.join("cancel").exists() {
+                cancelled.store(true, Relaxed);
+            }
+        }
+        !cancelled.load(Relaxed)
+    };
+    log(&dir, if resume { "started (resume)" } else { "started" });
+    write("computing", None, None);
+
+    let roi_name = Path::new(field("from_cached")).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let opt = Options {
+        method: match field("method") {
+            "linear" => Method::Linear,
+            "cubic" => Method::Cubic,
+            _ => Method::Nearest,
+        },
+        spatial: match field("spatial") {
+            "neighbor_based" => Spatial::NeighborBased,
+            "none" => Spatial::None,
+            _ => Spatial::ElevationMean,
+        },
+        threads: job["threads"].as_u64().unwrap_or(0) as usize,
+        layout: Layout { chunk: [32, 64, 64], zstd_level: 15, time_last: false },
+        crs: field("crs"),
+        projection: None,
+        roi_name: &roi_name,
+        var_name: VAR,
+        counters_csv: true,
+        resume,
+        checkpoint: Duration::from_secs(1),
+        progress: Some(&progress),
+    };
+    let (input, out, name) = (Path::new(field("from_cached")), Path::new(field("out_dir")), field("name"));
+    let done = match field("dtype") {
+        "float32" => run_cached::<f32>(input, out, name, &opt),
+        "float64" => run_cached::<f64>(input, out, name, &opt),
+        "uint8" => run_cached::<u8>(input, out, name, &opt),
+        _ => run_cached::<half::f16>(input, out, name, &opt),
+    };
+    let last = *last.lock().unwrap();
+    match done {
+        Ok(_) => {
+            write("done", last, None);
+            log(&dir, "done");
+        }
+        Err(_) if cancelled.load(Relaxed) => {
+            let _ = fs::remove_file(dir.join("cancel"));
+            write("cancelled", last, None);
+            log(&dir, "cancelled");
+        }
+        Err(e) => {
+            write("failed", last, Some(&e.to_string()));
+            log(&dir, &format!("failed: {e}"));
+        }
+    }
+    Ok(())
+}
+
+/// The command line (`snowmappy-job`), also what a host program hands its arguments to so that
+/// it can serve as the worker. Answers are JSON.
+///   start --from-cached DIR --out DIR [--name N] [--method M] [--spatial S] [--dtype D] [--threads N] [--overwrite]
+///   status ID | cancel ID | resume ID | list        (all take [--jobs DIR])
+///   job-run JOBS ID [--resume]                      (the worker; started by start and resume)
+///   info STORE | pixel STORE LON LAT | picture STORE STEP OUT.png      (reading a result back)
+pub fn cli(args: &[String]) -> Res<String> {
+    let get = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str);
+    let jobs = || get("--jobs").map_or_else(default_folder, |d| Ok(PathBuf::from(d)));
+    let id = || args.get(1).map(String::as_str).ok_or("which job? give its id");
+    let arg = |i: usize, what: &str| args.get(i).map(String::as_str).ok_or(format!("{what} is missing"));
+    let me = std::env::current_exe()?;
+    let pretty = |v: Value| Ok(serde_json::to_string_pretty(&v)?);
+    match args.first().map(String::as_str) {
+        Some("job-run") => {
+            let (jobs, id) = (args.get(1).ok_or("job-run JOBS ID")?, args.get(2).ok_or("job-run JOBS ID")?);
+            run(Path::new(jobs), id, args.iter().any(|a| a == "--resume"))?;
+            Ok(String::new())
+        }
+        Some("start") => {
+            let mut request = json!({"overwrite": args.iter().any(|a| a == "--overwrite")});
+            for (flag, key) in [("--from-cached", "from_cached"), ("--out", "out_dir"), ("--name", "name"), ("--method", "method"), ("--spatial", "spatial"), ("--dtype", "dtype"), ("--crs", "crs")] {
+                if let Some(value) = get(flag) {
+                    request[key] = json!(value);
+                }
+            }
+            if let Some(n) = get("--threads") {
+                request["threads"] = json!(n.parse::<u64>().map_err(|_| format!("--threads must be a whole number, got {n:?}"))?);
+            }
+            let jobs = jobs()?;
+            fs::create_dir_all(&jobs)?;
+            pretty(json!({"id": start(&jobs, &request, &me)?}))
+        }
+        Some("status") => pretty(status(&jobs()?, id()?)?),
+        Some("cancel") => pretty(cancel(&jobs()?, id()?)?),
+        Some("resume") => pretty(resume(&jobs()?, id()?, &me)?),
+        Some("list") => pretty(Value::Array(list(&jobs()?)?)),
+        Some("info") => pretty(results::Store::open(Path::new(arg(1, "the result folder")?))?.info()?),
+        Some("pixel") => {
+            let degrees = |i, what| arg(i, what)?.parse::<f64>().map_err(|_| format!("{what} must be a number").into());
+            let (lon, lat): (Res<f64>, Res<f64>) = (degrees(2, "the longitude"), degrees(3, "the latitude"));
+            pretty(results::Store::open(Path::new(arg(1, "the result folder")?))?.pixel(lon?, lat?)?)
+        }
+        Some("picture") => {
+            let step = arg(2, "the time step")?.parse().map_err(|_| "the time step must be a whole number, 0 for the first day")?;
+            let picture = results::Store::open(Path::new(arg(1, "the result folder")?))?.picture(step, 2048)?;
+            fs::write(arg(3, "the PNG file to write")?, picture.png()?)?;
+            pretty(json!({"width": picture.width, "height": picture.height, "bounds": picture.bounds}))
+        }
+        _ => Err("usage: snowmappy-job start|status|cancel|resume|list|info|pixel|picture (see crates/snowmappy-jobs/src/lib.rs)".into()),
+    }
+}

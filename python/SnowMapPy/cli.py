@@ -347,9 +347,7 @@ def run_interactive():
         start_time = time.time()
         
         # Import processor
-        from .cloud import processor
-        processor._RETURN_FLOAT64 = False  # the returned dataset is not used here
-        process_modis_ndsi_cloud = processor.process_modis_ndsi_cloud
+        from .cloud.processor import process_modis_ndsi_cloud
         
         # Map technical names to internal names
         spatial_map = {
@@ -432,6 +430,9 @@ Examples:
                         help='Spatial correction method (default: elevation_mean)')
     parser.add_argument('--crs', type=str, default='EPSG:4326', help='CRS (default: EPSG:4326)')
     parser.add_argument('--save-original', action='store_true', help='Save original data')
+    parser.add_argument('--output-dtype', type=str, default='float16',
+                        choices=['float16', 'float32', 'float64', 'uint8'],
+                        help='Stored data type (default: float16; uint8 only with nearest)')
     parser.add_argument('--save-counters', '--export-counters-csv', dest='save_counters', action='store_true',
                         help='Save pixel counters CSV')
     parser.add_argument('--version', action='version', version=f'SnowMapPy v{__version__}')
@@ -474,9 +475,7 @@ Examples:
     print_banner()
     
     try:
-        from .cloud import processor
-        processor._RETURN_FLOAT64 = False  # the returned dataset is not used here
-        process_modis_ndsi_cloud = processor.process_modis_ndsi_cloud
+        from .cloud.processor import process_modis_ndsi_cloud
         
         result, counters = process_modis_ndsi_cloud(
             project_name=args.project,
@@ -487,6 +486,7 @@ Examples:
             file_name=output_name,
             crs=args.crs,
             save_original_data=args.save_original,
+            output_dtype=args.output_dtype,
             interpolation_method=args.interpolation,
             spatial_correction_method=spatial_map[args.spatial_correction],
             verbose=True,

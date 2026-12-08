@@ -53,10 +53,10 @@ fn main() -> snowmappy_core::Res<()> {
             time_last: args.iter().any(|a| a == "--time-last"),
         },
         crs: fixture["crs"].as_str().unwrap_or("EPSG:4326"),
+        projection: None,
         roi_name: &roi_name,
         var_name: snowmappy_core::store::VAR,
         counters_csv: true,
-        float64_copy: None,
         resume: args.iter().any(|a| a == "--resume"),
         checkpoint: std::time::Duration::from_secs_f64(get("--checkpoint-seconds").map(str::parse).transpose()?.unwrap_or(1.0)),
         progress: Some(&go_on),
@@ -66,7 +66,8 @@ fn main() -> snowmappy_core::Res<()> {
         "float16" => run_cached::<half::f16>(&input, &out, name, &opt),
         "float32" => run_cached::<f32>(&input, &out, name, &opt),
         "float64" => run_cached::<f64>(&input, &out, name, &opt),
-        d => Err(format!("output dtype must be float16, float32 or float64, got {d:?}").into()),
+        "uint8" => run_cached::<u8>(&input, &out, name, &opt),
+        d => Err(format!("output dtype must be float16, float32, float64 or uint8, got {d:?}").into()),
     }?;
     if args.iter().any(|a| a == "--timings") {
         eprintln!("{spent:.3?}");

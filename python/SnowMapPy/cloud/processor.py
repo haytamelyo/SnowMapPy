@@ -19,10 +19,7 @@ bit, to those of the published version (haytamelyo/SnowMapPy @ 5e13e83).
 Authors: Haytam Elyoussfi, Hatim Bechri
 """
 
-import atexit
 import os
-import shutil
-import tempfile
 from typing import Literal, Optional, Tuple
 
 import numpy as np
@@ -46,9 +43,6 @@ SpatialCorrectionMethod = Literal["old", "new", "none", "elevation_mean", "neigh
 VALID_OUTPUT_DTYPES = ['float16', 'float32', 'float64']
 
 CLASS_VAR = 'NDSI_Snow_Cover_Class'
-# The returned dataset holds float64 values (see `_gap_fill`). The command line never reads it
-# and turns this off: no float64 copy is written, the stored output is returned instead.
-_RETURN_FLOAT64 = True
 
 # The published time loop and its helpers: kept for existing users, imported (with numba) on first use
 _LEGACY = ('process_files_array', '_prepare_dem_data', '_load_or_create_nan_array')
@@ -72,8 +66,12 @@ def _validate_output_dtype(dtype: str) -> str:
     """
     dtype_lower = dtype.lower().strip()
 
+    # uint8 is the one integer type accepted, with the nearest method only (see `_validate_uint8`)
+    if dtype_lower == 'uint8':
+        return dtype_lower
+
     # Check for integer types and reject them
-    integer_types = ['int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64']
+    integer_types = ['int8', 'int16', 'int32', 'int64', 'uint16', 'uint32', 'uint64']
     if dtype_lower in integer_types:
         raise ValueError(
             f"Invalid output_dtype '{dtype}'. Integer types are not supported because:\n"
@@ -92,6 +90,18 @@ def _validate_output_dtype(dtype: str) -> str:
         )
 
     return dtype_lower
+
+
+def _validate_uint8(output_dtype: str, interpolation_method: str) -> None:
+    """uint8 stores whole numbers 0-100 and 255 for missing pixels (read back as NaN). It loses
+    nothing with 'nearest' on MODIS data, which are whole numbers; 'linear' and 'cubic' give
+    fractions, so they are refused. A run whose values are not whole numbers stops with an error."""
+    if output_dtype == 'uint8' and interpolation_method != 'nearest':
+        raise ValueError(
+            f"output_dtype 'uint8' is only available with interpolation_method 'nearest' "
+            f"(got '{interpolation_method}'): the other methods give fractions, which uint8 cannot hold.\n"
+            f"Use 'float16' (the default)."
+        )
 
 
 def _validate_methods(interpolation_method: str, spatial_correction_method: str) -> Tuple[str, str]:
@@ -151,20 +161,45 @@ def _window(values, n_sensors: int) -> int:
     return int(max(1, min(64, 256e6 // max(frame, 1))))
 
 
+def _grid(target_crs, lat, lon):
+    """The CRS as the core takes it: its name and, for anything but EPSG:4326, its description.
+
+    The core has no projection library, so pyproj describes the CRS here: the CF attributes of
+    the grid mapping and of the two axes, and the bounds of the grid in degrees.
+    """
+    crs = str(target_crs) if target_crs else "EPSG:4326"
+    if crs.upper() == "EPSG:4326":
+        return "EPSG:4326", None
+    import json
+    from pyproj import CRS, Transformer
+    target = CRS.from_user_input(crs)
+    axes = {a.get("axis"): a for a in target.cs_to_cf()}
+    if not {"X", "Y"} <= set(axes):
+        raise ValueError(f"CRS {crs} has no X and Y axes")
+
+    def edges(c):
+        c = np.asarray(c, dtype=np.float64)
+        step = (c[-1] - c[0]) / (len(c) - 1) if len(c) > 1 else 0.0
+        return sorted((float(c[0] - step / 2), float(c[-1] + step / 2)))
+
+    (south, north), (west, east) = edges(lat), edges(lon)
+    bounds = Transformer.from_crs(target, "EPSG:4326", always_xy=True).transform_bounds(west, south, east, north, densify_pts=21)
+    if not np.all(np.isfinite(bounds)):
+        raise ValueError(f"the grid lies outside the area where {crs} is defined")
+    return target.to_string(), json.dumps({"grid_mapping": target.to_cf(), "y": axes["Y"], "x": axes["X"], "bounds": list(bounds)})
+
+
 def _gap_fill(start, output_zarr, file_name, *, roi_name, var_name, interpolation_method,
-              spatial_correction_method, verbose, save_pixel_counters, output_dtype, target_crs):
+              spatial_correction_method, verbose, save_pixel_counters, output_dtype, target_crs, grid):
     """Run the core and return what the public functions return.
 
-    `start(options)` runs it on a data source. The returned dataset holds float64 values, as
-    the published version returned them, read lazily: from the output itself when it is
-    float64, else from a temporary float64 copy written during the run (deleted at exit).
+    `start(options)` runs it on a data source whose `grid` is (lat, lon), the coordinates of
+    the rows and columns in the units of `target_crs`. The returned dataset holds the values of the
+    saved file, read lazily (dask) and presented as float64 with dims (lat, lon, time): what
+    is analysed in memory is what is on disk. The published version returned the float64
+    values from before the rounding to the stored type; for 'linear' and 'cubic' stored as
+    float16 they differ from the saved ones by up to 0.03.
     """
-    copy = None
-    if output_dtype != 'float64' and _RETURN_FLOAT64:
-        folder = tempfile.mkdtemp(prefix="snowmappy-")
-        atexit.register(shutil.rmtree, folder, ignore_errors=True)
-        copy = os.path.join(folder, f"{file_name}.zarr")
-
     bar = None
     if verbose:
         from tqdm import tqdm
@@ -175,12 +210,13 @@ def _gap_fill(start, output_zarr, file_name, *, roi_name, var_name, interpolatio
         bar.n = computed
         bar.refresh()
 
+    crs, projection = _grid(target_crs, *grid)
     options = dict(
         method=interpolation_method, spatial=spatial_correction_method, dtype=output_dtype,
         threads=0, chunk=(32, 64, 64), zstd_level=15,
-        crs=str(target_crs).upper() if target_crs else "EPSG:4326",
+        crs=crs, projection=projection,
         roi_name=roi_name, var_name=var_name, counters_csv=bool(save_pixel_counters),
-        resume=False, float64_copy=copy, progress=progress if verbose else None,
+        resume=False, progress=progress if verbose else None,
     )
     try:
         start(options)
@@ -201,7 +237,11 @@ def _gap_fill(start, output_zarr, file_name, *, roi_name, var_name, interpolatio
         if verbose:
             print_success("Pixel counters saved")
 
-    ds_out = xr.open_dataset(copy or path, engine="zarr", chunks=None)[[var_name]].transpose('lat', 'lon', 'time')
+    # one dask chunk per stored block of days, so a selection reads only the blocks it needs
+    ds_out = xr.open_dataset(path, engine="zarr", chunks={'time': options['chunk'][0]})[[var_name]]
+    if 'y' in ds_out.dims:  # a projected CRS is stored as y/x; the functions return lat/lon as before
+        ds_out = ds_out.rename({'y': 'lat', 'x': 'lon'})
+    ds_out = ds_out.astype(np.float64).transpose('lat', 'lon', 'time')
     if verbose:
         print_success("Processing complete!")
     return ds_out, counters
@@ -279,18 +319,21 @@ def modis_time_series_cloud(
         Save pixel counters to CSV. Default False.
     output_dtype : str
         Data type of the stored output: 'float16' (default), 'float32', or 'float64'.
+        'uint8' is accepted with 'nearest' only (whole numbers 0-100, 255 = missing).
     target_crs : str, optional
         Coordinate reference system of the grid (default: EPSG:4326).
 
     Returns
     -------
     Tuple[xr.Dataset, dict]
-        Processed NDSI dataset, dims (lat, lon, time), float64, read lazily from disk; and
+        Processed NDSI dataset, dims (lat, lon, time): the values of the saved file as
+        float64, read lazily from disk; and
         the counters dictionary (empty lists unless save_pixel_counters).
     """
     # Validate output dtype (rejects integer types), interpolation and spatial correction methods
     output_dtype = _validate_output_dtype(output_dtype)
     interpolation_method, spatial_correction_method = _validate_methods(interpolation_method, spatial_correction_method)
+    _validate_uint8(output_dtype, interpolation_method)
     return _from_datasets(
         mod_ds, myd_ds, mod_class_ds, myd_class_ds, dem_ds, output_zarr, file_name, roi_name=file_name,
         var_name=var_name, interpolation_method=interpolation_method,
@@ -338,7 +381,7 @@ def _from_datasets(mod_ds, myd_ds, mod_class_ds, myd_class_ds, dem_ds, output_za
             _window(sensors[0][0], len(sensors)), str(output_zarr), file_name, options,
         )
 
-    return _gap_fill(start, output_zarr, file_name, roi_name=roi_name, var_name=var_name, verbose=verbose, **options)
+    return _gap_fill(start, output_zarr, file_name, roi_name=roi_name, var_name=var_name, verbose=verbose, grid=(lat, lon), **options)
 
 
 def process_modis_ndsi_cloud(
@@ -421,6 +464,7 @@ def process_modis_ndsi_cloud(
         Print progress messages.
     output_dtype : str
         Data type of the stored output: 'float16' (default), 'float32', or 'float64'.
+        'uint8' is accepted with 'nearest' only (whole numbers 0-100, 255 = missing).
         Float16 preserves NaN values and is sufficient for NDSI data (0-100 range).
 
     Returns
@@ -450,6 +494,7 @@ def process_modis_ndsi_cloud(
     # Validate before any download
     output_dtype = _validate_output_dtype(output_dtype)
     interpolation_method, spatial_correction_method = _validate_methods(interpolation_method, spatial_correction_method)
+    _validate_uint8(output_dtype, interpolation_method)
 
     # Default file_name to shapefile name + _NDSI
     roi_name = os.path.splitext(os.path.basename(shapefile_path))[0]
@@ -551,7 +596,8 @@ def process_modis_ndsi_cloud(
                 store(dem_file_name), str(output_path), file_name, options,
             )
 
-        time_series, counters = _gap_fill(start, output_path, file_name, roi_name=roi_name, var_name='NDSI_Snow_Cover', **common)
+        grid = (ds_terra_value_clipped['lat'].values, ds_terra_value_clipped['lon'].values)
+        time_series, counters = _gap_fill(start, output_path, file_name, roi_name=roi_name, var_name='NDSI_Snow_Cover', grid=grid, **common)
 
     if verbose:
         print_complete("Processing complete!")

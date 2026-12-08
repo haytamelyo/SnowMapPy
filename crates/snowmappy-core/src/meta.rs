@@ -45,6 +45,8 @@ pub struct Run<'a> {
     pub spatial: Spatial,
     pub aqua: bool,
     pub crs: &'a str,
+    /// The description of a CRS other than EPSG:4326 (see `pipeline::Options::projection`).
+    pub projection: Option<&'a Value>,
     pub roi_name: &'a str,
     pub dtype: &'a str,
     pub layout: Layout,
@@ -94,29 +96,54 @@ pub fn counter(long_name: &str) -> Map<String, Value> {
     obj(json!({"long_name": long_name, "units": "1", "coverage_content_type": "auxiliaryInformation"}))
 }
 
-/// Attributes of the y, x, time and grid-mapping variables.
-pub fn coords(crs: &str, lat: &[f64], lon: &[f64]) -> crate::Res<[Map<String, Value>; 4]> {
-    if crs != "EPSG:4326" {
-        return Err(format!("CRS {crs}: only EPSG:4326 is implemented so far").into());
+/// Names of the two spatial dimensions: `y`, `x` in a projected CRS, else `lat`, `lon`.
+pub fn yx(projection: Option<&Value>) -> [&'static str; 2] {
+    match projection {
+        Some(p) if p["y"]["standard_name"] == "projection_y_coordinate" => ["y", "x"],
+        _ => ["lat", "lon"],
     }
+}
+
+/// Attributes of the y, x, time and grid-mapping variables.
+pub fn coords(crs: &str, projection: Option<&Value>, lat: &[f64], lon: &[f64]) -> crate::Res<[Map<String, Value>; 4]> {
     let ((dy, y0, y1), (dx, x0, _)) = (extent(lat), extent(lon));
     let top = if dy < 0.0 { y1 } else { y0 };
-    Ok([
-        obj(json!({"standard_name": "latitude", "long_name": "latitude", "units": "degrees_north", "axis": "Y"})),
-        obj(json!({"standard_name": "longitude", "long_name": "longitude", "units": "degrees_east", "axis": "X"})),
-        obj(json!({"standard_name": "time", "long_name": "time", "axis": "T"})),
-        obj(json!({
-            "grid_mapping_name": "latitude_longitude", "crs_wkt": WGS84_WKT, "spatial_ref": WGS84_WKT,
-            "semi_major_axis": 6378137.0, "semi_minor_axis": 6356752.314245179, "inverse_flattening": 298.257223563,
-            "reference_ellipsoid_name": "WGS 84", "longitude_of_prime_meridian": 0.0, "prime_meridian_name": "Greenwich",
-            "geographic_crs_name": "WGS 84", "horizontal_datum_name": "World Geodetic System 1984",
-            "GeoTransform": format!("{x0} {dx} 0.0 {top} 0.0 {dy}"),
-        })),
-    ])
+    let (y, x, mut grid) = match projection {
+        Some(p) => {
+            let part = |key: &str| p[key].as_object().cloned().ok_or(format!("projection of {crs}: {key} is missing"));
+            if !(0..4).all(|i| p["bounds"][i].is_number()) {
+                return Err(format!("projection of {crs}: bounds must be [west, south, east, north] in degrees").into());
+            }
+            (part("y")?, part("x")?, part("grid_mapping")?)
+        }
+        None if crs == "EPSG:4326" => (
+            obj(json!({"standard_name": "latitude", "long_name": "latitude", "units": "degrees_north", "axis": "Y"})),
+            obj(json!({"standard_name": "longitude", "long_name": "longitude", "units": "degrees_east", "axis": "X"})),
+            obj(json!({
+                "grid_mapping_name": "latitude_longitude", "crs_wkt": WGS84_WKT,
+                "semi_major_axis": 6378137.0, "semi_minor_axis": 6356752.314245179, "inverse_flattening": 298.257223563,
+                "reference_ellipsoid_name": "WGS 84", "longitude_of_prime_meridian": 0.0, "prime_meridian_name": "Greenwich",
+                "geographic_crs_name": "WGS 84", "horizontal_datum_name": "World Geodetic System 1984",
+            })),
+        ),
+        None => return Err(format!("CRS {crs}: the core describes EPSG:4326 by itself; for another CRS the caller passes its description (the Python package does)").into()),
+    };
+    // rioxarray style: the WKT under both names, and the pixel grid
+    if let Some(wkt) = grid.get("crs_wkt").cloned() {
+        grid.insert("spatial_ref".into(), wkt);
+    }
+    grid.insert("GeoTransform".into(), json!(format!("{x0} {dx} 0.0 {top} 0.0 {dy}")));
+    Ok([y, x, obj(json!({"standard_name": "time", "long_name": "time", "axis": "T"})), grid])
 }
 
 pub fn global(r: &Run) -> Map<String, Value> {
     let ((dy, lat0, lat1), (dx, lon0, lon1)) = (extent(r.lat), extent(r.lon));
+    // bounds in degrees: the edges of the grid, or for another CRS what the caller transformed
+    let [lon0, lat0, lon1, lat1] = match r.projection {
+        Some(p) => std::array::from_fn(|i| p["bounds"][i].as_f64().unwrap_or(f64::NAN)),
+        None => [lon0, lat0, lon1, lat1],
+    };
+    let [y_name, x_name] = yx(r.projection);
     let now = time::iso_datetime(time::now());
     let (first, last) = (r.times[0], r.times[r.times.len() - 1]);
     let mut roi = Sha256::new();
@@ -135,7 +162,15 @@ pub fn global(r: &Run) -> Map<String, Value> {
         "start_date": time::iso_date(first - 3 * time::DAY), "end_date": time::iso_date(last + 2 * time::DAY),
         "chunk_shape": r.layout.chunk, "zstd_level": r.layout.zstd_level,
     });
-    obj(json!({
+    // cell size in the units of the grid: degrees, or the units of a projected CRS
+    let mut resolution = Map::new();
+    resolution.insert(format!("geospatial_{y_name}_resolution"), json!(dy.abs()));
+    resolution.insert(format!("geospatial_{x_name}_resolution"), json!(dx.abs()));
+    if let (Some(p), "y") = (r.projection, y_name) {
+        resolution.insert("geospatial_y_units".into(), p["y"]["units"].clone());
+        resolution.insert("geospatial_x_units".into(), p["x"]["units"].clone());
+    }
+    let mut global = obj(json!({
         "Conventions": "CF-1.13, ACDD-1.3",
         "title": format!("SnowMapPy gap-filled daily MODIS NDSI snow cover: {}", r.roi_name),
         "summary": format!("Daily gap-filled NDSI snow cover (NDSI x 100) from {sensors}, produced by SnowMapPy: \
@@ -170,7 +205,6 @@ pub fn global(r: &Run) -> Map<String, Value> {
         "geospatial_bounds_crs": "EPSG:4326",
         "geospatial_lat_min": lat0, "geospatial_lat_max": lat1, "geospatial_lat_units": "degrees_north",
         "geospatial_lon_min": lon0, "geospatial_lon_max": lon1, "geospatial_lon_units": "degrees_east",
-        "geospatial_lat_resolution": dy.abs(), "geospatial_lon_resolution": dx.abs(),
         "time_coverage_start": time::iso_datetime(first),
         "time_coverage_end": time::iso_datetime(last),
         "time_coverage_duration": format!("P{}D", r.times.len()),
@@ -188,5 +222,7 @@ pub fn global(r: &Run) -> Map<String, Value> {
         "snowmappy_roi_name": r.roi_name,
         "snowmappy_roi_sha256": roi_sha256,
         "snowmappy_config": config.to_string(),
-    }))
+    }));
+    global.append(&mut resolution);
+    global
 }

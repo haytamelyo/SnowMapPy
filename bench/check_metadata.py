@@ -89,6 +89,10 @@ def read(path: Path) -> tuple[dict, dict]:
     arrays = {}
     for name, arr in grp.arrays():
         attrs = dict(arr.attrs)
+        if arr.dtype.kind in "iu":
+            # An integer array has no NaN: `_FillValue` is how readers know its missing value
+            # (the opt-in uint8 output). The ban on `_FillValue` is for float arrays.
+            attrs.pop("_FillValue", None)
         dims = getattr(arr.metadata, "dimension_names", None) or attrs.get("_ARRAY_DIMENSIONS")
         arrays[name] = (attrs, list(dims) if dims else None)
     return dict(grp.attrs), arrays

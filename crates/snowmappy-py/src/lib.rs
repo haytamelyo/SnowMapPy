@@ -170,7 +170,11 @@ fn go(py: Python<'_>, source: &dyn Source, raised: &Raised, out_dir: PathBuf, na
         s => return Err(PyValueError::new_err(format!("unknown spatial correction {s:?}"))),
     };
     let (crs, roi_name, var_name): (String, String, String) = (get("crs")?.extract()?, get("roi_name")?.extract()?, get("var_name")?.extract()?);
-    let float64_copy: Option<PathBuf> = get("float64_copy")?.extract()?;
+    // a CRS other than EPSG:4326, described by pyproj on the Python side, as JSON
+    let projection = match get("projection")?.extract::<Option<String>>()? {
+        Some(text) => Some(serde_json::from_str::<serde_json::Value>(&text).map_err(|e| PyValueError::new_err(format!("projection: {e}")))?),
+        None => None,
+    };
     let progress: Option<Py<PyAny>> = get("progress")?.extract()?;
     let dtype: String = get("dtype")?.extract()?;
     // signals first (Ctrl-C), then the caller's function; an exception from either stops the run
@@ -189,10 +193,10 @@ fn go(py: Python<'_>, source: &dyn Source, raised: &Raised, out_dir: PathBuf, na
         threads: get("threads")?.extract()?,
         layout: Layout { chunk: get("chunk")?.extract()?, zstd_level: get("zstd_level")?.extract()?, time_last: false },
         crs: &crs,
+        projection: projection.as_ref(),
         roi_name: &roi_name,
         var_name: &var_name,
         counters_csv: get("counters_csv")?.extract()?,
-        float64_copy: float64_copy.as_deref(),
         resume: get("resume")?.extract()?,
         checkpoint: std::time::Duration::from_secs(1),
         progress: Some(&report),
@@ -201,7 +205,8 @@ fn go(py: Python<'_>, source: &dyn Source, raised: &Raised, out_dir: PathBuf, na
         "float16" => run::<half::f16>(source, &out_dir, name, &opt),
         "float32" => run::<f32>(source, &out_dir, name, &opt),
         "float64" => run::<f64>(source, &out_dir, name, &opt),
-        d => Err(format!("output dtype must be float16, float32 or float64, got {d:?}").into()),
+        "uint8" => run::<u8>(source, &out_dir, name, &opt),
+        d => Err(format!("output dtype must be float16, float32, float64 or uint8, got {d:?}").into()),
     });
     if let Some(e) = raised.lock().unwrap().take() {
         return Err(e);

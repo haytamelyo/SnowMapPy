@@ -318,6 +318,14 @@ pub trait Out: Copy + PartialEq + Send + Sync + 'static {
     fn from_f64(v: f64) -> Self;
     /// Little-endian bytes into `dst` (`SIZE` long).
     fn put_le(self, dst: &mut [u8]);
+    /// The array's `fill_value` in its metadata: what a missing pixel is stored as.
+    fn fill() -> Value {
+        json!("NaN")
+    }
+    /// A value that this type could not hold exactly; the writer refuses it.
+    fn lossy(self) -> bool {
+        false
+    }
 }
 
 macro_rules! out {
@@ -338,6 +346,35 @@ macro_rules! out {
 out!(half::f16, "float16", 2, |v| half::f16::from_bits(kernels::f16_bits(v)));
 out!(f32, "float32", 4, |v| v as f32);
 out!(f64, "float64", 8, |v| v);
+
+/// Opt-in, for `nearest` on whole-number inputs (what MODIS delivers): 0 to 100 as they are,
+/// 255 for a missing pixel (`NAN` here; the reader gets it back as NaN through `_FillValue`).
+/// Any other value cannot be stored without loss: it becomes `UINT8_LOSSY` and stops the run.
+/// The sign of a zero is not kept.
+const UINT8_LOSSY: u8 = 254;
+impl Out for u8 {
+    const NAME: &'static str = "uint8";
+    const NAN: Self = 255;
+    const SIZE: usize = 1;
+    fn from_f64(v: f64) -> Self {
+        if v.is_nan() {
+            Self::NAN
+        } else if v.fract() == 0.0 && (0.0..=100.0).contains(&v) {
+            v as u8
+        } else {
+            UINT8_LOSSY
+        }
+    }
+    fn put_le(self, dst: &mut [u8]) {
+        dst[0] = self
+    }
+    fn fill() -> Value {
+        json!(Self::NAN)
+    }
+    fn lossy(self) -> bool {
+        self == UINT8_LOSSY
+    }
+}
 
 /// Storage of the data variable: inner chunk in (time, y, x) elements, zstd level, and whether
 /// a chunk's bytes are stored time-last (the `transpose` codec) instead of in dimension order.
@@ -460,7 +497,7 @@ impl Writer {
             "zarr_format": 3, "node_type": "array", "shape": shape, "data_type": T::NAME,
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [shard_blocks * chunk[0], grid[1] * chunk[1], grid[2] * chunk[2]]}},
             "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": "NaN",
+            "fill_value": T::fill(),
             "codecs": [{"name": "sharding_indexed", "configuration": {
                 "chunk_shape": chunk, "codecs": codecs,
                 "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}],
@@ -566,7 +603,10 @@ impl Writer {
         for (t, day) in data.chunks_exact(ny * nx).enumerate() {
             for y in 0..rows {
                 let src = &day[(ty * cy + y) * nx + tx * cx..][..cols];
-                empty &= src.iter().all(|v| v != v);
+                if src.iter().any(|v| v.lossy()) {
+                    return Err(format!("{} output holds whole numbers from 0 to 100 only, and this result has other values: use float16", T::NAME).into());
+                }
+                empty &= src.iter().all(|v| v != v || *v == T::NAN);
                 for (x, v) in src.iter().enumerate() {
                     let at = if self.time_last { (y * cx + x) * ct + t } else { (t * cy + y) * cx + x };
                     v.put_le(&mut bytes[at * T::SIZE..][..T::SIZE]);

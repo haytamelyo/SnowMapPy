@@ -1,0 +1,234 @@
+//! Reading a result back, for the app's map and later for agents: what a store holds, one day
+//! as a picture, one pixel as a series. Display only: nothing here defines or changes a value.
+
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use snowmappy_core::{Res, time};
+use zarrs::array::{Array, ArraySubset};
+use zarrs::filesystem::FilesystemStore;
+
+/// Colours of snow cover 0, 25, 50, 75 and 100 %: one hue, light to dark. The picture and the
+/// legend both come from this table.
+pub const SCALE: [[u8; 3]; 5] = [[0xe6, 0xee, 0xf3], [0xa9, 0xca, 0xde], [0x5b, 0x9b, 0xc0], [0x1a, 0x67, 0x92], [0x0b, 0x3f, 0x5e]];
+/// Web Mercator ends here; a picture never reaches past it.
+const MERCATOR_LIMIT: f64 = 85.051_128;
+
+/// An output store, open for reading. It may still be growing: a run writes it block by block.
+pub struct Store {
+    data: Array<FilesystemStore>,
+    files: Arc<FilesystemStore>,
+    /// The root group's metadata: attributes and the metadata of every array.
+    root: Value,
+    var: String,
+    lat: Vec<f64>,
+    lon: Vec<f64>,
+    /// Size of a pixel in degrees, both positive.
+    step: [f64; 2],
+    /// Days since 1970-01-01, one per time step.
+    days: Vec<i64>,
+    /// Time steps that hold data so far.
+    written: usize,
+}
+
+/// One day drawn for a Web Mercator map: `width x height` palette indices, north at the top
+/// (0 to 100 for the value, `MISSING` for no value), and the edges the picture covers.
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    pub index: Vec<u8>,
+    /// West, south, east, north in degrees.
+    pub bounds: [f64; 4],
+}
+const MISSING: u8 = 101;
+
+/// A small array as numbers, whatever integer or float type it is stored in.
+fn column(files: &Arc<FilesystemStore>, root: &Value, name: &str) -> Res<Vec<f64>> {
+    let array = Array::open(files.clone(), &format!("/{name}")).map_err(|e| format!("{name}: {e}"))?;
+    let all = ArraySubset::new_with_shape(array.shape().to_vec());
+    Ok(match root["consolidated_metadata"]["metadata"][name]["data_type"].as_str() {
+        Some("float64") => array.retrieve_array_subset(&all)?,
+        Some("int32") => array.retrieve_array_subset::<Vec<i32>>(&all)?.into_iter().map(f64::from).collect(),
+        Some("int64") => array.retrieve_array_subset::<Vec<i64>>(&all)?.into_iter().map(|v| v as f64).collect(),
+        other => return Err(format!("{name}: unsupported data type {other:?}").into()),
+    })
+}
+
+/// The pixel a position falls in, along one axis of pixel centres `c` that are `step` apart.
+fn cell(c: &[f64], step: f64, at: f64) -> Option<usize> {
+    let signed = if c[c.len() - 1] < c[0] { -step } else { step };
+    let i = ((at - c[0]) / signed + 0.5).floor();
+    (i >= 0.0 && (i as usize) < c.len()).then_some(i as usize)
+}
+
+fn dims(node: &Value) -> Vec<&str> {
+    node["dimension_names"].as_array().map(|d| d.iter().filter_map(Value::as_str).collect()).unwrap_or_default()
+}
+
+fn mercator(lat: f64) -> f64 {
+    lat.to_radians().tan().asinh()
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Res<Store> {
+        let here = path.display();
+        let text = std::fs::read_to_string(path.join("zarr.json")).map_err(|_| format!("{here} is not a SnowMapPy result (no zarr.json in it)"))?;
+        let root: Value = serde_json::from_str(&text)?;
+        let nodes = root["consolidated_metadata"]["metadata"].as_object().ok_or(format!("{here}: nothing is saved in it yet"))?;
+        let on_grid = |yx: [&str; 2]| nodes.iter().find(|(name, node)| *name != "gap_fill_flag" && dims(node) == ["time", yx[0], yx[1]]);
+        let Some((var, _)) = on_grid(["lat", "lon"]) else {
+            return Err(match on_grid(["y", "x"]) {
+                Some(_) => format!("{here} is on a projected grid; the map shows results on a latitude and longitude grid only"),
+                None => format!("{here} holds no daily snow cover on a latitude and longitude grid"),
+            }
+            .into());
+        };
+        let files = Arc::new(FilesystemStore::new(path).map_err(|e| format!("{here}: {e}"))?);
+        let (lat, lon) = (column(&files, &root, "lat")?, column(&files, &root, "lon")?);
+        if lat.is_empty() || lon.is_empty() {
+            return Err(format!("{here}: the grid is empty").into());
+        }
+        // pixel size from the centres; a single row or column has only the attribute to go by
+        let step = |c: &[f64], name: &str| match c.len() {
+            1 => root["attributes"][format!("geospatial_{name}_resolution")].as_f64().ok_or(format!("{here}: no pixel size for {name}")),
+            n => Ok(((c[n - 1] - c[0]) / (n - 1) as f64).abs()),
+        };
+        let step = [step(&lat, "lat")?, step(&lon, "lon")?];
+        let (unit, base) = time::parse_cf_units(nodes["time"]["attributes"]["units"].as_str().unwrap_or(""))?;
+        let days: Vec<i64> = column(&files, &root, "time")?.iter().map(|t| (base + (t * unit as f64).round() as i64).div_euclid(time::DAY)).collect();
+        if days.is_empty() {
+            return Err(format!("{here}: it holds no day").into());
+        }
+        let written = root["attributes"]["snowmappy_days_written"].as_u64().map_or(days.len(), |d| d as usize).min(days.len());
+        let data = Array::open(files.clone(), &format!("/{var}")).map_err(|e| format!("{var}: {e}"))?;
+        Ok(Store { data, files, var: var.clone(), root, lat, lon, step, days, written })
+    }
+
+    fn node(&self) -> &Value {
+        &self.root["consolidated_metadata"]["metadata"][&self.var]
+    }
+
+    /// West, south, east, north: the outer edges of the pixels.
+    fn bounds(&self) -> [f64; 4] {
+        let edge = |c: &[f64], step: f64| {
+            let (a, b) = (c[0].min(c[c.len() - 1]), c[0].max(c[c.len() - 1]));
+            (a - step / 2.0, b + step / 2.0)
+        };
+        let ((south, north), (west, east)) = (edge(&self.lat, self.step[0]), edge(&self.lon, self.step[1]));
+        [west, south, east, north]
+    }
+
+    /// The part of `bounds` a Web Mercator map can show.
+    fn map_bounds(&self) -> [f64; 4] {
+        let [west, south, east, north] = self.bounds();
+        [west, south.max(-MERCATOR_LIMIT), east, north.min(MERCATOR_LIMIT)]
+    }
+
+    /// What the store holds, for a person: grid, days, the colour scale, and the per-day gap
+    /// counters of the days written so far.
+    pub fn info(&self) -> Res<Value> {
+        let day = |i: usize| time::iso_date(self.days[i] * time::DAY);
+        let counter = |name: &str| column(&self.files, &self.root, name).map(|v| json!(v[..self.written.min(v.len())]));
+        let scale: Vec<String> = SCALE.iter().map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect();
+        Ok(json!({
+            "variable": self.var, "dtype": self.node()["data_type"],
+            "rows": self.lat.len(), "cols": self.lon.len(), "bounds": self.bounds(), "map_bounds": self.map_bounds(),
+            "days": self.days.len(), "written": self.written, "first_day": day(0), "last_day": day(self.days.len() - 1),
+            "scale": scale,
+            "pixels_in_region": column(&self.files, &self.root, "n_pixels_roi").ok().and_then(|v| v.first().copied()),
+            "missing_initial": counter("n_missing_initial").unwrap_or(Value::Null),
+            "filled_spatial": counter("n_filled_spatial").unwrap_or(Value::Null),
+            "filled_temporal": counter("n_filled_temporal").unwrap_or(Value::Null),
+        }))
+    }
+
+    /// Stored values of a block as f32, NaN where there is none. Time, rows, columns.
+    fn values(&self, ranges: [Range<usize>; 3]) -> Res<Vec<f32>> {
+        let block = ArraySubset::new_with_ranges(&ranges.map(|r| r.start as u64..r.end as u64));
+        Ok(match self.node()["data_type"].as_str() {
+            Some("float16") => self.data.retrieve_array_subset::<Vec<half::f16>>(&block)?.into_iter().map(f32::from).collect(),
+            Some("float32") => self.data.retrieve_array_subset(&block)?,
+            Some("float64") => self.data.retrieve_array_subset::<Vec<f64>>(&block)?.into_iter().map(|v| v as f32).collect(),
+            Some("uint8") => {
+                let none = self.node()["fill_value"].as_u64().unwrap_or(255) as u8;
+                self.data.retrieve_array_subset::<Vec<u8>>(&block)?.into_iter().map(|v| if v == none { f32::NAN } else { f32::from(v) }).collect()
+            }
+            other => return Err(format!("{}: unsupported data type {other:?}", self.var).into()),
+        })
+    }
+
+    /// Time step `t` drawn for a Web Mercator map, at most `max_px` on a side. The grid is
+    /// regular in latitude and the map is not, so each picture row takes the grid row its
+    /// latitude falls in (nearest neighbour): for looking at, never for reading values from.
+    pub fn picture(&self, t: usize, max_px: usize) -> Res<Picture> {
+        let (rows, cols) = (self.lat.len(), self.lon.len());
+        if t >= self.days.len() {
+            return Err(format!("day {t}: the result has {} days", self.days.len()).into());
+        }
+        let grid = self.values([t..t + 1, 0..rows, 0..cols])?;
+        let (north, [west, bottom, east, top]) = (self.bounds()[3], self.map_bounds());
+        let (m_top, m_bottom) = (mercator(top), mercator(bottom));
+        // the picture rows that go with one picture column per grid column on the map; more of
+        // both if that would leave grid rows out, fewer of both beyond `max_px`
+        let tall = (m_top - m_bottom) / (east - west).to_radians() * cols as f64;
+        let scale = (rows as f64 / tall).max(1.0).min(max_px as f64 / tall.max(cols as f64));
+        let (width, height) = (((cols as f64 * scale).round() as usize).max(1), ((tall * scale).round() as usize).max(1));
+        let north_first = self.lat[0] >= self.lat[rows - 1];
+        let mut index = vec![MISSING; width * height];
+        for (j, line) in index.chunks_mut(width).enumerate() {
+            let lat = (m_top - (j as f64 + 0.5) / height as f64 * (m_top - m_bottom)).sinh().atan().to_degrees();
+            let down = (((north - lat) / self.step[0]).floor() as usize).min(rows - 1);
+            let row = if north_first { down } else { rows - 1 - down };
+            for (i, px) in line.iter_mut().enumerate() {
+                let v = grid[row * cols + ((i as f64 + 0.5) / width as f64 * cols as f64) as usize];
+                if !v.is_nan() {
+                    *px = v.round().clamp(0.0, 100.0) as u8;
+                }
+            }
+        }
+        Ok(Picture { width, height, index, bounds: [west, bottom, east, top] })
+    }
+
+    /// The values of the pixel at a position, one per day written so far.
+    pub fn pixel(&self, lon: f64, lat: f64) -> Res<Value> {
+        let (Some(row), Some(col)) = (cell(&self.lat, self.step[0], lat), cell(&self.lon, self.step[1], lon)) else {
+            return Err("that position is outside the result".into());
+        };
+        let values = self.values([0..self.written, row..row + 1, col..col + 1])?;
+        Ok(json!({
+            "row": row, "col": col, "lat": self.lat[row], "lon": self.lon[col],
+            // NaN has no JSON form: it becomes null
+            "values": values.iter().map(|&v| if v.is_nan() { Value::Null } else { json!(v) }).collect::<Vec<_>>(),
+        }))
+    }
+}
+
+impl Picture {
+    /// A PNG of the picture: 101 colours along `SCALE`, clear where there is no value.
+    pub fn png(&self) -> Res<Vec<u8>> {
+        let mut palette = Vec::with_capacity(3 * 102);
+        for v in 0..=100usize {
+            let (stop, part) = ((v / 25).min(3), (v - (v / 25).min(3) * 25) as f64 / 25.0);
+            for channel in 0..3 {
+                let (a, b) = (SCALE[stop][channel] as f64, SCALE[stop + 1][channel] as f64);
+                palette.push((a + (b - a) * part).round() as u8);
+            }
+        }
+        palette.extend([0, 0, 0]);
+        let mut clear = vec![255u8; 102];
+        clear[MISSING as usize] = 0;
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, self.width as u32, self.height as u32);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_palette(palette);
+        encoder.set_trns(clear);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&self.index)?;
+        writer.finish()?;
+        Ok(bytes)
+    }
+}

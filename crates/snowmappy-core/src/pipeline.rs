@@ -40,13 +40,15 @@ pub struct Options<'a> {
     pub threads: usize,
     pub layout: Layout,
     pub crs: &'a str,
+    /// Needed for a CRS other than EPSG:4326, which the core cannot describe by itself (it has
+    /// no projection library): `grid_mapping` (the CF attributes of the CRS, with `crs_wkt`),
+    /// `y` and `x` (the CF attributes of the two axes) and `bounds` ([west, south, east, north]
+    /// of the grid in degrees). The Python package fills it with pyproj.
+    pub projection: Option<&'a serde_json::Value>,
     pub roi_name: &'a str,
     /// Name of the data variable in the output (`store::VAR` unless the caller's data say otherwise).
     pub var_name: &'a str,
     pub counters_csv: bool,
-    /// Also store the same days as float64 in this `.zarr` folder, without rounding to the
-    /// output type: what the reference's functions return in memory. Not with `resume`.
-    pub float64_copy: Option<&'a Path>,
     /// Go on from the last complete block of a store that an earlier run of the same job left
     /// unfinished (same inputs, options and layout); anything else at the output path is replaced.
     pub resume: bool,
@@ -137,6 +139,7 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
         spatial: opt.spatial,
         aqua: source.has_aqua(),
         crs: opt.crs,
+        projection: opt.projection,
         roi_name: opt.roi_name,
         dtype: T::NAME,
         layout: opt.layout,
@@ -145,19 +148,21 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
         outside: &outside,
         times: &times,
     };
-    let attrs = |run: &meta::Run| Ok::<_, crate::Error>((meta::variable(), meta::coords(opt.crs, lat, lon)?, meta::global(run)));
-    let (var, yx) = (opt.var_name, ["lat", "lon"]);
+    if T::fill().is_number() && opt.method != Method::Nearest {
+        return Err(format!("{} output is for the nearest method only: the other methods give fractions", T::NAME).into());
+    }
+    let attrs = |run: &meta::Run| {
+        let mut variable = meta::variable();
+        if T::fill().is_number() {
+            // an integer has no NaN: readers mask the fill value through this attribute
+            variable.insert("_FillValue".into(), T::fill());
+        }
+        Ok::<_, crate::Error>((variable, meta::coords(opt.crs, opt.projection, lat, lon)?, meta::global(run)))
+    };
+    let (var, yx) = (opt.var_name, meta::yx(opt.projection));
     // `done` output days are already in the store (0 unless resuming)
     let path = out_dir.join(format!("{name}.zarr"));
     let (writer, done) = Writer::create::<T>((&path, var, yx, (lat, lon), &times, opt.layout, attrs(&run)?, opt.resume))?;
-    let copy = match opt.float64_copy {
-        Some(_) if opt.resume => return Err("a float64 copy cannot be resumed".into()),
-        Some(path) => {
-            let attrs = attrs(&meta::Run { dtype: "float64", ..run })?;
-            Some(Writer::create::<f64>((path, var, yx, (lat, lon), &times, opt.layout, attrs, false))?.0)
-        }
-        None => None,
-    };
     let mut counts = vec![Counts::default(); n_out];
     if done == 0 {
         let n_roi = outside.iter().filter(|o| !**o).count() as i32;
@@ -174,7 +179,6 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
 
     let block_days = writer.block_days();
     let mut block = vec![T::NAN; block_days * npx];
-    let mut block64 = vec![f64::NAN; if copy.is_some() { block_days * npx } else { 0 }];
     let ingested = AtomicUsize::new(done);
     let mut scratch: Vec<Vec<f64>> = (0..threads).map(|_| vec![0.0; npx]).collect();
     let (tx, rx) = mpsc::sync_channel::<Res<Vec<f64>>>(threads);
@@ -241,19 +245,12 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
                         dst.iter_mut().zip(day.iter()).for_each(|(d, v)| *d = T::from_f64(*v));
                     });
             });
-            if copy.is_some() {
-                // the days just computed are still in `scratch`, before any rounding
-                block64[slot * npx..(slot + k) * npx].chunks_exact_mut(npx).zip(&scratch).for_each(|(dst, day)| dst.copy_from_slice(day));
-            }
             spent.compute += t.elapsed().as_secs_f64();
             o += k;
             ring.drain(..k).for_each(|frame| drop(used_tx.send(frame)));
             if o % block_days == 0 || o == n_out {
                 let (first, t) = ((o - 1) / block_days * block_days, Instant::now());
                 pool.install(|| writer.write_days(first, &block[..(o - first) * npx]))?;
-                if let Some(copy) = &copy {
-                    pool.install(|| copy.write_days(first, &block64[..(o - first) * npx]))?;
-                }
                 if o == n_out || saved.1.elapsed() >= opt.checkpoint {
                     save(&writer, &counts, saved.0, o)?;
                     saved = (o, Instant::now());
@@ -280,9 +277,6 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
         for (t, c) in times.iter().zip(&counts) {
             writeln!(csv, "{},{},{},{}", time::iso_date(*t), c.missing_initial, c.filled_spatial, c.filled_temporal)?;
         }
-    }
-    if let Some(copy) = copy {
-        copy.checkpoint(None)?;
     }
     writer.checkpoint(None)?;
     spent.total = start.elapsed().as_secs_f64();

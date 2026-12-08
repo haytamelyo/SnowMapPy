@@ -48,7 +48,7 @@ dependencies = [
     "shapely>=2.0.0,<3.0.0",
     "earthengine-api>=0.1.380",
     "geemap>=0.32.0",
-    "xee>=0.0.15",
+    "xee>=0.0.15,<0.1",  # 0.1 removed the scale= and geometry= arguments the loader passes
     "zarr>=2.16.0,<4.0.0",
     "numcodecs>=0.12.0,<1.0.0",
     "tqdm>=4.66.0",
