@@ -33,6 +33,66 @@ impl Raw {
     }
 }
 
+/// A stored element type, widened to f64 without rounding.
+trait Num: Copy {
+    fn f(self) -> f64;
+}
+
+macro_rules! num {
+    ($($t:ty),*) => {$(impl Num for $t {
+        #[inline]
+        fn f(self) -> f64 {
+            self as f64
+        }
+    })*};
+}
+num!(f64, f32, i64, i32);
+
+/// Run `$body` with `$v` bound to the typed slice inside a `Raw`.
+macro_rules! typed {
+    ($raw:expr, $v:ident => $body:expr) => {
+        match $raw {
+            Raw::F64($v) => $body,
+            Raw::F32($v) => $body,
+            Raw::I64($v) => $body,
+            Raw::I32($v) => $body,
+        }
+    };
+}
+
+/// Where one decoded chunk goes: `rows x cols` pixels starting at column `x0` of the band, and
+/// time steps `t0..t0 + slot.len()` of the chunk, step `k` going to frame `slot[k]`.
+/// `stride` is the element stride of the lat, lon and time axes inside the chunk.
+struct Tile<'a> {
+    rows: usize,
+    cols: usize,
+    x0: usize,
+    nx: usize,
+    t0: usize,
+    slot: &'a [usize],
+    stride: [usize; 3],
+    /// ROI mask of the band, row-major, `nx` wide.
+    outside: &'a [bool],
+    merge: bool,
+}
+
+/// Mask one chunk's values and put them into the band's frames, a row of one day at a time.
+fn fill<V: Num, C: Num>(val: &[V], cls: &[C], band: &mut [&mut [f64]], t: &Tile) {
+    let [sy, sx, st] = t.stride;
+    for y in 0..t.rows {
+        let at = y * t.nx + t.x0;
+        let outside = &t.outside[at..at + t.cols];
+        for (k, &f) in t.slot.iter().enumerate() {
+            let src = y * sy + (t.t0 + k) * st;
+            let cells = val[src..].iter().step_by(sx).zip(cls[src..].iter().step_by(sx)).zip(outside);
+            for (dst, ((v, c), &out)) in band[f][at..at + t.cols].iter_mut().zip(cells) {
+                let v = kernels::masked(v.f(), c.f(), out);
+                *dst = if t.merge { kernels::merge(*dst, v) } else { v };
+            }
+        }
+    }
+}
+
 impl Var {
     fn open(store: &Arc<FilesystemStore>, name: &str) -> Res<Var> {
         let array = Array::open(store.clone(), &format!("/{name}")).map_err(|e| format!("{name}: {e}"))?;
@@ -166,30 +226,27 @@ impl Sensor {
         }
         let strides = [self.chunk[1] * self.chunk[2], self.chunk[2], 1];
         bands.into_par_iter().enumerate().try_for_each(|(by, mut band)| -> Res<()> {
+            let rows = cy.min(ny - by * cy);
             for bx in 0..nx.div_ceil(cx) {
                 for bt in i0 / ct..=(i1 - 1) / ct {
                     let mut index = [0u64; 3];
                     (index[ay], index[ax], index[at]) = (by as u64, bx as u64, bt as u64);
                     let (val, cls) = (self.val.chunk(&index)?, self.cls.chunk(&index)?);
-                    // the part of the chunk that is inside the array and the days asked for
-                    let mut ext = [0..0, 0..0, 0..0];
-                    ext[ay] = 0..cy.min(ny - by * cy);
-                    ext[ax] = 0..cx.min(nx - bx * cx);
-                    ext[at] = i0.max(bt * ct) - bt * ct..i1.min((bt + 1) * ct) - bt * ct;
-                    // frame of each time step of the chunk that is asked for
-                    let t_first = ext[at].start;
-                    let slot: Vec<usize> = ext[at].clone().map(|t| (self.days[bt * ct + t] - day0) as usize).collect();
-                    for a in ext[0].clone() {
-                        for b in ext[1].clone() {
-                            for c in ext[2].clone() {
-                                let (i, p) = (a * strides[0] + b * strides[1] + c, [a, b, c]);
-                                let (y, x, f) = (p[ay], bx * cx + p[ax], slot[p[at] - t_first]);
-                                let v = kernels::masked(val.get(i), cls.get(i), outside[(by * cy + y) * nx + x]);
-                                let dst = &mut band[f][y * nx + x];
-                                *dst = if merge { kernels::merge(*dst, v) } else { v };
-                            }
-                        }
-                    }
+                    // the time steps of the chunk that are asked for, and the frame of each
+                    let (t0, t1) = (i0.max(bt * ct), i1.min((bt + 1) * ct));
+                    let slot: Vec<usize> = (t0..t1).map(|t| (self.days[t] - day0) as usize).collect();
+                    let tile = Tile {
+                        rows,
+                        cols: cx.min(nx - bx * cx),
+                        x0: bx * cx,
+                        nx,
+                        t0: t0 - bt * ct,
+                        slot: &slot,
+                        stride: [strides[ay], strides[ax], strides[at]],
+                        outside: &outside[by * cy * nx..(by * cy + rows) * nx],
+                        merge,
+                    };
+                    typed!(&val, v => typed!(&cls, c => fill(v, c, &mut band, &tile)));
                 }
             }
             Ok(())
