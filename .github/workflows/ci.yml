@@ -96,6 +96,9 @@ jobs:
       - name: MCP server, spoken to as an assistant's host does (tools, refusals, cancel, resume)
         run: $NEW bench/mcp_check.py --short synth_odd --long synth256_480
 
+      - name: The same server from the Python package (snowmappy mcp)
+        run: $NEW bench/mcp_check.py --short synth_odd --long synth256_480 --server "$(dirname $NEW)/snowmappy" mcp
+
   wheels:
     name: Wheel (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -121,6 +124,8 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then bin=Scripts; else bin=bin; fi
           clean/$bin/python -m pip install dist/*.whl
           clean/$bin/snowmappy --version
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            | clean/$bin/snowmappy mcp --allow-dir . | grep -q '"name":"snowmappy"'
           clean/$bin/python -c "import SnowMapPy; print(SnowMapPy.__version__)"
       - uses: actions/upload-artifact@v4
         with:

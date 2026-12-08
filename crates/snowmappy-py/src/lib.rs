@@ -261,9 +261,18 @@ fn run_feed(
     go(py, &source, &raised, out_dir, name, options)
 }
 
+/// `snowmappy mcp`: the MCP server on this process's stdin and stdout, until the host leaves;
+/// or, when the first word is `job-run`, the worker of one of its runs. `worker` is the
+/// command that calls this again: Python and this package's `mcp` module (python/SnowMapPy/mcp.py).
+#[pyfunction]
+fn mcp(py: Python<'_>, args: Vec<String>, worker: Vec<std::ffi::OsString>) -> PyResult<()> {
+    py.detach(|| snowmappy_mcp::run(&args, worker)).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", meta::VERSION)?;
     m.add_function(wrap_pyfunction!(run_stores, m)?)?;
+    m.add_function(wrap_pyfunction!(mcp, m)?)?;
     m.add_function(wrap_pyfunction!(run_feed, m)?)
 }

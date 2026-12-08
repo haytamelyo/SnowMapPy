@@ -1,8 +1,10 @@
 """Check the MCP server (crates/snowmappy-mcp) by speaking to it as an AI assistant's host does.
 
-  .venv/Scripts/python bench/mcp_check.py [--short synth256] [--long synth256_1920]
+  .venv/Scripts/python bench/mcp_check.py [--short synth256] [--long synth256_1920] [--server COMMAND...]
 
-The server is started on stdio with two allowed folders (the fixtures and a temporary one) and
+The server (the program, or with --server another command, such as the Python package's
+`.venv/Scripts/snowmappy mcp`) is started
+on stdio with two allowed folders (the fixtures and a temporary one) and
 its own jobs folder. Checked, through the protocol only:
   1. the handshake, and that every tool has a description and an input schema;
   2. a run is validated, started, followed to "done", and its output passes both judges;
@@ -42,7 +44,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--short", default="synth256")
 ap.add_argument("--long", default="synth256_1920", help="fixture slow enough on one thread to be cancelled mid-run; with more than 1,000 days the thinning of a long pixel series is checked too")
 ap.add_argument("--bin", default=str(BENCH.parent / "target/release/snowmappy-mcp"))
+ap.add_argument("--server", nargs=argparse.REMAINDER, help="the command that starts the server, when it is not --bin: `.venv/Scripts/snowmappy mcp` for the Python package's; everything after it belongs to the command, so give it last")
 a = ap.parse_args()
+SERVER = [shutil.which(a.server[0]) or a.server[0], *a.server[1:]] if a.server else [str(Path(a.bin).resolve())]
 tmp = Path(tempfile.mkdtemp(prefix="snowmcp-"))
 out, jobs = tmp / "out", tmp / "jobs"
 out.mkdir()
@@ -53,7 +57,7 @@ class Host:
     """The assistant's side of the conversation: JSON-RPC, one message per line."""
 
     def __init__(self):
-        command = [str(Path(a.bin).resolve()), "--allow-dir", str(BENCH / "fixtures"), "--allow-dir", str(out), "--jobs", str(jobs)]
+        command = [*SERVER, "--allow-dir", str(BENCH / "fixtures"), "--allow-dir", str(out), "--jobs", str(jobs)]
         self.server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
         self.lines, self.sent = queue.Queue(), 0
         threading.Thread(target=lambda: [self.lines.put(line) for line in self.server.stdout], daemon=True).start()

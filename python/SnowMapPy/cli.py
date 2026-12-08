@@ -411,6 +411,9 @@ Command-Line Mode:
 
 Examples:
   snowmappy -p ee-myproject -s ./roi.shp --start 2020-01-01 --end 2020-12-31 -o ./output
+
+For an AI assistant (MCP server on stdin and stdout; it may use the folders given):
+  snowmappy mcp --allow-dir FOLDER [--allow-dir FOLDER]... [--jobs FOLDER]
         """
     )
     
@@ -503,6 +506,9 @@ Examples:
 
 def main():
     """Entry point for the snowmappy command."""
+    if sys.argv[1:2] == ['mcp']:  # the MCP server, for an AI assistant
+        from .mcp import main as mcp
+        sys.exit(mcp(sys.argv[2:]))
     sys.exit(run_cli())
 
 

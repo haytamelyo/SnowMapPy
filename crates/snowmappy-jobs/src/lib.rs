@@ -13,6 +13,7 @@
 
 pub mod results;
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -155,9 +156,10 @@ fn folder(jobs: &Path, id: &str) -> Res<PathBuf> {
 }
 
 /// Start the worker of a job, detached: it goes on when this process ends.
-fn spawn(worker: &Path, jobs: &Path, id: &str, resume: bool) -> Res<()> {
-    let mut cmd = Command::new(worker);
-    cmd.arg("job-run").arg(jobs).arg(id).args(resume.then_some("--resume"));
+fn spawn(worker: &[OsString], jobs: &Path, id: &str, resume: bool) -> Res<()> {
+    let [program, words @ ..] = worker else { return Err("no worker command".into()) };
+    let mut cmd = Command::new(program);
+    cmd.args(words).arg("job-run").arg(jobs).arg(id).args(resume.then_some("--resume"));
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     {
@@ -177,13 +179,14 @@ fn spawn(worker: &Path, jobs: &Path, id: &str, resume: bool) -> Res<()> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0); // its own process group: Ctrl-C in the terminal that started it does not reach it
     }
-    cmd.spawn().map_err(|e| format!("cannot start the worker {}: {e}", worker.display()))?;
+    cmd.spawn().map_err(|e| format!("cannot start the worker {}: {e}", program.display()))?;
     Ok(())
 }
 
-/// Validate a request, write its job folder and start its worker (`worker` is a program that
-/// answers `job-run <jobs> <id>`, such as the one calling this). Returns the job id.
-pub fn start(jobs: &Path, request: &Value, worker: &Path) -> Res<String> {
+/// Validate a request, write its job folder and start its worker. `worker` is a command that
+/// answers `job-run <jobs> <id>` after its own words: the program calling this, or Python
+/// with the module to run. Returns the job id.
+pub fn start(jobs: &Path, request: &Value, worker: &[OsString]) -> Res<String> {
     let request = validate(request)?;
     let now = time::now();
     let stamp: String = time::iso_datetime(now).chars().filter(char::is_ascii_digit).collect();
@@ -238,7 +241,7 @@ pub fn cancel(jobs: &Path, id: &str) -> Res<Value> {
 }
 
 /// Go on with a cancelled, failed or interrupted job from what its output already holds.
-pub fn resume(jobs: &Path, id: &str, worker: &Path) -> Res<Value> {
+pub fn resume(jobs: &Path, id: &str, worker: &[OsString]) -> Res<Value> {
     let state = status(jobs, id)?["state"].as_str().unwrap_or("").to_owned();
     if !["cancelled", "failed", "interrupted"].contains(&state.as_str()) {
         return Err(format!("job {id} is {state}: only a cancelled, failed or interrupted job can be resumed").into());
@@ -386,7 +389,7 @@ pub fn cli(args: &[String]) -> Res<String> {
     let jobs = || get("--jobs").map_or_else(default_folder, |d| Ok(PathBuf::from(d)));
     let id = || args.get(1).map(String::as_str).ok_or("which job? give its id");
     let arg = |i: usize, what: &str| args.get(i).map(String::as_str).ok_or(format!("{what} is missing"));
-    let me = std::env::current_exe()?;
+    let me = [std::env::current_exe()?.into_os_string()];
     let pretty = |v: Value| Ok(serde_json::to_string_pretty(&v)?);
     match args.first().map(String::as_str) {
         Some("job-run") => {
