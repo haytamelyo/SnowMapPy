@@ -117,12 +117,47 @@ fn serve(latest: i64, bounds: [f64; 4]) -> (String, Arc<Mutex<Vec<String>>>) {
     (url, seen)
 }
 
+/// Earth Engine's own checks of an expression, from its published function list
+/// (`tests/ee_signatures.json`, saved from `projects/*/algorithms` on 2026-12-09): every function
+/// exists, every argument is one of its own, the required ones are there, and a bare value is
+/// given only where the type takes one (an Image, an ErrorMargin, a Projection... must be built
+/// by a call: Earth Engine answers "Invalid type" otherwise).
+fn typed(node: &Value) -> Result<(), String> {
+    static SIGS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let sigs = SIGS.get_or_init(|| serde_json::from_str(include_str!("ee_signatures.json")).unwrap());
+    if let Some(items) = node.get("arrayValue") {
+        return items["values"].as_array().unwrap().iter().try_for_each(typed);
+    }
+    if let Some(entries) = node.get("dictionaryValue") {
+        return entries["values"].as_object().unwrap().values().try_for_each(typed);
+    }
+    let Some(call) = node.get("functionInvocationValue") else { return Ok(()) };
+    let name = call["functionName"].as_str().unwrap();
+    let sig = sigs.get(name).ok_or(format!("Unknown function: {name}"))?["arguments"].as_array().unwrap();
+    let args = call["arguments"].as_object().unwrap();
+    for (arg, value) in args {
+        let ty = sig.iter().find(|s| s["name"] == arg.as_str()).ok_or(format!("{name}: unknown argument '{arg}'"))?["type"].as_str().unwrap();
+        let bare = ["Object", "Integer", "Long", "Float", "Double", "Number", "Boolean", "String", "<any>"].contains(&ty) || ty.starts_with("List<") || ty.starts_with("Dictionary<");
+        if value.get("constantValue").is_some() && !bare {
+            return Err(format!("{name}, argument '{arg}': Invalid type. Expected type: {ty}. Actual value: {}", value["constantValue"]));
+        }
+        typed(value)?;
+    }
+    match sig.iter().find(|s| s["optional"] == false && !args.contains_key(s["name"].as_str().unwrap())) {
+        Some(s) => Err(format!("{name}: argument '{}' is required", s["name"])),
+        None => Ok(()),
+    }
+}
+
 fn answer(path: &str, auth: &str, body: &str, latest: i64, [x0, y0, x1, y1]: [f64; 4]) -> (&'static str, Vec<u8>) {
     if auth != "Authorization: Bearer token-abc" || !path.starts_with(&format!("/v1/projects/{PROJECT}/")) {
         return ("403 Forbidden", format!(r#"{{"error": {{"message": "projects/{PROJECT} may not do this"}}}}"#).into_bytes());
     }
     let req: Value = serde_json::from_str(body).unwrap();
     let e = &req["expression"];
+    if let Err(why) = typed(&e["values"]["0"]) {
+        return ("400 Bad Request", json!({"error": {"message": why}}).to_string().into_bytes());
+    }
     if path.ends_with("value:compute") {
         let mut found = Vec::new();
         find_all(e, "Element.get", &mut found);
@@ -150,7 +185,10 @@ fn answer(path: &str, auth: &str, body: &str, latest: i64, [x0, y0, x1, y1]: [f6
         }
         return ("200 OK", json!({"result": out}).to_string().into_bytes());
     }
-    // computePixels
+    // computePixels: the REST name of the NumPy format is NPY (NUMPY_NDARRAY is the Python client's)
+    if !["NPY", "GEO_TIFF"].contains(&req["fileFormat"].as_str().unwrap_or("")) {
+        return ("400 Bad Request", br#"{"error": {"message": "Invalid value at 'file_format'"}}"#.to_vec());
+    }
     let g = &req["grid"];
     let (w, h) = (g["dimensions"]["width"].as_u64().unwrap() as usize, g["dimensions"]["height"].as_u64().unwrap() as usize);
     let t = &g["affineTransform"];
@@ -170,28 +208,95 @@ fn answer(path: &str, auth: &str, body: &str, latest: i64, [x0, y0, x1, y1]: [f6
     }
     let mut loads = Vec::new();
     find_all(e, "Image.load", &mut loads);
-    let ids: Vec<String> = loads.iter().map(|l| l["arguments"]["id"]["constantValue"].as_str().unwrap().to_owned()).collect();
+    let mut ids: Vec<String> = loads.iter().map(|l| l["arguments"]["id"]["constantValue"].as_str().unwrap().to_owned()).collect();
+    ids.dedup(); // a packed image loads its image once per band
     if ids == ["USGS/SRTMGL1_003"] {
         for i in 0..w * h {
             data.extend((elevation(gx + i % w, gy + i / w) as i32).to_le_bytes());
         }
         return ("200 OK", npy(&[("elevation".into(), "<i4")], h, w, &data));
     }
-    assert!(ids.len() * 2 * w * h * 4 <= 48 << 20, "a request over 48 MiB");
-    let mut fields = Vec::new();
-    for (k, _) in ids.iter().enumerate() {
-        fields.push((format!("{k}_NDSI_Snow_Cover"), "<i4"));
-        fields.push((format!("{k}_NDSI_Snow_Cover_Class"), "<i4"));
-    }
+    assert!(ids.len() * w * h * 2 <= 48 << 20, "a request over 48 MiB");
+    // each image packed into one u16 as the client asks (source.rs, `packed`): the snow cover or
+    // 256 where masked, plus 512 where the class is invalid
+    let mut remaps = Vec::new();
+    find_all(e, "Image.remap", &mut remaps);
+    assert_eq!(remaps.len(), ids.len());
+    let from: Vec<i64> = serde_json::from_value(remaps[0]["arguments"]["from"]["constantValue"].clone()).unwrap();
+    assert_eq!(req["fileFormat"], "GEO_TIFF", "MODIS travels compressed");
+    let mut values = Vec::new();
     for i in 0..w * h {
         for id in &ids {
             let d: i64 = id.rsplit('/').next().unwrap().parse().unwrap();
             let (v, c) = pixel(id.contains("MYD"), d, gx + i % w, gy + i / w);
-            data.extend((v as i32).to_le_bytes());
-            data.extend((c as i32).to_le_bytes());
+            values.push((if v == 2147483647 { 256 } else { v } + if from.contains(&c) { 512 } else { 0 }) as u16);
         }
     }
-    ("200 OK", npy(&fields, h, w, &data))
+    ("200 OK", geotiff(w, h, ids.len(), &values))
+}
+
+/// A TIFF as Earth Engine writes one (big-endian, 256 x 256 tiles, deflate, the bands of a pixel
+/// together), the tiles padded with zeros past the image's edges.
+fn geotiff(w: usize, h: usize, bands: usize, values: &[u16]) -> Vec<u8> {
+    use std::io::Write;
+    const T: usize = 256;
+    let across = w.div_ceil(T);
+    let mut tiles = Vec::new();
+    for k in 0..across * h.div_ceil(T) {
+        let (y0, x0) = (k / across * T, k % across * T);
+        let mut raw = vec![0u8; T * T * bands * 2];
+        for r in 0..T.min(h - y0) {
+            for c in 0..T.min(w - x0) {
+                for b in 0..bands {
+                    let v = values[((y0 + r) * w + x0 + c) * bands + b];
+                    raw[2 * ((r * T + c) * bands + b)..][..2].copy_from_slice(&v.to_be_bytes());
+                }
+            }
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&raw).unwrap();
+        tiles.push(z.finish().unwrap());
+    }
+    // tag, type (3 SHORT, 4 LONG), values; the tile offsets are set once the layout is known
+    let mut entries: Vec<(u16, u16, Vec<u32>)> = vec![
+        (256, 3, vec![w as u32]),
+        (257, 3, vec![h as u32]),
+        (258, 3, vec![16; bands]),
+        (259, 3, vec![32946]),
+        (262, 3, vec![1]),
+        (277, 3, vec![bands as u32]),
+        (322, 3, vec![T as u32]),
+        (323, 3, vec![T as u32]),
+        (324, 4, vec![0; tiles.len()]),
+        (325, 4, tiles.iter().map(|t| t.len() as u32).collect()),
+        (339, 3, vec![1; bands]),
+    ];
+    let size = |kind: u16| if kind == 3 { 2 } else { 4 };
+    let ifd_end = 8 + 2 + 12 * entries.len() + 4;
+    let outside: usize = entries.iter().map(|(_, k, v)| if v.len() * size(*k) > 4 { v.len() * size(*k) } else { 0 }).sum();
+    let mut at = ifd_end + outside;
+    entries[8].2 = tiles.iter().map(|t| { at += t.len(); (at - t.len()) as u32 }).collect();
+    let mut out = b"MM\0*".to_vec();
+    out.extend(8u32.to_be_bytes());
+    out.extend((entries.len() as u16).to_be_bytes());
+    let mut extra = Vec::new();
+    for (tag, kind, v) in &entries {
+        let bytes: Vec<u8> = v.iter().flat_map(|&x| if *kind == 3 { (x as u16).to_be_bytes().to_vec() } else { x.to_be_bytes().to_vec() }).collect();
+        out.extend(tag.to_be_bytes());
+        out.extend(kind.to_be_bytes());
+        out.extend((v.len() as u32).to_be_bytes());
+        if bytes.len() <= 4 {
+            out.extend(&bytes);
+            out.extend(vec![0; 4 - bytes.len()]);
+        } else {
+            out.extend(((ifd_end + extra.len()) as u32).to_be_bytes());
+            extra.extend(bytes);
+        }
+    }
+    out.extend(0u32.to_be_bytes());
+    out.extend(extra);
+    tiles.iter().for_each(|t| out.extend(t));
+    out
 }
 
 /// A one-feature shapefile in WGS 84: a pentagon, clockwise, with a square hole.
@@ -302,11 +407,13 @@ fn check(bounds: [f64; 4], k: f64, end: &str, label: &str) {
     }
     assert!(checked > 1000);
 
-    // the requests: dates as asked (end excluded), and the token never in a body
+    // the requests: the dates as asked, and the token never in a body
     let log = seen.lock().unwrap();
     assert!(log.iter().all(|r| !r.contains("token-abc")));
     let starts = |d: i64| log.iter().any(|r| r.contains(&format!("\"constantValue\":{}", d * DAY_MS)));
-    assert!(starts(day(2020, 1, 1)) && (end != "2020-04-30" || starts(day(2020, 3, 20))), "filterDate(start, latest)");
+    // the end clamp is checked on the days above: the listing asks up to the end given, then drops
+    // the images from the latest date on
+    assert!(starts(day(2020, 1, 1)), "filterDate(start, end)");
     drop(log); // the server takes this lock for every request
 
     // errors from the server never show the project id
@@ -360,6 +467,61 @@ fn a_whole_run_from_the_stand_in_server() {
         for secret in [PROJECT, "token-abc"] {
             assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret} in {}", f.display());
         }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run stopped part way and resumed: the source starts again at the download window that holds
+/// the first day not yet on disk (here the second of two), and the result is the run straight
+/// through, bit for bit.
+#[test]
+fn a_run_stopped_and_resumed() {
+    use snowmappy_core::kernels::{Method, Spatial};
+    use snowmappy_core::pipeline::{Options, Progress, run};
+    let dir = std::env::temp_dir().join(format!("snowee-{}-resume", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shp = shapefile(&dir, 1.0);
+    let (url, _) = serve(day(2020, 3, 20) * DAY_MS, [-8.0, 31.0, -7.5, 31.4]);
+    let ask = Ask { shapefile: &shp, start: "2020-01-01", end: "2020-03-19" };
+    let go = |name: &str, resume: bool, stop_at: usize| -> bool {
+        let earth = Earth::open(&ask, Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).unwrap();
+        assert_eq!(earth.window(), 48, "78 days in two windows");
+        let progress = |p: Progress| p.written < stop_at;
+        let layout = snowmappy_core::store::Layout { chunk: [32, 64, 64], zstd_level: 3, time_last: false };
+        let opt = Options {
+            method: Method::Nearest, spatial: Spatial::ElevationMean, threads: 2, layout, crs: "EPSG:4326", projection: None,
+            roi_name: "test", var_name: snowmappy_core::store::VAR, counters_csv: true, resume,
+            checkpoint: std::time::Duration::ZERO, progress: Some(&progress),
+        };
+        run::<half::f16>(&earth, &dir.join("out"), name, &opt).is_ok()
+    };
+    assert!(go("straight", false, usize::MAX));
+    assert!(!go("resumed", false, 64), "stops once 64 of the 73 days are on disk");
+    assert!(go("resumed", true, usize::MAX));
+    // every chunk and the counters, byte for byte (the metadata holds the time of the run)
+    fn chunks(d: &Path, root: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                chunks(&path, root, out);
+            } else if path.file_name().unwrap() != "zarr.json" {
+                out.push((path.strip_prefix(root).unwrap().to_owned(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let read = |name: &str| {
+        let root = dir.join("out").join(format!("{name}.zarr"));
+        let mut out = Vec::new();
+        chunks(&root, &root, &mut out);
+        out.sort();
+        out.push((PathBuf::from("counters"), std::fs::read(dir.join("out").join(format!("{name}_pixel_counters.csv"))).unwrap()));
+        out
+    };
+    let (a, b) = (read("straight"), read("resumed"));
+    assert!(a.len() > 5);
+    assert_eq!(a.iter().map(|f| &f.0).collect::<Vec<_>>(), b.iter().map(|f| &f.0).collect::<Vec<_>>());
+    for (x, y) in a.iter().zip(&b) {
+        assert!(x.1 == y.1, "{} differs after the resume", x.0.display());
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

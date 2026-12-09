@@ -121,6 +121,8 @@ site/
 *.nc
 *.tif
 *.tiff
+# a real Earth Engine answer, the input of a unit test of crates/snowmappy-ee/src/tiff.rs
+!crates/snowmappy-ee/tests/ee_tile.tif
 *.shp
 *.dbf
 *.shx

@@ -91,6 +91,9 @@ pub fn validate(request: &Value) -> Res<Value> {
                 }
             };
             let (a, b) = (day(start, "start")?, day(end, "end")?);
+            if b < a {
+                return Err(format!("the end ({end}) is before the start ({start})").into());
+            }
             if b - a < 6 {
                 return Err(format!("from {start} to {end} is too short: the 6-day window needs at least 6 days between the first and the last").into());
             }
@@ -217,6 +220,14 @@ fn spawn(worker: &[OsString], jobs: &Path, id: &str, resume: bool) -> Res<()> {
 /// with the module to run. Returns the job id.
 pub fn start(jobs: &Path, request: &Value, worker: &[OsString]) -> Res<String> {
     let request = validate(request)?;
+    // the output folder, made if missing and written to once: a folder that cannot take the
+    // result is said now, not after the download
+    let out = Path::new(request["out_dir"].as_str().unwrap_or_default());
+    let probe = out.join(".snowmappy-write-test");
+    fs::create_dir_all(out)
+        .and_then(|_| fs::write(&probe, b""))
+        .and_then(|_| fs::remove_file(&probe))
+        .map_err(|e| format!("cannot write in {} ({e}): choose another folder for the result", out.display()))?;
     let now = time::now();
     let stamp: String = time::iso_datetime(now).chars().filter(char::is_ascii_digit).collect();
     let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.subsec_millis();
@@ -410,11 +421,25 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
             log(&dir, "cancelled");
         }
         Err(e) => {
-            write("failed", last, Some(&e.to_string()));
+            let e = plain(&e.to_string());
+            write("failed", last, Some(&e));
             log(&dir, &format!("failed: {e}"));
         }
     }
     Ok(())
+}
+
+/// The system's words for the failures a person can fix, said with what to do.
+fn plain(e: &str) -> String {
+    let full = ["os error 112", "os error 39", "No space left", "not enough space"].iter().any(|s| e.contains(s));
+    let busy = ["os error 32", "os error 33", "being used by another process"].iter().any(|s| e.contains(s));
+    if full {
+        format!("the disk is full: free some space, then resume the run ({e})")
+    } else if busy {
+        format!("another program is using the result's files: close it, then resume the run ({e})")
+    } else {
+        e.to_owned()
+    }
 }
 
 /// The command line (`snowmappy-job`), also what a host program hands its arguments to so that

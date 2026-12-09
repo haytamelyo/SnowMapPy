@@ -1,4 +1,4 @@
-//! The `NUMPY_NDARRAY` answer of `computePixels`: a `.npy` file holding a 2-D structured
+//! The `NPY` answer of `computePixels`: a `.npy` file holding a 2-D structured
 //! array, one field per band, rows of the grid first (row 0 at the grid's origin).
 use snowmappy_core::Res;
 

@@ -4,9 +4,11 @@
 //! kept in the system's credential store.
 pub mod auth;
 pub mod npy;
+pub mod proj;
 pub mod rest;
 pub mod shp;
 pub mod source;
+pub mod tiff;
 
 use snowmappy_core::Res;
 

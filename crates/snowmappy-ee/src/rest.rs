@@ -54,8 +54,9 @@ impl Client {
         Ok(serde_json::from_slice::<Value>(&answer)?["result"].take())
     }
 
-    pub fn pixels(&self, expression: Value, grid: Value, bands: Option<&[&str]>) -> Res<Vec<u8>> {
-        let mut body = json!({"expression": expression, "fileFormat": "NUMPY_NDARRAY", "grid": grid});
+    /// `format`: "NPY", or "GEO_TIFF", which Earth Engine compresses.
+    pub fn pixels(&self, expression: Value, grid: Value, bands: Option<&[&str]>, format: &str) -> Res<Vec<u8>> {
+        let mut body = json!({"expression": expression, "fileFormat": format, "grid": grid});
         if let Some(b) = bands {
             body["bandIds"] = json!(b);
         }
@@ -100,11 +101,11 @@ impl Client {
                         continue;
                     }
                     let busy = matches!(code, 429 | 500 | 502 | 503 | 504);
-                    (busy, format!("Earth Engine answered {code}: {said}"))
+                    (busy, explain(code, &said))
                 }
                 Err(e) => {
                     self.leave(false);
-                    (true, format!("no answer from Earth Engine ({})", e.kind()))
+                    (true, format!("cannot reach Earth Engine ({}): check the internet connection, then resume the run", e.kind()))
                 }
             };
             if !retry || attempt == RETRIES {
@@ -146,6 +147,26 @@ impl Client {
 }
 
 use std::io::Read as _;
+
+/// Earth Engine's refusals, said so that the person knows what to do next.
+fn explain(code: u16, said: &str) -> String {
+    let said: String = said.chars().take(300).collect();
+    let s = said.to_ascii_lowercase();
+    let what = if code == 403 && s.contains("not registered") {
+        "this Cloud project is not registered for Earth Engine: register it at https://code.earthengine.google.com/register (free for non-commercial use), then start again"
+    } else if code == 403 && (s.contains("has not been used") || s.contains("disabled")) {
+        "the Earth Engine API is off in this Cloud project: turn it on at https://console.cloud.google.com/apis/library/earthengine.googleapis.com, wait a minute, then start again"
+    } else if code == 403 {
+        "this Google account may not use this Cloud project with Earth Engine: choose one of your own projects on the Earth Engine account page"
+    } else if code == 429 {
+        "Earth Engine is busy or this project's quota is used up: wait a few minutes, then resume the run"
+    } else if code >= 500 {
+        "Earth Engine is having trouble right now: resume the run in a few minutes"
+    } else {
+        return format!("Earth Engine refused a request ({code}: {said})");
+    };
+    format!("{what} (Earth Engine said {code}: {said})")
+}
 
 /// Expression graphs (docs: Expression, ValueNode): a value, a call, an argument reference.
 pub mod expr {

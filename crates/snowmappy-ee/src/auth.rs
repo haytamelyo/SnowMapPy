@@ -174,8 +174,10 @@ impl Tokens for Account {
         }
         let (id, secret) = client()?;
         let refresh = stored("refresh")?.ok_or("not signed in to Earth Engine: sign in on the Earth Engine account page")?;
-        let answer = post_form(TOKEN, &[("refresh_token", &refresh), ("client_id", &id), ("client_secret", &secret), ("grant_type", "refresh_token")])
-            .map_err(|e| format!("the Earth Engine sign-in has expired or was withdrawn, sign in again ({e})"))?;
+        // Google ends a sign-in when it is withdrawn, and after 7 days for a client still in testing
+        let answer = post_form(TOKEN, &[("refresh_token", &refresh), ("client_id", &id), ("client_secret", &secret), ("grant_type", "refresh_token")]).map_err(|e| {
+            if e.to_string().contains("invalid_grant") { "the Earth Engine sign-in has ended: sign in again on the Earth Engine account page, then resume the run".into() } else { e }
+        })?;
         let token = answer["access_token"].as_str().ok_or("Google gave no access token")?.to_owned();
         let life = answer["expires_in"].as_u64().unwrap_or(3600).saturating_sub(300);
         *held = Some((token.clone(), Instant::now() + Duration::from_secs(life)));
@@ -186,13 +188,22 @@ impl Tokens for Account {
     }
 }
 
+/// A form to Google's sign-in service, tried again over a short loss of connection (1, 2, 4, 8 s).
 fn post_form(url: &str, form: &[(&str, &str)]) -> Res<Value> {
-    match ureq::post(url).timeout(Duration::from_secs(60)).send_form(form) {
-        Ok(r) => Ok(r.into_json()?),
-        // Google's error says what went wrong (invalid_grant and so on); it holds no secret
-        Err(ureq::Error::Status(code, r)) => Err(format!("{code}: {}", r.into_string().unwrap_or_default().chars().take(300).collect::<String>()).into()),
-        Err(e) => Err(format!("no answer from Google: {}", e.kind()).into()),
+    for wait in [1, 2, 4, 8, 0] {
+        match ureq::post(url).timeout(Duration::from_secs(60)).send_form(form) {
+            Ok(r) => return Ok(r.into_json()?),
+            // Google's error says what went wrong (invalid_grant and so on); it holds no secret
+            Err(ureq::Error::Status(code, r)) if code < 500 || wait == 0 => {
+                return Err(format!("Google refused ({code}: {})", r.into_string().unwrap_or_default().chars().take(300).collect::<String>()).into());
+            }
+            Err(ureq::Error::Transport(e)) if wait == 0 => {
+                return Err(format!("cannot reach Google ({}): check the internet connection", e.kind()).into());
+            }
+            Err(_) => std::thread::sleep(Duration::from_secs(wait)),
+        }
     }
+    unreachable!()
 }
 
 fn enc(s: &str) -> String {
