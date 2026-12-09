@@ -45,8 +45,14 @@ struct Server {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Job {
-    /// Full path of the folder of saved inputs: MOD.zarr, MOD_class.zarr and DEM.zarr, plus MYD.zarr and MYD_class.zarr when there is Aqua data.
-    from_cached: String,
+    /// Full path of the region: a .shp file (with its .shx, .dbf and .prj) in WGS 84 longitude and latitude. MODIS is downloaded from Earth Engine for it.
+    shapefile: Option<String>,
+    /// First day of the inputs, like 2019-09-01 (MODIS starts on 2000-02-24).
+    start: Option<String>,
+    /// Day after the last day of the inputs, like 2020-09-01 (left out). At least 6 days after `start`.
+    end: Option<String>,
+    /// Instead of the region and dates: full path of a folder of saved inputs (MOD.zarr, MOD_class.zarr, DEM.zarr, and MYD.zarr, MYD_class.zarr for Aqua).
+    from_cached: Option<String>,
     /// Full path of the folder to write the result into.
     out_dir: String,
     /// Name of the result, a plain name without folders; `.zarr` is added. Default: out.
@@ -154,10 +160,14 @@ impl Server {
         // the result too: a link of that name must not lead out of the allowed folders
         self.inside(&format!("{}/{}.zarr", job.out_dir, job.name.as_deref().unwrap_or("out")))?;
         let mut request = json!({
-            "from_cached": self.inside(&job.from_cached)?, "out_dir": self.inside(&job.out_dir)?,
-            "overwrite": job.overwrite.unwrap_or(false), "threads": job.threads.unwrap_or(0),
+            "out_dir": self.inside(&job.out_dir)?, "overwrite": job.overwrite.unwrap_or(false), "threads": job.threads.unwrap_or(0),
         });
-        for (key, value) in [("name", job.name), ("method", job.method), ("spatial", job.spatial), ("dtype", job.dtype)] {
+        for (key, path) in [("shapefile", &job.shapefile), ("from_cached", &job.from_cached)] {
+            if let Some(path) = path {
+                request[key] = json!(self.inside(path)?);
+            }
+        }
+        for (key, value) in [("start", job.start), ("end", job.end), ("name", job.name), ("method", job.method), ("spatial", job.spatial), ("dtype", job.dtype)] {
             if let Some(value) = value {
                 request[key] = json!(value);
             }
@@ -169,7 +179,8 @@ impl Server {
     /// folders, whoever started it.
     fn mine(&self, job_id: &str) -> Res<()> {
         let status = snowmappy_jobs::status(&self.jobs, job_id)?;
-        ["from_cached", "out_dir"].iter().try_for_each(|key| self.inside(status["request"][key].as_str().unwrap_or("")).map(|_| ()))
+        let paths = ["shapefile", "from_cached", "out_dir"].map(|key| status["request"][key].as_str().unwrap_or(""));
+        paths.iter().filter(|p| !p.is_empty()).try_for_each(|p| self.inside(p).map(|_| ()))
     }
 
     fn store(&self, path: &str) -> Res<Store> {
@@ -198,7 +209,7 @@ impl Server {
     fn describe_options(&self) -> CallToolResult {
         answer(Ok(json!({
             "what_it_does": "Fills the cloud gaps of daily MODIS NDSI snow cover (Terra MOD10A1 merged with Aqua MYD10A1) with a 6-day moving window: a snow line correction in space, then interpolation over time. The result is one Zarr store.",
-            "inputs": "Inputs already saved on this computer only (a folder written by the SnowMapPy Python package with save_original_data=True). Downloading from Earth Engine is not available through this server yet.",
+            "inputs": "A region (shapefile, in WGS 84) and dates (start, end; the end is left out): MODIS Terra and Aqua and the SRTM elevation are downloaded from Earth Engine under the account signed in on this computer, while the run computes. Or from_cached, a folder of inputs saved by the SnowMapPy Python package.",
             "method": {"nearest": "the closest clear day in the window (default; values stay whole numbers)", "linear": "a straight line between clear days", "cubic": "a curve through clear days"},
             "spatial": {"elevation_mean": "a cloudy pixel above the day's mean snow elevation becomes full snow (default)", "neighbor_based": "above the snow within two pixels of it", "none": "no snow line correction"},
             "dtype": {"float16": "default, the type of the published version", "uint8": "about a fifth smaller, same values; only with nearest"},
@@ -209,10 +220,15 @@ impl Server {
         })))
     }
 
-    /// Whether Earth Engine can be used from here.
+    /// Whether runs can download from Earth Engine: someone is signed in on this computer and a Cloud project is chosen.
     #[tool(annotations(read_only_hint = true))]
     fn auth_status(&self) -> CallToolResult {
-        answer(Ok(json!({"earth_engine": "not available", "why": "This version runs on inputs already saved on this computer; the Earth Engine download is not built into the server yet.", "what_works": "start_job with from_cached"})))
+        // who is signed in and the project id stay on this computer: the assistant learns only whether it works
+        answer(snowmappy_ee::auth::status().map(|s| {
+            let ready = s["signed_in"] == true && s["project"].is_string();
+            json!({"earth_engine": if ready { "ready" } else { "not ready" }, "signed_in": s["signed_in"], "project_chosen": s["project"].is_string(),
+                "how_to_fix": if ready { Value::Null } else { json!("the person signs in to Google and chooses a project on the Earth Engine account page of the SnowMapPy app (or with `snowmappy-job sign-in` and `snowmappy-job project ID`); an assistant cannot sign in for them") }})
+        }))
     }
 
     /// Check a run without starting it: problems found, or the days and grid it would cover.

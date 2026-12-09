@@ -1,0 +1,16 @@
+//! SnowMapPy's Earth Engine client: Google sign-in (`auth`), the REST calls
+//! (`rest`), the region file (`shp`) and the source that feeds the core from Earth Engine
+//! (`source`). It never reads a credential file: tokens come from the person's own sign-in,
+//! kept in the system's credential store.
+pub mod auth;
+pub mod npy;
+pub mod rest;
+pub mod shp;
+pub mod source;
+
+use snowmappy_core::Res;
+
+/// A client for the signed-in account and its chosen project.
+pub fn connect() -> Res<rest::Client> {
+    rest::Client::new(&auth::project()?, Box::new(auth::Account::default()))
+}

@@ -1,0 +1,365 @@
+//! The Earth Engine source against a stand-in server on 127.0.0.1 that answers the way Earth
+//! Engine does (same requests, same answer formats), with pixel values made up from their
+//! place and day. Checks: the requests (dates, grid, tiles, bands), coordinates, the DEM and
+//! its mask, the frames given to the core (rows north to south, the class mask, the mask
+//! value, Aqua only where Terra has none, NaN outside the region), the date clamps, and that
+//! the project id never shows in an error.
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use snowmappy_core::pipeline::Source;
+use snowmappy_core::{kernels, roi};
+use snowmappy_ee::auth::Tokens;
+use snowmappy_ee::rest::Client;
+use snowmappy_ee::source::{Ask, Earth};
+
+const SCALE: f64 = 463.312716528 ; // nominal scale in metres
+const DAY_MS: i64 = 86_400_000;
+const PROJECT: &str = "secret-project-123";
+
+struct Fixed;
+impl Tokens for Fixed {
+    fn token(&self) -> snowmappy_core::Res<String> {
+        Ok("token-abc".into())
+    }
+    fn expire(&self) {}
+}
+
+fn day(y: i64, m: i64, d: i64) -> i64 {
+    snowmappy_core::time::days_from_civil(y, m, d)
+}
+
+/// The made-up pixels: value and class of image `day` at column `x`, row from the south `y`.
+fn pixel(aqua: bool, day: i64, x: usize, y: usize) -> (i64, i64) {
+    let h = (x * 7 + y * 13 + day as usize * 5 + aqua as usize * 3) as i64;
+    let v = if h % 17 == 0 { 2147483647 } else { h % 130 };
+    let c = if h % 5 == 0 { 250 } else if h % 7 == 0 { 200 } else { h % 4 };
+    (v, c)
+}
+fn elevation(x: usize, y: usize) -> i64 {
+    if (x + y) % 19 == 0 { 2147483647 } else { 500 + (x * 37 + y * 11) as i64 % 2500 }
+}
+
+/// The days the server has: Terra every day but two, Aqua every other day.
+fn has(aqua: bool, d: i64) -> bool {
+    if aqua { d % 2 == 0 } else { (d - day(2020, 1, 1)) % 9 != 4 }
+}
+
+fn npy(fields: &[(String, &str)], h: usize, w: usize, data: &[u8]) -> Vec<u8> {
+    let descr: Vec<String> = fields.iter().map(|(n, t)| format!("('{n}', '{t}')")).collect();
+    let mut header = format!("{{'descr': [{}], 'fortran_order': False, 'shape': ({h}, {w}), }}", descr.join(", "));
+    while (10 + header.len() + 1) % 64 != 0 {
+        header.push(' ');
+    }
+    header.push('\n');
+    let mut out = b"\x93NUMPY\x01\x00".to_vec();
+    out.extend((header.len() as u16).to_le_bytes());
+    out.extend(header.as_bytes());
+    out.extend(data);
+    out
+}
+
+fn find_all<'a>(v: &'a Value, name: &str, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Object(m) => {
+            if m.get("functionName").and_then(Value::as_str) == Some(name) {
+                out.push(v);
+            }
+            m.values().for_each(|x| find_all(x, name, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| find_all(x, name, out)),
+        _ => {}
+    }
+}
+
+/// The stand-in server. Returns its address and the request bodies it saw.
+fn serve(latest: i64, bounds: [f64; 4]) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut line, mut len, mut auth) = (String::new(), 0usize, String::new());
+                reader.read_line(&mut line).unwrap();
+                let path = line.split(' ').nth(1).unwrap_or("").to_owned();
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if lower.starts_with("authorization:") {
+                        auth = h.trim().to_owned();
+                    }
+                }
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8(body).unwrap();
+                log.lock().unwrap().push(format!("{path} {body}"));
+                let (status, bytes) = answer(&path, &auth, &body, latest, bounds);
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                let _ = stream.write_all(&bytes);
+            });
+        }
+    });
+    (url, seen)
+}
+
+fn answer(path: &str, auth: &str, body: &str, latest: i64, [x0, y0, x1, y1]: [f64; 4]) -> (&'static str, Vec<u8>) {
+    if auth != "Authorization: Bearer token-abc" || !path.starts_with(&format!("/v1/projects/{PROJECT}/")) {
+        return ("403 Forbidden", format!(r#"{{"error": {{"message": "projects/{PROJECT} may not do this"}}}}"#).into_bytes());
+    }
+    let req: Value = serde_json::from_str(body).unwrap();
+    let e = &req["expression"];
+    if path.ends_with("value:compute") {
+        let mut found = Vec::new();
+        find_all(e, "Element.get", &mut found);
+        if !found.is_empty() {
+            let ring = json!([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]);
+            return ("200 OK", json!({"result": [latest, {"type": "Polygon", "coordinates": [ring]}]}).to_string().into_bytes());
+        }
+        let props = |item: &Value| -> Value {
+            let mut filters = Vec::new();
+            find_all(item, "Collection.filter", &mut filters);
+            let args = &filters[0]["arguments"];
+            let id = args["collection"]["functionInvocationValue"]["arguments"]["id"]["constantValue"].as_str().unwrap().to_owned();
+            let range = &args["filter"]["functionInvocationValue"]["arguments"]["leftValue"]["functionInvocationValue"]["arguments"];
+            let ms = |k: &str| range[k]["functionInvocationValue"]["arguments"]["value"]["constantValue"].as_i64().unwrap();
+            let aqua = id.contains("MYD");
+            let days: Vec<i64> = (ms("start") / DAY_MS..ms("end") / DAY_MS).filter(|d| has(aqua, *d)).collect();
+            let ids: Vec<String> = days.iter().map(|d| format!("{id}/{d}")).collect();
+            json!([ids, days.iter().map(|d| d * DAY_MS + 3_600_000).collect::<Vec<_>>()])
+        };
+        // Terra's images, the scale, then Aqua's images
+        let items = e["values"]["0"]["arrayValue"]["values"].as_array().unwrap();
+        let mut out = vec![props(&items[0]), json!(SCALE)];
+        if items.len() > 2 {
+            out.push(props(&items[2]));
+        }
+        return ("200 OK", json!({"result": out}).to_string().into_bytes());
+    }
+    // computePixels
+    let g = &req["grid"];
+    let (w, h) = (g["dimensions"]["width"].as_u64().unwrap() as usize, g["dimensions"]["height"].as_u64().unwrap() as usize);
+    let t = &g["affineTransform"];
+    let (tx, ty, s) = (t["translateX"].as_f64().unwrap(), t["translateY"].as_f64().unwrap(), t["scaleX"].as_f64().unwrap());
+    assert_eq!(t["scaleY"].as_f64().unwrap(), s, "rows must run from the south");
+    assert_eq!(g["crsCode"], "EPSG:4326");
+    // the column and row of the tile's first pixel in the whole grid
+    let (gx, gy) = (((tx - x0) / s).round() as usize, ((ty - y0) / s).round() as usize);
+    let mut data = Vec::new();
+    if let Some(band) = req["bandIds"][0].as_str() {
+        for i in 0..w * h {
+            let (xx, yy) = (i % w, i / w);
+            let v = if band == "x" { tx + s * (xx as f64 + 0.5) } else { ty + s * (yy as f64 + 0.5) };
+            data.extend(v.to_le_bytes());
+        }
+        return ("200 OK", npy(&[(band.into(), "<f8")], h, w, &data));
+    }
+    let mut loads = Vec::new();
+    find_all(e, "Image.load", &mut loads);
+    let ids: Vec<String> = loads.iter().map(|l| l["arguments"]["id"]["constantValue"].as_str().unwrap().to_owned()).collect();
+    if ids == ["USGS/SRTMGL1_003"] {
+        for i in 0..w * h {
+            data.extend((elevation(gx + i % w, gy + i / w) as i32).to_le_bytes());
+        }
+        return ("200 OK", npy(&[("elevation".into(), "<i4")], h, w, &data));
+    }
+    assert!(ids.len() * 2 * w * h * 4 <= 48 << 20, "a request over 48 MiB");
+    let mut fields = Vec::new();
+    for (k, _) in ids.iter().enumerate() {
+        fields.push((format!("{k}_NDSI_Snow_Cover"), "<i4"));
+        fields.push((format!("{k}_NDSI_Snow_Cover_Class"), "<i4"));
+    }
+    for i in 0..w * h {
+        for id in &ids {
+            let d: i64 = id.rsplit('/').next().unwrap().parse().unwrap();
+            let (v, c) = pixel(id.contains("MYD"), d, gx + i % w, gy + i / w);
+            data.extend((v as i32).to_le_bytes());
+            data.extend((c as i32).to_le_bytes());
+        }
+    }
+    ("200 OK", npy(&fields, h, w, &data))
+}
+
+/// A one-feature shapefile in WGS 84: a pentagon, clockwise, with a square hole.
+fn shapefile(dir: &Path, k: f64) -> PathBuf {
+    let grow = |[x, y]: [f64; 2]| [-7.55 + (x + 7.55) * k, 31.0 + (y - 31.0) * k];
+    let rings: Vec<Vec<[f64; 2]>> = vec![
+        vec![[-7.9, 31.0], [-7.6, 31.25], [-7.2, 31.1], [-7.3, 30.85], [-7.8, 30.8], [-7.9, 31.0]],
+        vec![[-7.6, 31.0], [-7.5, 31.0], [-7.5, 30.95], [-7.6, 30.95], [-7.6, 31.0]],
+    ];
+    let rings: Vec<Vec<[f64; 2]>> = rings.into_iter().map(|r| r.into_iter().map(grow).collect()).collect();
+    let n: usize = rings.iter().map(Vec::len).sum();
+    let mut content = Vec::new();
+    content.extend(5i32.to_le_bytes());
+    content.extend([0u8; 32]);
+    content.extend((rings.len() as i32).to_le_bytes());
+    content.extend((n as i32).to_le_bytes());
+    let mut start = 0;
+    for r in &rings {
+        content.extend((start as i32).to_le_bytes());
+        start += r.len();
+    }
+    for p in rings.iter().flatten() {
+        content.extend(p[0].to_le_bytes());
+        content.extend(p[1].to_le_bytes());
+    }
+    let mut file = vec![0u8; 100];
+    file[..4].copy_from_slice(&9994i32.to_be_bytes());
+    file.extend(1i32.to_be_bytes());
+    file.extend(((content.len() / 2) as i32).to_be_bytes());
+    file.extend(content);
+    let path = dir.join("basin.shp");
+    std::fs::write(&path, file).unwrap();
+    std::fs::write(dir.join("basin.prj"), r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#).unwrap();
+    path
+}
+
+#[test]
+fn earth_source_against_a_stand_in_server() {
+    check([-7.9, 30.8, -7.2, 31.25], 1.0, "2020-04-30", "small");
+}
+
+/// A grid of 2 x 2 tiles and several requests per window.
+#[test]
+fn earth_source_on_several_tiles() {
+    check([-11.0, 28.5, -5.0, 31.5], 8.0, "2020-01-20", "tiles");
+}
+
+fn check(bounds: [f64; 4], k: f64, end: &str, label: &str) {
+    let dir = std::env::temp_dir().join(format!("snowee-{}-{label}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shp = shapefile(&dir, k);
+    let latest = day(2020, 3, 20) * DAY_MS + 3_600_000;
+    let (url, seen) = serve(latest, bounds);
+
+    // the end is after the latest image: clamped to its date, which is then left out
+    let ask = Ask { shapefile: &shp, start: "2020-01-01", end };
+    let earth = Earth::open(&ask, Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).unwrap();
+    let scale = SCALE * 0.00001;
+    let (nx, ny) = (((bounds[2] - bounds[0]) / scale).round_ties_even() as usize, ((bounds[3] - bounds[1]) / scale).round_ties_even() as usize);
+    assert_eq!((earth.lon().len(), earth.lat().len()), (nx, ny));
+    if end == "2020-04-30" {
+        assert_eq!(earth.days(), (day(2020, 1, 1), day(2020, 3, 19)), "the end clamp");
+    }
+    assert!(earth.has_aqua());
+    // coordinates: lon west to east, lat north to south, as the server computed them
+    assert_eq!(earth.lon()[0], bounds[0] + scale * 0.5);
+    assert_eq!(*earth.lat().last().unwrap(), bounds[1] + scale * 0.5);
+    let lat_up: Vec<f64> = earth.lat().iter().rev().copied().collect();
+    let region = snowmappy_ee::shp::Region::read(&shp).unwrap();
+    let kept = roi::mask(&lat_up, earth.lon(), region.first());
+    let at = |row_north: usize, x: usize| (row_north, x, ny - 1 - row_north);
+    // the DEM: NaN where the server had none and outside the region
+    let dem = earth.dem().unwrap();
+    for (rn, x) in [(0, 0), (ny / 2, nx / 2), (ny / 3, nx / 4), (ny - 1, nx - 1)] {
+        let (_, _, y) = at(rn, x);
+        let e = elevation(x, y);
+        let want = if e == 2147483647 || !kept[y * nx + x] { f64::NAN } else { e as f64 };
+        assert!(dem[rn * nx + x].to_bits() == want.to_bits(), "DEM at row {rn} column {x}");
+    }
+    let outside: Vec<bool> = dem.iter().map(|z| z.is_nan()).collect();
+
+    // the frames, window after window, as the pipeline asks for them
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let days: Vec<i64> = earth.terra_times().iter().map(|s| s.div_euclid(86_400)).collect();
+    let steps = earth.window();
+    let mut checked = 0;
+    for i in (0..days.len()).step_by(steps) {
+        let (first, end) = (days[i], if i + steps < days.len() { days[i + steps] } else { days[days.len() - 1] + 1 });
+        let mut frames: Vec<Vec<f64>> = (first..end).map(|d| vec![if days.contains(&d) { 7.0 } else { f64::NAN }; nx * ny]).collect();
+        earth.fill(first, &mut frames, &outside, &pool).unwrap();
+        for (d, frame) in (first..end).zip(&frames) {
+            for p in (0..nx * ny).step_by(37) {
+                let (rn, x) = (p / nx, p % nx);
+                let y = ny - 1 - rn;
+                let f = |v: i64| if v == 2147483647 { f64::NAN } else { v as f64 };
+                let one = |aqua: bool| -> f64 {
+                    if !has(aqua, d) {
+                        return f64::NAN;
+                    }
+                    let (v, c) = pixel(aqua, d, x, y);
+                    kernels::masked(f(v), f(c), !kept[y * nx + x] || outside[p])
+                };
+                let want = if has(false, d) { kernels::merge(one(false), one(true)) } else { kernels::merge(f64::NAN, one(true)) };
+                assert!(frame[p].to_bits() == want.to_bits(), "day {d} pixel {p}: {} instead of {want}", frame[p]);
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 1000);
+
+    // the requests: dates as asked (end excluded), and the token never in a body
+    let log = seen.lock().unwrap();
+    assert!(log.iter().all(|r| !r.contains("token-abc")));
+    let starts = |d: i64| log.iter().any(|r| r.contains(&format!("\"constantValue\":{}", d * DAY_MS)));
+    assert!(starts(day(2020, 1, 1)) && (end != "2020-04-30" || starts(day(2020, 3, 20))), "filterDate(start, latest)");
+    drop(log); // the server takes this lock for every request
+
+    // errors from the server never show the project id
+    let refused = Client::at(&url, PROJECT, Box::new(Fixed)).unwrap();
+    let wrong = Client::at(&url, "other-project", Box::new(Fixed)).unwrap();
+    assert!(Client::at("https://example.com/v1", PROJECT, Box::new(Fixed)).is_err(), "tokens to another host");
+    let err = wrong.value(json!({})).unwrap_err().to_string();
+    assert!(err.contains("403") && !err.contains("other-project"), "{err}");
+    assert_eq!(refused.redact(&format!("projects/{PROJECT}/x")), "projects/<project>/x");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Download and compute together: the core runs on the Earth Engine source to the end, and
+/// every output day is written (all days but the 3 first and 2 last).
+#[test]
+fn a_whole_run_from_the_stand_in_server() {
+    use snowmappy_core::kernels::{Method, Spatial};
+    use snowmappy_core::pipeline::{Options, Progress, run};
+    let dir = std::env::temp_dir().join(format!("snowee-{}-run", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shp = shapefile(&dir, 1.0);
+    let bounds = [-8.0, 31.0, -7.5, 31.4];
+    let (url, _) = serve(day(2020, 3, 20) * DAY_MS, bounds);
+    let ask = Ask { shapefile: &shp, start: "2020-01-01", end: "2020-02-15" };
+    let earth = Earth::open(&ask, Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).unwrap();
+    let last = Mutex::new(None);
+    let progress = |p: Progress| {
+        *last.lock().unwrap() = Some(p);
+        true
+    };
+    let layout = snowmappy_core::store::Layout { chunk: [32, 64, 64], zstd_level: 3, time_last: false };
+    let opt = Options {
+        method: Method::Nearest, spatial: Spatial::ElevationMean, threads: 2, layout, crs: "EPSG:4326", projection: None,
+        roi_name: "test", var_name: snowmappy_core::store::VAR, counters_csv: true, resume: false,
+        checkpoint: std::time::Duration::ZERO, progress: Some(&progress),
+    };
+    run::<half::f16>(&earth, &dir.join("out"), "run", &opt).unwrap();
+    let p = last.into_inner().unwrap().unwrap();
+    assert_eq!((p.days_in, p.days_out, p.written), (45, 40, 40));
+    // neither the project id nor the token is in any file of the result
+    fn files(d: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            if e.path().is_dir() { files(&e.path(), out) } else { out.push(e.path()) }
+        }
+    }
+    let mut written = Vec::new();
+    files(&dir.join("out"), &mut written);
+    assert!(written.len() > 3);
+    for f in written {
+        let bytes = std::fs::read(&f).unwrap();
+        for secret in [PROJECT, "token-abc"] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret} in {}", f.display());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

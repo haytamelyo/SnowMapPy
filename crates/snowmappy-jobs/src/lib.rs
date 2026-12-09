@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use snowmappy_core::kernels::{Method, Spatial};
-use snowmappy_core::pipeline::{Options, Progress, Source, run_cached};
+use snowmappy_core::pipeline::{Options, Progress, Source, run as compute};
 use snowmappy_core::store::{Cached, Layout, VAR};
 pub use snowmappy_core::Res;
 use snowmappy_core::time;
@@ -67,23 +67,46 @@ pub fn inspect(input: &Path) -> Res<Value> {
 
 /// Check a request and fill in its defaults: what `job.json` holds (with `input`, what
 /// `inspect` found). Runs nothing.
-/// Keys: `from_cached` (folder of raw stores), `out_dir`, `name` (default "out"), `method`
+/// Inputs: `shapefile` (a region in WGS 84), `start` and `end` (YYYY-MM-DD), downloaded from
+/// Earth Engine under the signed-in account; or `from_cached` (a folder of raw stores).
+/// Other keys: `out_dir`, `name` (default "out"), `method`
 /// (nearest, linear, cubic), `spatial` (elevation_mean, neighbor_based, none), `dtype`
 /// (float16, float32, float64, uint8), `threads` (compute threads; 0, the default: all cores),
 /// `crs` (EPSG:4326 only for now), `overwrite`.
 pub fn validate(request: &Value) -> Res<Value> {
-    let known = ["from_cached", "out_dir", "name", "method", "spatial", "dtype", "threads", "crs", "overwrite"];
+    let known = ["shapefile", "start", "end", "from_cached", "out_dir", "name", "method", "spatial", "dtype", "threads", "crs", "overwrite"];
     if let Some(key) = request.as_object().ok_or("the request must be a JSON object")?.keys().find(|k| !known.contains(&k.as_str())) {
         return Err(format!("unknown key {key:?}; known keys: {}", known.join(", ")).into());
     }
-    let input = text(request, "from_cached", "")?;
-    if input.is_empty() {
-        return Err("this build runs on inputs already on disk only: give from_cached, a folder holding MOD.zarr, MOD_class.zarr, DEM.zarr (and MYD.zarr, MYD_class.zarr)".into());
-    }
-    let found = inspect(Path::new(input))?;
-    if found["days"].as_i64().unwrap_or(0) < 6 {
-        return Err(format!("{input} holds {} days: at least 6 are needed (3 before and 2 after each output day)", found["days"]).into());
-    }
+    let (input, shapefile) = (text(request, "from_cached", "")?, text(request, "shapefile", "")?);
+    let found = match (input.is_empty(), shapefile.is_empty()) {
+        (true, false) => {
+            let region = snowmappy_ee::shp::Region::read(Path::new(shapefile))?;
+            let (start, end) = (text(request, "start", "")?, text(request, "end", "")?);
+            let day = |d: &str, what: &str| -> Res<i64> {
+                let p: Vec<i64> = d.split('-').filter_map(|s| s.parse().ok()).collect();
+                match p[..] {
+                    [y, m, dd] if d.len() == 10 && (1..=12).contains(&m) && (1..=31).contains(&dd) => Ok(time::days_from_civil(y, m, dd)),
+                    _ => Err(format!("{what} must be a date like 2020-01-31, got {d:?}").into()),
+                }
+            };
+            let (a, b) = (day(start, "start")?, day(end, "end")?);
+            if b - a < 6 {
+                return Err(format!("from {start} to {end} is too short: the 6-day window needs at least 6 days between the first and the last").into());
+            }
+            // the end date is left out, as in the reference (Earth Engine's filterDate)
+            let (y, m, d) = time::civil_from_days(b - 1);
+            json!({"source": "earth_engine", "region": region.name, "features": region.features.len(), "first_day": start, "last_day": format!("{y:04}-{m:02}-{d:02}"), "days": b - a})
+        }
+        (false, true) => {
+            let found = inspect(Path::new(input))?;
+            if found["days"].as_i64().unwrap_or(0) < 6 {
+                return Err(format!("{input} holds {} days: at least 6 are needed (3 before and 2 after each output day)", found["days"]).into());
+            }
+            found
+        }
+        _ => return Err("give the region and the dates (shapefile, start, end), or a folder of saved inputs (from_cached), not both".into()),
+    };
     let (out_dir, name) = (text(request, "out_dir", "")?, text(request, "name", "out")?);
     if out_dir.is_empty() {
         return Err("out_dir is required: the folder that will hold <name>.zarr".into());
@@ -121,10 +144,16 @@ pub fn validate(request: &Value) -> Res<Value> {
     if output.exists() && !overwrite {
         return Err(format!("{} exists: choose another name or set overwrite", output.display()).into());
     }
-    Ok(json!({
-        "from_cached": input, "input": found, "out_dir": out_dir, "name": name, "method": method, "spatial": spatial,
+    let mut checked = json!({
+        "input": found, "out_dir": out_dir, "name": name, "method": method, "spatial": spatial,
         "dtype": dtype, "threads": threads, "crs": crs, "overwrite": overwrite,
-    }))
+    });
+    for key in ["from_cached", "shapefile", "start", "end"] {
+        if !text(request, key, "")?.is_empty() {
+            checked[key] = request[key].clone();
+        }
+    }
+    Ok(checked)
 }
 
 /// Replace a small file in one step. Another process may be reading it: Windows then refuses
@@ -328,7 +357,9 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
     log(&dir, if resume { "started (resume)" } else { "started" });
     write("computing", None, None);
 
-    let roi_name = Path::new(field("from_cached")).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let shapefile = Path::new(field("shapefile"));
+    let roi_name = if field("shapefile").is_empty() { Path::new(field("from_cached")).file_name() } else { shapefile.file_stem() };
+    let roi_name = roi_name.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let opt = Options {
         method: match field("method") {
             "linear" => Method::Linear,
@@ -351,13 +382,22 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
         checkpoint: Duration::from_secs(1),
         progress: Some(&progress),
     };
-    let (input, out, name) = (Path::new(field("from_cached")), Path::new(field("out_dir")), field("name"));
-    let done = match field("dtype") {
-        "float32" => run_cached::<f32>(input, out, name, &opt),
-        "float64" => run_cached::<f64>(input, out, name, &opt),
-        "uint8" => run_cached::<u8>(input, out, name, &opt),
-        _ => run_cached::<half::f16>(input, out, name, &opt),
+    let (out, name) = (Path::new(field("out_dir")), field("name"));
+    // the inputs: from Earth Engine (the grid, coordinates and DEM first, then the days while
+    // the core computes) or from saved stores
+    let source: Res<Box<dyn Source>> = if shapefile.as_os_str().is_empty() {
+        Cached::in_dir(Path::new(field("from_cached"))).map(|s| Box::new(s) as Box<dyn Source>)
+    } else {
+        log(&dir, "connecting to Earth Engine");
+        let ask = snowmappy_ee::source::Ask { shapefile, start: field("start"), end: field("end") };
+        snowmappy_ee::connect().and_then(|client| snowmappy_ee::source::Earth::open(&ask, client)).map(|s| Box::new(s) as Box<dyn Source>)
     };
+    let done = source.and_then(|source| match field("dtype") {
+        "float32" => compute::<f32>(&*source, out, name, &opt),
+        "float64" => compute::<f64>(&*source, out, name, &opt),
+        "uint8" => compute::<u8>(&*source, out, name, &opt),
+        _ => compute::<half::f16>(&*source, out, name, &opt),
+    });
     let last = *last.lock().unwrap();
     match done {
         Ok(_) => {
@@ -379,8 +419,10 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
 
 /// The command line (`snowmappy-job`), also what a host program hands its arguments to so that
 /// it can serve as the worker. Answers are JSON.
-///   start --from-cached DIR --out DIR [--name N] [--method M] [--spatial S] [--dtype D] [--threads N] [--overwrite]
+///   start --shapefile FILE.shp --start YYYY-MM-DD --end YYYY-MM-DD --out DIR [--name N]
+///         (or --from-cached DIR in place of the region and dates) [--method M] [--spatial S] [--dtype D] [--threads N] [--overwrite]
 ///   status ID | cancel ID | resume ID | list        (all take [--jobs DIR])
+///   account | sign-in | sign-out | project ID       (the Earth Engine account on this computer)
 ///   job-run JOBS ID [--resume]                      (the worker; started by start and resume)
 ///   info STORE | pixel STORE LON LAT | picture STORE STEP OUT.png      (reading a result back)
 ///   geotiff STORE FIRST_STEP LAST_STEP OUT.tif | pixel-csv STORE LON LAT OUT.csv      (saving it for other programs)
@@ -399,7 +441,7 @@ pub fn cli(args: &[String]) -> Res<String> {
         }
         Some("start") => {
             let mut request = json!({"overwrite": args.iter().any(|a| a == "--overwrite")});
-            for (flag, key) in [("--from-cached", "from_cached"), ("--out", "out_dir"), ("--name", "name"), ("--method", "method"), ("--spatial", "spatial"), ("--dtype", "dtype"), ("--crs", "crs")] {
+            for (flag, key) in [("--shapefile", "shapefile"), ("--start", "start"), ("--end", "end"), ("--from-cached", "from_cached"), ("--out", "out_dir"), ("--name", "name"), ("--method", "method"), ("--spatial", "spatial"), ("--dtype", "dtype"), ("--crs", "crs")] {
                 if let Some(value) = get(flag) {
                     request[key] = json!(value);
                 }
@@ -410,6 +452,24 @@ pub fn cli(args: &[String]) -> Res<String> {
             let jobs = jobs()?;
             fs::create_dir_all(&jobs)?;
             pretty(json!({"id": start(&jobs, &request, &me)?}))
+        }
+        Some("account") => pretty(snowmappy_ee::auth::status()?),
+        Some("sign-in") => {
+            let open = |url: &str| -> Res<()> {
+                eprintln!("Sign in with Google on this page (opening it in your browser):
+{url}");
+                open_in_browser(url);
+                Ok(())
+            };
+            pretty(snowmappy_ee::auth::sign_in(open, &std::sync::atomic::AtomicBool::new(false))?)
+        }
+        Some("sign-out") => {
+            snowmappy_ee::auth::sign_out()?;
+            pretty(snowmappy_ee::auth::status()?)
+        }
+        Some("project") => {
+            snowmappy_ee::auth::set_project(arg(1, "the Cloud project id")?)?;
+            pretty(snowmappy_ee::auth::status()?)
         }
         Some("status") => pretty(status(&jobs()?, id()?)?),
         Some("cancel") => pretty(cancel(&jobs()?, id()?)?),
@@ -435,4 +495,14 @@ pub fn cli(args: &[String]) -> Res<String> {
         }
         _ => Err("usage: snowmappy-job start|status|cancel|resume|list|info|pixel|picture|geotiff|pixel-csv (see crates/snowmappy-jobs/src/lib.rs)".into()),
     }
+}
+
+/// Opens a web page in the person's browser; when that fails the address is already on screen.
+fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    let _ = Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(url).spawn();
 }

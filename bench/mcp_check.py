@@ -148,6 +148,8 @@ try:
     outside = tempfile.mkdtemp(prefix="snowmcp-outside-")
     refusals = {
         "inputs outside": host.call("start_job", from_cached=outside, out_dir=str(out)),
+        "region outside": host.call("start_job", shapefile=str(Path(outside) / "region.shp"), start="2020-01-01", end="2020-02-01", out_dir=str(out)),
+        "region and saved inputs both": host.call("start_job", shapefile=str(out / "region.shp"), start="2020-01-01", end="2020-02-01", from_cached=short, out_dir=str(out)),
         "output outside": host.call("start_job", from_cached=short, out_dir=outside),
         "output through ..": host.call("start_job", from_cached=short, out_dir=str(out / ".." / ".." / Path(outside).name)),
         "new output folder through ..": host.call("start_job", from_cached=short, out_dir=str(out / "new" / ".." / ".." / "elsewhere")),
@@ -160,7 +162,7 @@ try:
         "unknown job": host.call("job_status", job_id="../../etc"),
     }
     accepted = [why for why, (worked, _, _) in refusals.items() if worked]
-    vague = [why for why in ("inputs outside", "output outside", "output through ..", "new output folder through ..", "result outside") if "may use" not in str(refusals[why][1])]
+    vague = [why for why in ("inputs outside", "region outside", "output outside", "output through ..", "new output folder through ..", "result outside") if "may use" not in str(refusals[why][1])]
     worked, listed, _ = host.call("list_jobs")
     problems = [f"accepted: {accepted}"] * bool(accepted) + [f"no reason given: {vague}"] * bool(vague) + ([] if len(listed) == 1 else ["a refused job was started"])
     problems += [] if not os.listdir(outside) and not (tmp / "elsewhere").exists() else ["something was written outside"]
