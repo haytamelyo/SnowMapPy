@@ -9,7 +9,11 @@ way QGIS reads them, and compared with what xarray reads from the store:
              coordinate system, the value for "none", the position of every pixel centre, the
              date on every band, and every value, bit for bit (0.0 and -0.0 kept apart).
              The one-day file is also opened with Pillow, which is not GDAL.
+  netcdf     a few days, read with xarray's scipy reader (not the writer's code): dimensions,
+             coordinates, dates, CF attributes, and every value bit for bit; also as snow
+             fraction from a straight line and from an exponential, against numpy.
   pixel-csv  the series of a few pixels, line for line.
+  region     the region's series as CSV, against the same series as JSON.
 Then: a store whose rows run from south to north (written here with xarray) gives the same
 file as its north-first twin; days that are not there, a float64 store and a place outside
 the grid are refused, and a refused GeoTIFF leaves no file behind.
@@ -99,17 +103,46 @@ def geotiff(store: Path, first: int, last: int, ds: xr.Dataset, north_first: np.
     return problems
 
 
+def as_fsc(values: np.ndarray, snow: dict) -> np.ndarray:
+    ndsi = values.astype("float64") / 100
+    x = snow["slope"] * (np.exp(snow["rate"] * ndsi) if "rate" in snow else ndsi)
+    f = np.where((ndsi > 0) & (ndsi >= snow["threshold"]), np.clip(snow["intercept"] + x, 0, 1), 0.0)
+    return np.where(np.isnan(ndsi), np.nan, f * 100).astype("float32")
+
+
+def netcdf(store: Path, first: int, last: int, ds: xr.Dataset, snow: dict | None = None, want: np.ndarray | None = None) -> list:
+    """Save days first..last as NetCDF and read it back with scipy; `want` is (day, row, column) in the stored order."""
+    out = tmp / f"{store.stem}_{first}_{last}{'_fsc' if snow else ''}.nc"
+    said = json.loads(call("netcdf", str(store), str(first), str(last), str(out), *([json.dumps(snow)] if snow else [])))
+    want = ds["NDSI_Snow_Cover"].values if want is None else want
+    name = "fractional_snow_cover" if snow else "NDSI_Snow_Cover"
+    with xr.open_dataset(out, engine="scipy") as nc:
+        v = nc[name]
+        checks = {
+            "dimensions": v.dims == ("time", "lat", "lon"),
+            "coordinates": np.array_equal(nc["lat"].values, ds["lat"].values) and np.array_equal(nc["lon"].values, ds["lon"].values),
+            "dates": [str(t)[:10] for t in nc["time"].values] == [str(t)[:10] for t in ds["time"].values[first:last + 1]],
+            "attributes": nc.attrs.get("Conventions") == "CF-1.8" and v.attrs.get("units") == ("percent" if snow else "1") and v.attrs.get("grid_mapping") == "crs"
+                and nc["crs"].attrs.get("grid_mapping_name") == "latitude_longitude" and nc["lat"].attrs.get("units") == "degrees_north",
+            "values": same_bits(v.values, want[first:last + 1].astype("float32")),
+        }
+    problems = [f"{out.name}: {what}" for what, ok in checks.items() if not ok]
+    return problems + ([] if said["days"] == last - first + 1 and abs(said["megabytes"] - out.stat().st_size / 1e6) < 0.01 else [f"{out.name}: what the command says"])
+
+
 def check(store: Path, label: str) -> None:
     ds = xr.open_zarr(store, consolidated=True)
     values = ds["NDSI_Snow_Cover"].values  # float, NaN where there is none; lat runs north to south
     n = ds.sizes["time"]
     problems = geotiff(store, 0, n - 1, ds, values) + geotiff(store, 2, min(6, n - 1), ds, values) + geotiff(store, n - 1, n - 1, ds, values)
     step(f"{label} geotiff", problems, f"{n} days in one file, a few days, one day; {ds.sizes['lat']} x {ds.sizes['lon']}")
-    # the same days as fractional snow cover in percent: a line of NDSI kept in 0 to 1, and 0 where the stored value is 0
+    # the same days as fractional snow cover in percent: from the threshold up and above 0, a curve of NDSI kept in 0 to 1; else 0
     line = {"threshold": 0.4, "intercept": -0.01, "slope": 1.45}
-    stored = values.astype("float64")
-    fsc = np.where(np.isnan(stored), np.nan, np.where(stored > 0, np.clip(line["intercept"] + line["slope"] * (stored / 100), 0, 1), 0.0) * 100).astype("float32")
-    step(f"{label} geotiff as FSC", geotiff(store, 2, min(6, n - 1), ds, fsc, line), "a few days, against numpy")
+    curve = {"threshold": 0.2, "intercept": 0.12, "slope": 0.25, "rate": 1.73}
+    fsc = {json.dumps(snow): as_fsc(values, snow) for snow in (line, curve)}
+    step(f"{label} geotiff as FSC", geotiff(store, 2, min(6, n - 1), ds, fsc[json.dumps(line)], line) + geotiff(store, 2, min(6, n - 1), ds, fsc[json.dumps(curve)], curve), "a few days, a line and an exponential, against numpy")
+    problems = netcdf(store, 0, n - 1, ds) + netcdf(store, 2, min(6, n - 1), ds, line, fsc[json.dumps(line)]) + netcdf(store, 1, 1, ds, curve, fsc[json.dumps(curve)])
+    step(f"{label} netcdf", problems, "every day, a few days as FSC from a line, one day from an exponential")
 
     problems, rng = [], np.random.default_rng(7)
     for row, col in zip(rng.integers(0, ds.sizes["lat"], 3), rng.integers(0, ds.sizes["lon"], 3)):
@@ -123,6 +156,18 @@ def check(store: Path, label: str) -> None:
             and all((float(l[1]), float(l[2])) == (lat, lon) for l in lines) and np.array_equal(got, values[:, row, col].astype("float64"), equal_nan=True)
         problems += [] if ok else [f"pixel at row {row}, column {col}"]
     step(f"{label} pixel-csv", problems, "3 pixels, line for line")
+
+    snow = {"threshold": 0.2, "intercept": 0.25, "slope": 0.89}
+    series = json.loads(call("region", str(store), json.dumps(snow)))
+    out = tmp / f"{store.stem}_region.csv"
+    call("region", str(store), json.dumps(snow), str(out))
+    with open(out, newline="") as file:
+        head, *lines = list(csv.reader(file))
+    num = lambda text: float(text) if text else None
+    ok = head == ["date", "mean_ndsi_snow_cover", "area_with_value_km2", "area_under_snow_km2", "share_under_snow_percent"] \
+        and [l[0] for l in lines] == [str(t)[:10] for t in ds["time"].values] \
+        and [num(l[1]) for l in lines] == series["mean"] and [float(l[2]) for l in lines] == series["valued_km2"] and [float(l[3]) for l in lines] == series["snow_km2"]
+    step(f"{label} region csv", [] if ok else ["the CSV differs from the series"], f"{len(lines)} days, as the JSON series")
 
 
 first = None
@@ -147,6 +192,7 @@ refused = {
     "days that are not there": ("geotiff", str(first), "0", str(n), str(tmp / "no1.tif")),
     "the last day before the first": ("geotiff", str(first), "5", "3", str(tmp / "no2.tif")),
     "a float64 store": ("geotiff", str(make(a.fixtures[-1], "float64")), "0", "0", str(tmp / "no3.tif")),
+    "NetCDF of days that are not there": ("netcdf", str(first), "0", str(n), str(tmp / "no5.nc")),
     "a place outside the grid": ("pixel-csv", str(first), "170.0", "-80.0", str(tmp / "no4.csv")),
 }
 problems = []

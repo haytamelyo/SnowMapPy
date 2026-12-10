@@ -95,18 +95,24 @@ def check(store: Path, label: str) -> None:
     values = var.values.astype("float64")
     has, ndsi = ~np.isnan(values), values / 100
     cell = ((dlat * 111.195) * (dlon * 111.195) * np.cos(np.radians(lat)))[None, :, None]
-    fraction = lambda snow: np.where(has & (ndsi > 0 if "slope" in snow else ndsi >= snow["threshold"]), np.clip(snow.get("intercept", 1.0) + snow.get("slope", 0.0) * ndsi, 0, 1), 0.0)
-    whole, line = {"threshold": 0.4}, {"threshold": 0.2, "intercept": 0.06, "slope": 1.21}
+    # snow from the threshold up and above 0; then whole, or a line or an exponential of NDSI kept in 0 to 1
+    curve = lambda snow: snow["slope"] * (np.exp(snow["rate"] * ndsi) if "rate" in snow else ndsi)
+    fraction = lambda snow: np.where(has & (ndsi > 0) & (ndsi >= snow["threshold"]), np.clip(snow["intercept"] + curve(snow), 0, 1) if "slope" in snow else 1.0, 0.0)
+    whole, line, exp = {"threshold": 0.4}, {"threshold": 0.2, "intercept": 0.06, "slope": 1.21}, {"threshold": 0.2, "intercept": 0.03, "slope": 0.13, "rate": 2.5}
     equal = 0
-    for snow in (whole, line):
+    with np.errstate(invalid="ignore"):
+        means = np.where(has, values, 0).sum(axis=0) / has.sum(axis=0)
+    best = np.nanargmax(means)  # the first of the highest, row-major
+    for snow in (whole, line, exp):
         got = json.loads(call("region", str(store), json.dumps(snow)))
         mean = np.array([np.nan if m is None else m for m in got["mean"]])
         want = np.array([day[day_has].mean() if day_has.any() else np.nan for day, day_has in zip(values, has)])
         equal += (np.allclose(mean, want, rtol=1e-12, atol=0, equal_nan=True)
                   and np.allclose(got["valued_km2"], (has * cell).sum(axis=(1, 2)), rtol=1e-9, atol=0)
-                  and np.allclose(got["snow_km2"], (fraction(snow) * cell).sum(axis=(1, 2)), rtol=1e-9, atol=1e-9))
+                  and np.allclose(got["snow_km2"], (fraction(snow) * cell).sum(axis=(1, 2)), rtol=1e-9, atol=1e-9)
+                  and got["top"] == [float(lon[best % len(lon)]), float(lat[best // len(lon)])])
     refused = call("region", str(store), json.dumps({"threshold": 2}), ok=False)
-    step(f"{label} region series", equal == 2 and "threshold" in refused, f"{len(mean)} days: mean, area with a value, snow area as whole pixels and as a fraction")
+    step(f"{label} region series", equal == 3 and "threshold" in refused, f"{len(mean)} days: mean, area with a value, snow area as whole pixels, from a line and from an exponential, the pixel of the highest mean")
 
     palette = [tuple(int(h[i:i + 2], 16) for i in (1, 3, 5)) for h in info["scale"]]
     wrong, seen = 0, 0

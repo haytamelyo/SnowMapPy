@@ -1,6 +1,6 @@
 //! Reading a result back, for the app's map and for agents: what a store holds, one day as a
 //! picture, one pixel as a series, the region day by day; and saving days as a GeoTIFF or a
-//! pixel as a CSV file. Nothing here defines or changes a stored value: fractional snow cover
+//! NetCDF file, the region's series or a pixel as a CSV file. Nothing here defines or changes a stored value: fractional snow cover
 //! and areas are computed from the stored values for display and export, never written back.
 
 use std::io::{Seek, SeekFrom, Write};
@@ -50,36 +50,64 @@ const MISSING: u8 = 101;
 /// Kilometres in one degree of a great circle, on a sphere of the Earth's mean radius.
 const KM_PER_DEGREE: f64 = 111.195;
 
-/// How snow is read from a stored value (NDSI in percent). As whole pixels: a pixel is under
-/// snow from `threshold` up (NDSI on 0 to 1). With a line, as a fraction of each pixel
-/// (fractional snow cover): `intercept + slope * NDSI` kept in 0 to 1, and none where the
-/// stored value is 0, which is how the MODIS product writes "no snow".
+/// How snow is read from a stored value (NDSI in percent). A pixel is under snow from
+/// `threshold` up (NDSI on 0 to 1), never where the stored value is 0, which is how the MODIS
+/// product writes "no snow". As whole pixels it then counts whole; with a curve, for the
+/// fraction of it under snow (fractional snow cover): `intercept + slope * NDSI`, or with a
+/// rate `intercept + slope * exp(rate * NDSI)`, kept in 0 to 1.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Snow {
     pub threshold: f64,
-    pub line: Option<[f64; 2]>,
+    pub curve: Option<Curve>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Curve {
+    pub intercept: f64,
+    pub slope: f64,
+    pub rate: Option<f64>,
 }
 
 impl Snow {
-    /// From `{"threshold": 0.4}`, or with `"intercept"` and `"slope"` for a fraction.
+    /// From `{"threshold": 0.4}`, or with `"intercept"` and `"slope"` (and `"rate"` for an
+    /// exponential) for a fraction.
     pub fn from_json(ask: &Value) -> Res<Snow> {
         let number = |name: &str| ask[name].as_f64().filter(|v| v.is_finite());
         let threshold = number("threshold").filter(|t| (0.0..=1.0).contains(t)).ok_or("the NDSI threshold must be a number from 0 to 1")?;
-        let line = match (&ask["intercept"], &ask["slope"]) {
-            (Value::Null, Value::Null) => None,
-            _ => Some([number("intercept").ok_or("the intercept must be a number")?, number("slope").ok_or("the slope must be a number")?]),
+        let curve = match (&ask["intercept"], &ask["slope"], &ask["rate"]) {
+            (Value::Null, Value::Null, Value::Null) => None,
+            (.., rate) => Some(Curve {
+                intercept: number("intercept").ok_or("the intercept must be a number")?,
+                slope: number("slope").ok_or("the slope must be a number")?,
+                rate: if rate.is_null() { None } else { Some(number("rate").ok_or("the rate must be a number")?) },
+            }),
         };
-        Ok(Snow { threshold, line })
+        Ok(Snow { threshold, curve })
+    }
+
+    /// Whether a stored value counts as snow: from the threshold up, and above 0.
+    pub fn is_snow(&self, stored: f32) -> bool {
+        let ndsi = f64::from(stored) / 100.0;
+        ndsi > 0.0 && ndsi >= self.threshold
     }
 
     /// The share of a pixel under snow, 0 to 1; NaN where the pixel has no value.
     pub fn fraction(&self, stored: f32) -> f64 {
         let ndsi = f64::from(stored) / 100.0;
-        match self.line {
+        match self.curve {
             _ if ndsi.is_nan() => f64::NAN,
-            Some([intercept, slope]) if ndsi > 0.0 => (intercept + slope * ndsi).clamp(0.0, 1.0),
-            None if ndsi >= self.threshold => 1.0,
-            _ => 0.0,
+            _ if !self.is_snow(stored) => 0.0,
+            None => 1.0,
+            Some(c) => (c.intercept + c.slope * c.rate.map_or(ndsi, |rate| (rate * ndsi).exp())).clamp(0.0, 1.0),
+        }
+    }
+
+    /// The reading in words, for the files it is written into.
+    pub fn describe(&self) -> String {
+        match self.curve {
+            None => format!("1 from NDSI {} up, else 0", self.threshold),
+            Some(Curve { intercept, slope, rate: None }) => format!("{intercept} + {slope} * NDSI from NDSI {} up, else 0; kept in 0 to 1", self.threshold),
+            Some(Curve { intercept, slope, rate: Some(rate) }) => format!("{intercept} + {slope} * exp({rate} * NDSI) from NDSI {} up, else 0; kept in 0 to 1", self.threshold),
         }
     }
 }
@@ -91,14 +119,16 @@ pub struct Region {
     pub mean: Vec<Option<f64>>,
     pub valued_km2: Vec<f64>,
     pub snow_km2: Vec<f64>,
-    /// Per pixel: the days it holds a value, and those of them at or above the threshold.
+    /// Per pixel: the days it holds a value, and those of them under snow.
     valued_days: Vec<u32>,
     snow_days: Vec<u32>,
+    /// The pixel with the highest mean value over its days with one: longitude, latitude.
+    pub top: Option<[f64; 2]>,
 }
 
 impl Region {
     pub fn series(&self) -> Value {
-        json!({"mean": self.mean, "valued_km2": self.valued_km2, "snow_km2": self.snow_km2})
+        json!({"mean": self.mean, "valued_km2": self.valued_km2, "snow_km2": self.snow_km2, "top": self.top})
     }
 }
 /// Most values decoded in one read (about 256 MB as float32).
@@ -304,8 +334,8 @@ impl Store {
         Ok(self.draw(&grid, max_px))
     }
 
-    /// The share of its days with a value that each pixel spent at or above the threshold of
-    /// `region`, in percent, as a picture like `picture`.
+    /// The share of its days with a value that each pixel spent under snow (see `Snow::is_snow`),
+    /// in percent, as a picture like `picture`.
     pub fn snow_days(&self, region: &Region, max_px: usize) -> Picture {
         let share = |(&snow, &valued): (&u32, &u32)| if valued == 0 { f32::NAN } else { 100.0 * snow as f32 / valued as f32 };
         self.draw(&region.snow_days.iter().zip(&region.valued_days).map(share).collect::<Vec<_>>(), max_px)
@@ -316,8 +346,8 @@ impl Store {
     pub fn region(&self, snow: Snow) -> Res<Region> {
         let (rows, cols, pixels) = (self.lat.len(), self.lon.len(), self.pixels());
         let cell: Vec<f64> = self.lat.iter().map(|lat| self.step[0] * KM_PER_DEGREE * self.step[1] * KM_PER_DEGREE * lat.to_radians().cos()).collect();
-        let cut = (snow.threshold * 100.0) as f32;
-        let mut region = Region { mean: Vec::new(), valued_km2: Vec::new(), snow_km2: Vec::new(), valued_days: vec![0; pixels], snow_days: vec![0; pixels] };
+        let mut region = Region { mean: Vec::new(), valued_km2: Vec::new(), snow_km2: Vec::new(), valued_days: vec![0; pixels], snow_days: vec![0; pixels], top: None };
+        let mut sums = vec![0f64; pixels];
         let together = (BLOCK / pixels).max(1);
         for start in (0..self.written).step_by(together) {
             let block = self.values([start..(start + together).min(self.written), 0..rows, 0..cols])?;
@@ -342,10 +372,18 @@ impl Store {
             for day in block.chunks(pixels) {
                 for (i, v) in day.iter().enumerate().filter(|(_, v)| !v.is_nan()) {
                     region.valued_days[i] += 1;
-                    region.snow_days[i] += u32::from(*v >= cut);
+                    region.snow_days[i] += u32::from(snow.is_snow(*v));
+                    sums[i] += f64::from(*v);
                 }
             }
         }
+        // the first of the highest means, in row-major order
+        let mean = |i: usize| sums[i] / f64::from(region.valued_days[i]);
+        let top = (0..pixels).filter(|&i| region.valued_days[i] > 0).fold(None, |best: Option<usize>, i| match best {
+            Some(b) if mean(b) >= mean(i) => best,
+            _ => Some(i),
+        });
+        region.top = top.map(|i| [self.lon[i % cols], self.lat[i / cols]]);
         Ok(region)
     }
 
@@ -398,25 +436,145 @@ impl Store {
     /// fraction of each pixel in percent instead of the stored values.
     pub fn geotiff(&self, steps: Range<usize>, out: &Path, snow: Option<Snow>) -> Res<Value> {
         let bands = steps.len();
-        if self.node()["data_type"] == "float64" {
-            return Err("this result is stored as 64-bit numbers and the GeoTIFF written here holds 32-bit ones: it is not saved rather than rounded".into());
-        }
-        if steps.is_empty() || steps.end > self.written {
-            return Err(format!("nothing to save: the result has {} saved days", self.written).into());
-        }
         let most = (TIFF_LIMIT / (4 * self.pixels())).min(u16::MAX as usize);
         if bands > most {
             return Err(format!("{bands} days of this grid are more than one GeoTIFF file holds: save at most {most} days at a time").into());
         }
-        let written = self.tiff(steps.clone(), out, snow).and_then(|()| Ok(std::fs::metadata(out)?.len()));
+        self.save(steps, out, snow, "GeoTIFF", Self::tiff)
+    }
+
+    /// Days `steps` as one NetCDF file (the classic format with 64-bit offsets, which Python,
+    /// R, Panoply, CDO and QGIS read): 32-bit floats on time, lat, lon in the stored order, NaN
+    /// where there is no value, with CF names and units. With `snow`, the snow fraction of each
+    /// pixel in percent instead of the stored values. Written a block of days at a time.
+    pub fn netcdf(&self, steps: Range<usize>, out: &Path, snow: Option<Snow>) -> Res<Value> {
+        self.save(steps, out, snow, "NetCDF", Self::nc)
+    }
+
+    /// What `geotiff` and `netcdf` share: the checks, no half file left behind, the answer.
+    fn save(&self, steps: Range<usize>, out: &Path, snow: Option<Snow>, kind: &str, write: fn(&Self, Range<usize>, &Path, Option<Snow>) -> Res<()>) -> Res<Value> {
+        if self.node()["data_type"] == "float64" {
+            return Err(format!("this result is stored as 64-bit numbers and the {kind} written here holds 32-bit ones: it is not saved rather than rounded").into());
+        }
+        if steps.is_empty() || steps.end > self.written {
+            return Err(format!("nothing to save: the result has {} saved days", self.written).into());
+        }
+        let written = write(self, steps.clone(), out, snow).and_then(|()| Ok(std::fs::metadata(out)?.len()));
         if written.is_err() {
             let _ = std::fs::remove_file(out); // not half a file
         }
         Ok(json!({
-            "file": out, "days": bands, "first_day": self.date(steps.start), "last_day": self.date(steps.end - 1),
+            "file": out, "days": steps.len(), "first_day": self.date(steps.start), "last_day": self.date(steps.end - 1),
             "megabytes": (written? as f64 / 1e4).round() / 100.0,
             "values": if snow.is_some() { "fractional_snow_cover_percent" } else { "ndsi_snow_cover" },
         }))
+    }
+
+    /// Values of days `steps` a block at a time, as snow fraction in percent with `snow`.
+    fn blocks(&self, steps: Range<usize>, snow: Option<Snow>, mut each: impl FnMut(Vec<f32>) -> Res<()>) -> Res<()> {
+        let together = (BLOCK / self.pixels()).max(1);
+        for start in steps.clone().step_by(together) {
+            let mut block = self.values([start..(start + together).min(steps.end), 0..self.lat.len(), 0..self.lon.len()])?;
+            if let Some(snow) = snow {
+                block.iter_mut().for_each(|v| *v = (snow.fraction(*v) * 100.0) as f32);
+            }
+            each(block)?;
+        }
+        Ok(())
+    }
+
+    /// The file of `netcdf`: the header, then each variable's values one after the other, big-endian.
+    fn nc(&self, steps: Range<usize>, out: &Path, snow: Option<Snow>) -> Res<()> {
+        enum Att<'a> {
+            Text(&'a str),
+            Double(f64),
+            Float(f32),
+        }
+        fn pad(b: &mut Vec<u8>) {
+            b.resize(b.len().next_multiple_of(4), 0);
+        }
+        fn name(b: &mut Vec<u8>, text: &str) {
+            b.extend((text.len() as u32).to_be_bytes());
+            b.extend(text.as_bytes());
+            pad(b);
+        }
+        fn atts(b: &mut Vec<u8>, list: &[(&str, Att)]) {
+            b.extend(if list.is_empty() { [0u32, 0] } else { [12, list.len() as u32] }.iter().flat_map(|w| w.to_be_bytes()));
+            for (key, value) in list {
+                name(b, key);
+                match value {
+                    Att::Text(t) => {
+                        b.extend([2u32, t.len() as u32].iter().flat_map(|w| w.to_be_bytes()));
+                        b.extend(t.as_bytes());
+                        pad(b);
+                    }
+                    Att::Double(v) => b.extend([&[0, 0, 0, 6, 0, 0, 0, 1][..], &v.to_be_bytes()].concat()),
+                    Att::Float(v) => b.extend([&[0, 0, 0, 5, 0, 0, 0, 1][..], &v.to_be_bytes()].concat()),
+                }
+            }
+        }
+        let (rows, cols, days) = (self.lat.len(), self.lon.len(), steps.len());
+        let described = snow.map(|s| s.describe());
+        let (var, long_name, units) = match &described {
+            Some(_) => ("fractional_snow_cover", "Fractional snow cover from the gap-filled NDSI snow cover", "percent"),
+            None => (self.var.as_str(), "Gap-filled MODIS NDSI snow cover", "1"),
+        };
+        let mut data_atts = vec![("long_name", Att::Text(long_name)), ("units", Att::Text(units)), ("_FillValue", Att::Float(f32::NAN)), ("grid_mapping", Att::Text("crs"))];
+        if let Some(text) = &described {
+            data_atts.push(("comment", Att::Text(text)));
+        }
+        // name, dimensions, attributes, type (4 int, 6 double, 5 float), bytes
+        let vars: Vec<(&str, Vec<u32>, Vec<(&str, Att)>, u32, u64)> = vec![
+            ("crs", vec![], vec![("grid_mapping_name", Att::Text("latitude_longitude")), ("semi_major_axis", Att::Double(6_378_137.0)), ("inverse_flattening", Att::Double(298.257_223_563))], 4, 4),
+            ("time", vec![0], vec![("standard_name", Att::Text("time")), ("long_name", Att::Text("time")), ("units", Att::Text("days since 1970-01-01")), ("calendar", Att::Text("standard")), ("axis", Att::Text("T"))], 6, 8 * days as u64),
+            ("lat", vec![1], vec![("standard_name", Att::Text("latitude")), ("long_name", Att::Text("latitude")), ("units", Att::Text("degrees_north")), ("axis", Att::Text("Y"))], 6, 8 * rows as u64),
+            ("lon", vec![2], vec![("standard_name", Att::Text("longitude")), ("long_name", Att::Text("longitude")), ("units", Att::Text("degrees_east")), ("axis", Att::Text("X"))], 6, 8 * cols as u64),
+            (var, vec![0, 1, 2], data_atts, 5, 4 * (days * rows * cols) as u64),
+        ];
+        let header = |begin: u64| {
+            let mut b = b"CDF\x02".to_vec();
+            b.extend([0u32, 10, 3].iter().flat_map(|w| w.to_be_bytes())); // no records; 3 dimensions
+            for (dim, size) in [("time", days), ("lat", rows), ("lon", cols)] {
+                name(&mut b, dim);
+                b.extend((size as u32).to_be_bytes());
+            }
+            atts(&mut b, &[("Conventions", Att::Text("CF-1.8")), ("title", Att::Text("Daily snow cover, gaps filled")), ("source", Att::Text("SnowMapPy"))]);
+            b.extend([11u32, vars.len() as u32].iter().flat_map(|w| w.to_be_bytes()));
+            let mut at = begin;
+            for (var, dims, list, kind, bytes) in &vars {
+                name(&mut b, var);
+                b.extend((dims.len() as u32).to_be_bytes());
+                b.extend(dims.iter().flat_map(|d| d.to_be_bytes()));
+                atts(&mut b, list);
+                b.extend(kind.to_be_bytes());
+                b.extend(u32::try_from(*bytes).unwrap_or(u32::MAX).to_be_bytes()); // the last variable may be larger
+                b.extend(at.to_be_bytes());
+                at += bytes;
+            }
+            b
+        };
+        let size = header(0).len() as u64;
+        let mut file = std::io::BufWriter::new(std::fs::File::create(out)?);
+        file.write_all(&header(size))?;
+        file.write_all(&0i32.to_be_bytes())?;
+        let doubles = |v: &mut dyn Iterator<Item = f64>| v.flat_map(f64::to_be_bytes).collect::<Vec<u8>>();
+        file.write_all(&doubles(&mut steps.clone().map(|t| self.days[t] as f64)))?;
+        file.write_all(&doubles(&mut self.lat.iter().copied()))?;
+        file.write_all(&doubles(&mut self.lon.iter().copied()))?;
+        self.blocks(steps, snow, |block| Ok(file.write_all(&block.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>())?))?;
+        Ok(file.flush()?)
+    }
+
+    /// The region day by day (see `region`) as a CSV file: a line per day written so far.
+    pub fn region_csv(&self, region: &Region, out: &Path) -> Res<Value> {
+        let mut text = String::from("date,mean_ndsi_snow_cover,area_with_value_km2,area_under_snow_km2,share_under_snow_percent\n");
+        for (t, mean) in region.mean.iter().enumerate() {
+            let (valued, under) = (region.valued_km2[t], region.snow_km2[t]);
+            let share = if valued > 0.0 { (100.0 * under / valued).to_string() } else { String::new() };
+            text += &format!("{},{},{valued},{under},{share}\n", self.date(t), mean.map_or(String::new(), |m| m.to_string()));
+        }
+        std::fs::write(out, text)?;
+        Ok(json!({"file": out, "days": region.mean.len()}))
     }
 
     /// The file of `geotiff`: the bands, each one compressed strip, then the directory.
@@ -426,12 +584,7 @@ impl Store {
         file.write_all(b"II*\0\0\0\0\0")?; // little-endian TIFF; where the directory is comes last
         let north_first = self.lat[0] >= self.lat[rows - 1];
         let (mut offsets, mut counts, mut at) = (Vec::with_capacity(bands), Vec::with_capacity(bands), 8u32);
-        let together = (BLOCK / self.pixels()).max(1);
-        for start in steps.clone().step_by(together) {
-            let mut block = self.values([start..(start + together).min(steps.end), 0..rows, 0..cols])?;
-            if let Some(snow) = snow {
-                block.iter_mut().for_each(|v| *v = (snow.fraction(*v) * 100.0) as f32);
-            }
+        self.blocks(steps.clone(), snow, |block| {
             // compressing is most of the work: the bands of a block are packed side by side
             let pack = |band: &[f32]| -> std::io::Result<Vec<u8>> {
                 let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -447,7 +600,8 @@ impl Store {
                 file.write_all(&packed)?;
                 at += packed.len() as u32;
             }
-        }
+            Ok(())
+        })?;
 
         let [ascii, short, long, double] = [2u16, 3, 4, 12]; // the format's numbers for the types of values
         let shorts = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
