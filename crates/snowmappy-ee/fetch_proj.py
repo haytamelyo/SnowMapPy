@@ -4,7 +4,8 @@ coordinate system is converted to the same bits.
 
     python crates/snowmappy-ee/fetch_proj.py [OUT]      (default: target/proj)
 
-OUT/bin holds the libraries, OUT/share the data (proj.db and the grids pyproj ships).
+OUT/bin holds the libraries, OUT/share the data (proj.db and the grids pyproj ships),
+OUT/LICENSE_proj PROJ's licence, to ship with the libraries.
 The wheel comes from PyPI and is checked against its SHA-256 before anything is extracted.
 """
 import hashlib
@@ -29,7 +30,8 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.rmtree(out, ignore_errors=True)
     with zipfile.ZipFile(wheel) as z:
         for name in z.namelist():
-            for prefix, to in (("pyproj.libs/", "bin"), ("pyproj/proj_dir/share/proj/", "share")):
+            for prefix, to in (("pyproj.libs/", "bin"), ("pyproj/proj_dir/share/proj/", "share"),
+                               ("pyproj-3.7.2.dist-info/licenses/LICENSE_proj", "LICENSE_proj")):
                 if name.startswith(prefix) and not name.endswith("/"):
                     target = out / to / name[len(prefix):]
                     target.parent.mkdir(parents=True, exist_ok=True)
