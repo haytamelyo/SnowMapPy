@@ -1,6 +1,7 @@
 //! Reading a result back, for the app's map and for agents: what a store holds, one day as a
-//! picture, one pixel as a series; and saving days as a GeoTIFF or a pixel as a CSV file.
-//! Nothing here defines or changes a value.
+//! picture, one pixel as a series, the region day by day; and saving days as a GeoTIFF or a
+//! pixel as a CSV file. Nothing here defines or changes a stored value: fractional snow cover
+//! and areas are computed from the stored values for display and export, never written back.
 
 use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -46,6 +47,60 @@ pub struct Picture {
     pub bounds: [f64; 4],
 }
 const MISSING: u8 = 101;
+/// Kilometres in one degree of a great circle, on a sphere of the Earth's mean radius.
+const KM_PER_DEGREE: f64 = 111.195;
+
+/// How snow is read from a stored value (NDSI in percent). As whole pixels: a pixel is under
+/// snow from `threshold` up (NDSI on 0 to 1). With a line, as a fraction of each pixel
+/// (fractional snow cover): `intercept + slope * NDSI` kept in 0 to 1, and none where the
+/// stored value is 0, which is how the MODIS product writes "no snow".
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Snow {
+    pub threshold: f64,
+    pub line: Option<[f64; 2]>,
+}
+
+impl Snow {
+    /// From `{"threshold": 0.4}`, or with `"intercept"` and `"slope"` for a fraction.
+    pub fn from_json(ask: &Value) -> Res<Snow> {
+        let number = |name: &str| ask[name].as_f64().filter(|v| v.is_finite());
+        let threshold = number("threshold").filter(|t| (0.0..=1.0).contains(t)).ok_or("the NDSI threshold must be a number from 0 to 1")?;
+        let line = match (&ask["intercept"], &ask["slope"]) {
+            (Value::Null, Value::Null) => None,
+            _ => Some([number("intercept").ok_or("the intercept must be a number")?, number("slope").ok_or("the slope must be a number")?]),
+        };
+        Ok(Snow { threshold, line })
+    }
+
+    /// The share of a pixel under snow, 0 to 1; NaN where the pixel has no value.
+    pub fn fraction(&self, stored: f32) -> f64 {
+        let ndsi = f64::from(stored) / 100.0;
+        match self.line {
+            _ if ndsi.is_nan() => f64::NAN,
+            Some([intercept, slope]) if ndsi > 0.0 => (intercept + slope * ndsi).clamp(0.0, 1.0),
+            None if ndsi >= self.threshold => 1.0,
+            _ => 0.0,
+        }
+    }
+}
+
+/// The region over the days written so far, for one way of reading snow.
+pub struct Region {
+    /// Per day: the mean of the stored values (none on a day without any), the area of the
+    /// pixels that hold a value, and the area under snow, in km2.
+    pub mean: Vec<Option<f64>>,
+    pub valued_km2: Vec<f64>,
+    pub snow_km2: Vec<f64>,
+    /// Per pixel: the days it holds a value, and those of them at or above the threshold.
+    valued_days: Vec<u32>,
+    snow_days: Vec<u32>,
+}
+
+impl Region {
+    pub fn series(&self) -> Value {
+        json!({"mean": self.mean, "valued_km2": self.valued_km2, "snow_km2": self.snow_km2})
+    }
+}
 /// Most values decoded in one read (about 256 MB as float32).
 const BLOCK: usize = 64_000_000;
 /// Most bytes of values, before compression, in one GeoTIFF: the format places everything
@@ -237,12 +292,66 @@ impl Store {
     /// Time step `t` drawn for a Web Mercator map, at most `max_px` on a side. The grid is
     /// regular in latitude and the map is not, so each picture row takes the grid row its
     /// latitude falls in (nearest neighbour): for looking at, never for reading values from.
-    pub fn picture(&self, t: usize, max_px: usize) -> Res<Picture> {
-        let (rows, cols) = (self.lat.len(), self.lon.len());
+    /// With `snow`, the picture shows the snow fraction of each pixel instead of its value.
+    pub fn picture(&self, t: usize, max_px: usize, snow: Option<Snow>) -> Res<Picture> {
         if t >= self.days.len() {
             return Err(format!("day {t}: the result has {} days", self.days.len()).into());
         }
-        let grid = self.values([t..t + 1, 0..rows, 0..cols])?;
+        let mut grid = self.values([t..t + 1, 0..self.lat.len(), 0..self.lon.len()])?;
+        if let Some(snow) = snow {
+            grid.iter_mut().for_each(|v| *v = (snow.fraction(*v) * 100.0) as f32);
+        }
+        Ok(self.draw(&grid, max_px))
+    }
+
+    /// The share of its days with a value that each pixel spent at or above the threshold of
+    /// `region`, in percent, as a picture like `picture`.
+    pub fn snow_days(&self, region: &Region, max_px: usize) -> Picture {
+        let share = |(&snow, &valued): (&u32, &u32)| if valued == 0 { f32::NAN } else { 100.0 * snow as f32 / valued as f32 };
+        self.draw(&region.snow_days.iter().zip(&region.valued_days).map(share).collect::<Vec<_>>(), max_px)
+    }
+
+    /// The region day by day (see `Region`). Every value written so far is decoded, at most
+    /// `BLOCK` at a time. Areas are those of the grid's cells on a sphere.
+    pub fn region(&self, snow: Snow) -> Res<Region> {
+        let (rows, cols, pixels) = (self.lat.len(), self.lon.len(), self.pixels());
+        let cell: Vec<f64> = self.lat.iter().map(|lat| self.step[0] * KM_PER_DEGREE * self.step[1] * KM_PER_DEGREE * lat.to_radians().cos()).collect();
+        let cut = (snow.threshold * 100.0) as f32;
+        let mut region = Region { mean: Vec::new(), valued_km2: Vec::new(), snow_km2: Vec::new(), valued_days: vec![0; pixels], snow_days: vec![0; pixels] };
+        let together = (BLOCK / pixels).max(1);
+        for start in (0..self.written).step_by(together) {
+            let block = self.values([start..(start + together).min(self.written), 0..rows, 0..cols])?;
+            // a day's sums run over its pixels in order, whatever the number of threads
+            let days: Vec<(f64, u64, f64, f64)> = block.par_chunks(pixels).map(|day| {
+                let (mut sum, mut values, mut valued, mut under) = (0f64, 0u64, 0f64, 0f64);
+                for (row, line) in day.chunks(cols).enumerate() {
+                    for &v in line.iter().filter(|v| !v.is_nan()) {
+                        sum += f64::from(v);
+                        values += 1;
+                        valued += cell[row];
+                        under += snow.fraction(v) * cell[row];
+                    }
+                }
+                (sum, values, valued, under)
+            }).collect();
+            for (sum, values, valued, under) in days {
+                region.mean.push((values > 0).then(|| sum / values as f64));
+                region.valued_km2.push(valued);
+                region.snow_km2.push(under);
+            }
+            for day in block.chunks(pixels) {
+                for (i, v) in day.iter().enumerate().filter(|(_, v)| !v.is_nan()) {
+                    region.valued_days[i] += 1;
+                    region.snow_days[i] += u32::from(*v >= cut);
+                }
+            }
+        }
+        Ok(region)
+    }
+
+    /// A grid of values on 0 to 100 (NaN for none) drawn for a Web Mercator map.
+    fn draw(&self, grid: &[f32], max_px: usize) -> Picture {
+        let (rows, cols) = (self.lat.len(), self.lon.len());
         let (north, [west, bottom, east, top]) = (self.bounds()[3], self.map_bounds());
         let (m_top, m_bottom) = (mercator(top), mercator(bottom));
         // the picture rows that go with one picture column per grid column on the map; more of
@@ -263,7 +372,7 @@ impl Store {
                 }
             }
         }
-        Ok(Picture { width, height, index, bounds: [west, bottom, east, top] })
+        Picture { width, height, index, bounds: [west, bottom, east, top] }
     }
 
     /// The values of the pixel at a position, one per day written so far.
@@ -285,8 +394,9 @@ impl Store {
     /// Days `steps` as one GeoTIFF for GIS programs: a band per day, named by its date; 32-bit
     /// floats, NaN where there is no value; rows from north to south; longitude and latitude
     /// on WGS 84; Deflate. float16 and uint8 values fit in 32-bit floats exactly, and a
-    /// float64 store is refused rather than rounded.
-    pub fn geotiff(&self, steps: Range<usize>, out: &Path) -> Res<Value> {
+    /// float64 store is refused rather than rounded. With `snow`, the bands hold the snow
+    /// fraction of each pixel in percent instead of the stored values.
+    pub fn geotiff(&self, steps: Range<usize>, out: &Path, snow: Option<Snow>) -> Res<Value> {
         let bands = steps.len();
         if self.node()["data_type"] == "float64" {
             return Err("this result is stored as 64-bit numbers and the GeoTIFF written here holds 32-bit ones: it is not saved rather than rounded".into());
@@ -298,18 +408,19 @@ impl Store {
         if bands > most {
             return Err(format!("{bands} days of this grid are more than one GeoTIFF file holds: save at most {most} days at a time").into());
         }
-        let written = self.tiff(steps.clone(), out).and_then(|()| Ok(std::fs::metadata(out)?.len()));
+        let written = self.tiff(steps.clone(), out, snow).and_then(|()| Ok(std::fs::metadata(out)?.len()));
         if written.is_err() {
             let _ = std::fs::remove_file(out); // not half a file
         }
         Ok(json!({
             "file": out, "days": bands, "first_day": self.date(steps.start), "last_day": self.date(steps.end - 1),
             "megabytes": (written? as f64 / 1e4).round() / 100.0,
+            "values": if snow.is_some() { "fractional_snow_cover_percent" } else { "ndsi_snow_cover" },
         }))
     }
 
     /// The file of `geotiff`: the bands, each one compressed strip, then the directory.
-    fn tiff(&self, steps: Range<usize>, out: &Path) -> Res<()> {
+    fn tiff(&self, steps: Range<usize>, out: &Path, snow: Option<Snow>) -> Res<()> {
         let (rows, cols, bands) = (self.lat.len(), self.lon.len(), steps.len());
         let mut file = std::io::BufWriter::new(std::fs::File::create(out)?);
         file.write_all(b"II*\0\0\0\0\0")?; // little-endian TIFF; where the directory is comes last
@@ -317,7 +428,10 @@ impl Store {
         let (mut offsets, mut counts, mut at) = (Vec::with_capacity(bands), Vec::with_capacity(bands), 8u32);
         let together = (BLOCK / self.pixels()).max(1);
         for start in steps.clone().step_by(together) {
-            let block = self.values([start..(start + together).min(steps.end), 0..rows, 0..cols])?;
+            let mut block = self.values([start..(start + together).min(steps.end), 0..rows, 0..cols])?;
+            if let Some(snow) = snow {
+                block.iter_mut().for_each(|v| *v = (snow.fraction(*v) * 100.0) as f32);
+            }
             // compressing is most of the work: the bands of a block are packed side by side
             let pack = |band: &[f32]| -> std::io::Result<Vec<u8>> {
                 let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());

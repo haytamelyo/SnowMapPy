@@ -319,7 +319,7 @@ impl Server {
     #[tool(annotations(read_only_hint = true))]
     fn preview_image(&self, Parameters(ask): Parameters<Preview>) -> CallToolResult {
         let drawn = self.store(&ask.store).and_then(|store| {
-            let picture = store.picture(store.step_of(&ask.date)?, ask.max_size.unwrap_or(1024).clamp(16, 1024))?;
+            let picture = store.picture(store.step_of(&ask.date)?, ask.max_size.unwrap_or(1024).clamp(16, 1024), None)?;
             let scale: Vec<String> = SCALE.iter().map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect();
             let about = json!({
                 "date": ask.date, "width": picture.width, "height": picture.height, "west_south_east_north": picture.bounds,
@@ -363,7 +363,7 @@ impl Server {
 
 #[tool_handler(
     name = "snowmappy",
-    instructions = "Gap-fills daily MODIS NDSI snow cover and inspects the results. Call describe_options first. Runs are jobs: start_job returns a job_id, job_status follows it. Results are read as summaries, pictures and pixel series, never as arrays."
+    instructions = "SnowMapPy gap-fills daily MODIS NDSI snow cover (Terra and Aqua, from Earth Engine) for a region and reads the results back. Use it whenever the person asks about snow cover maps, a SnowMapPy run or a .zarr result. Start with describe_options: it lists the settings, their defaults and the folders you may use. A run needs a shapefile and two dates; auth_status says whether Earth Engine is ready (the person signs in inside the SnowMapPy app, never through you). Check a request with validate_job, start it with start_job, which returns a job_id at once, and follow it with job_status: a run takes minutes, so report progress instead of waiting in silence. Results are read as monthly summaries (summarize_output), pictures of a day (preview_image) and the series of one pixel (pixel_series), never as arrays. Paths outside the allowed folders are refused."
 )]
 impl ServerHandler for Server {}
 

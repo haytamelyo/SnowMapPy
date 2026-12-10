@@ -70,10 +70,11 @@ def same_bits(got: np.ndarray, want: np.ndarray) -> bool:
     return got.dtype == np.float32 and np.array_equal(got, want, equal_nan=True) and np.array_equal(np.signbit(got), np.signbit(want))
 
 
-def geotiff(store: Path, first: int, last: int, ds: xr.Dataset, north_first: np.ndarray) -> list:
-    """Save days first..last and compare the file with `north_first`, the values as (day, row from the north, column)."""
-    out = tmp / f"{store.stem}_{first}_{last}.tif"
-    said = json.loads(call("geotiff", str(store), str(first), str(last), str(out)))
+def geotiff(store: Path, first: int, last: int, ds: xr.Dataset, north_first: np.ndarray, snow: dict | None = None) -> list:
+    """Save days first..last and compare the file with `north_first`, the values as (day, row from the north, column).
+    With `snow` (an FSC equation) the file is asked for as fractional snow cover."""
+    out = tmp / f"{store.stem}_{first}_{last}{'_fsc' if snow else ''}.tif"
+    said = json.loads(call("geotiff", str(store), str(first), str(last), str(out), *([json.dumps(snow)] if snow else [])))
     lat, lon = np.sort(ds["lat"].values)[::-1], ds["lon"].values
     days = [str(t)[:10] for t in ds["time"].values[first:last + 1]]
     problems = []
@@ -104,6 +105,11 @@ def check(store: Path, label: str) -> None:
     n = ds.sizes["time"]
     problems = geotiff(store, 0, n - 1, ds, values) + geotiff(store, 2, min(6, n - 1), ds, values) + geotiff(store, n - 1, n - 1, ds, values)
     step(f"{label} geotiff", problems, f"{n} days in one file, a few days, one day; {ds.sizes['lat']} x {ds.sizes['lon']}")
+    # the same days as fractional snow cover in percent: a line of NDSI kept in 0 to 1, and 0 where the stored value is 0
+    line = {"threshold": 0.4, "intercept": -0.01, "slope": 1.45}
+    stored = values.astype("float64")
+    fsc = np.where(np.isnan(stored), np.nan, np.where(stored > 0, np.clip(line["intercept"] + line["slope"] * (stored / 100), 0, 1), 0.0) * 100).astype("float32")
+    step(f"{label} geotiff as FSC", geotiff(store, 2, min(6, n - 1), ds, fsc, line), "a few days, against numpy")
 
     problems, rng = [], np.random.default_rng(7)
     for row, col in zip(rng.integers(0, ds.sizes["lat"], 3), rng.integers(0, ds.sizes["lon"], 3)):

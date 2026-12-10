@@ -91,11 +91,34 @@ def check(store: Path, label: str) -> None:
     refused = call("pixel", str(store), repr(float(lon.max() + 2 * dlon)), repr(float(lat[0])), ok=False)
     step(f"{label} pixel series", pixels == 6 and "outside" in refused, f"{pixels} of 6 pixels equal, outside refused")
 
+    # the region day by day, for snow as whole pixels and as a fraction (FSC), against numpy
+    values = var.values.astype("float64")
+    has, ndsi = ~np.isnan(values), values / 100
+    cell = ((dlat * 111.195) * (dlon * 111.195) * np.cos(np.radians(lat)))[None, :, None]
+    fraction = lambda snow: np.where(has & (ndsi > 0 if "slope" in snow else ndsi >= snow["threshold"]), np.clip(snow.get("intercept", 1.0) + snow.get("slope", 0.0) * ndsi, 0, 1), 0.0)
+    whole, line = {"threshold": 0.4}, {"threshold": 0.2, "intercept": 0.06, "slope": 1.21}
+    equal = 0
+    for snow in (whole, line):
+        got = json.loads(call("region", str(store), json.dumps(snow)))
+        mean = np.array([np.nan if m is None else m for m in got["mean"]])
+        want = np.array([day[day_has].mean() if day_has.any() else np.nan for day, day_has in zip(values, has)])
+        equal += (np.allclose(mean, want, rtol=1e-12, atol=0, equal_nan=True)
+                  and np.allclose(got["valued_km2"], (has * cell).sum(axis=(1, 2)), rtol=1e-9, atol=0)
+                  and np.allclose(got["snow_km2"], (fraction(snow) * cell).sum(axis=(1, 2)), rtol=1e-9, atol=1e-9))
+    refused = call("region", str(store), json.dumps({"threshold": 2}), ok=False)
+    step(f"{label} region series", equal == 2 and "threshold" in refused, f"{len(mean)} days: mean, area with a value, snow area as whole pixels and as a fraction")
+
     palette = [tuple(int(h[i:i + 2], 16) for i in (1, 3, 5)) for h in info["scale"]]
     wrong, seen = 0, 0
-    for t in sorted({0, ds.sizes["time"] // 2, ds.sizes["time"] - 1}):
+    middle = ds.sizes["time"] // 2
+    with np.errstate(invalid="ignore"):
+        share = np.float32(100) * (has & (ndsi >= 0.2)).sum(axis=0).astype(np.float32) / has.sum(axis=0).astype(np.float32)
+    grids = [(values[t], ("picture", str(t))) for t in sorted({0, middle, ds.sizes["time"] - 1})]
+    grids.append(((np.where(has[middle], fraction(line)[middle], np.nan) * 100).astype(np.float32).astype("float64"), ("picture", str(middle), json.dumps(line))))
+    grids.append((share.astype("float64"), ("snow-days", json.dumps(line))))
+    for values, (command, word, *after) in grids:
         png = tmp / "day.png"
-        shape = json.loads(call("picture", str(store), str(t), str(png)))
+        shape = json.loads(call(command, str(store), word, str(png), *after))
         image = Image.open(io.BytesIO(png.read_bytes()))
         index = np.asarray(image)
         colours = np.array(image.getpalette()).reshape(-1, 3)
@@ -106,7 +129,7 @@ def check(store: Path, label: str) -> None:
         y = mercator(north) - (np.arange(height) + 0.5) / height * (mercator(north) - mercator(south))
         rows = np.abs(np.degrees(np.arctan(np.sinh(y)))[:, None] - lat[None, :]).argmin(axis=1)
         cols = np.abs((west + (np.arange(width) + 0.5) / width * (east - west))[:, None] - lon[None, :]).argmin(axis=1)
-        values = var.values[t].astype("float64")[rows][:, cols]
+        values = values[rows][:, cols]
         want = np.where(np.isnan(values), 101, np.floor(np.nan_to_num(values) + 0.5)).astype(np.uint8)
         # a picture pixel whose middle sits on the line between two cells may show either
         on_line = lambda at, centres, size: np.abs(((at - centres[0]) / size + 0.5) % 1 - 0.5) > 0.5 - 1e-6
@@ -117,7 +140,7 @@ def check(store: Path, label: str) -> None:
         wrong += int(clear != 101 if isinstance(clear, int) else (clear[101] != 0 or any(alpha != 255 for alpha in clear[:101])))
         wrong += int(not np.allclose([west, east], [edges[0], edges[2]]) or width < len(lon) or height < len(lat))
         seen += index.size
-    step(f"{label} pictures", wrong == 0, f"{seen} picture pixels compared, {wrong} wrong")
+    step(f"{label} pictures", wrong == 0, f"{seen} picture pixels compared (days, a day as snow fraction, snow days), {wrong} wrong")
 
 
 try:
