@@ -304,6 +304,15 @@ pub fn list(jobs: &Path) -> Res<Vec<Value>> {
     Ok(ids.iter().filter_map(|id| status(jobs, id).ok()).collect())
 }
 
+/// Forget a job that is not running: its folder goes, its result stays where it is.
+pub fn remove(jobs: &Path, id: &str) -> Res<()> {
+    let state = status(jobs, id)?["state"].as_str().unwrap_or("").to_owned();
+    if ["queued", "computing"].contains(&state.as_str()) {
+        return Err(format!("job {id} is {state}: cancel it before removing it").into());
+    }
+    fs::remove_dir_all(folder(jobs, id)?).map_err(|e| format!("cannot remove job {id}: {e}").into())
+}
+
 /// The worker: run one job to its end, keeping `status.json` current. One job computes at a
 /// time; the others wait as "queued".
 pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
@@ -553,4 +562,29 @@ fn open_in_browser(url: &str) {
     let _ = Command::new("open").arg(url).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = Command::new("xdg-open").arg(url).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_spares_a_running_job() {
+        let jobs = std::env::temp_dir().join(format!("snowmappy-remove-{}", std::process::id()));
+        let id = "20260101-000000-000";
+        let dir = jobs.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("job.json"), "{}").unwrap();
+        fs::write(dir.join("status.json"), r#"{"state": "computing"}"#).unwrap();
+        // a worker holds the lock for as long as it lives
+        let worker = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("lock")).unwrap();
+        worker.try_lock().unwrap();
+        assert!(remove(&jobs, id).is_err());
+        assert!(dir.join("job.json").is_file());
+        drop(worker);
+        remove(&jobs, id).unwrap(); // its worker gone, it reads as interrupted and may go
+        assert!(!dir.exists());
+        assert!(remove(&jobs, "../x").is_err());
+        fs::remove_dir_all(&jobs).unwrap();
+    }
 }
