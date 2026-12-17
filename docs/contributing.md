@@ -122,6 +122,7 @@ cargo test -p snowmappy-core -p snowmappy-ee -p snowmappy-jobs -p snowmappy-mcp
     .venv-ref/bin/python bench/make_fixtures.py synthetic --name synth_edge --size 150x200 --days 60 --seed 3 --edge
     .venv-ref/bin/python bench/make_fixtures.py synthetic --name synth_odd --size 300x413 --days 75 --seed 7
     .venv-ref/bin/python bench/make_fixtures.py synthetic --name synth256
+    .venv-ref/bin/python bench/make_fixtures.py synthetic --name synth256_480 --days 480 --combos nearest_old
     .venv-ref/bin/python bench/make_fixtures.py synthetic --name synth256_1920 --days 1920 --combos nearest_old
     ```
 

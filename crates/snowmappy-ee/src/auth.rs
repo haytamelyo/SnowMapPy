@@ -31,7 +31,7 @@ pub(crate) fn client() -> Res<(String, String)> {
     let get = |name: &str, built: Option<&'static str>| std::env::var(name).ok().or(built.map(str::to_owned)).filter(|v| !v.is_empty());
     match (get("SNOWMAPPY_OAUTH_CLIENT_ID", option_env!("SNOWMAPPY_OAUTH_CLIENT_ID")), get("SNOWMAPPY_OAUTH_CLIENT_SECRET", option_env!("SNOWMAPPY_OAUTH_CLIENT_SECRET"))) {
         (Some(id), Some(secret)) => Ok((id, secret)),
-        _ => Err("this build of SnowMapPy has no Google sign-in, so it cannot download from Earth Engine (SNOWMAPPY_OAUTH_CLIENT_ID and SNOWMAPPY_OAUTH_CLIENT_SECRET were not set when it was built): runs can read inputs saved on disk instead".into()),
+        _ => Err("this build of SnowMapPy has no Google sign-in, so it cannot download from Earth Engine (SNOWMAPPY_OAUTH_CLIENT_ID and SNOWMAPPY_OAUTH_CLIENT_SECRET are set neither in the build nor when it runs): runs can read inputs saved on disk instead".into()),
     }
 }
 

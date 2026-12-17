@@ -237,7 +237,7 @@ snowmappy -p your-gee-project -s study_area.shp --start 2020-01-01 --end 2020-12
 snowmappy mcp --allow-dir /path/to/folder
 ```
 
-`snowmappy mcp` starts an MCP (Model Context Protocol) server on standard input and output, so an AI assistant that supports MCP can start and follow gap-filling runs from inputs saved with `--save-original` and read their results (summaries, preview images, pixel series and metadata). The assistant's host application starts the server; the assistant can only read and write inside the allowed folders.
+`snowmappy mcp` starts an MCP (Model Context Protocol) server on standard input and output, so an AI assistant that supports MCP can start and follow gap-filling runs from inputs saved with `--save-original` (and the default `--crs`) and read their results (summaries, preview images, pixel series and metadata). The assistant's host application starts the server; the assistant can only read and write inside the allowed folders.
 
 | Option | Description |
 |--------|-------------|

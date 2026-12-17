@@ -1,8 +1,8 @@
 # Versions of a working environment of the reference code (Python 3.13.5). The reference pins
-# nothing, and a fresh install today
-# pulls xee 0.1.x, whose open_dataset() no longer accepts the scale=/geometry= arguments the
-# reference loader passes, so the Earth Engine path fails. Install the reference with:
-#   .venv-ref\Scripts\pip install -c bench/reference-constraints.txt "git+https://github.com/haytamelyo/SnowMapPy@5e13e83" psutil
+# nothing, and a fresh install today pulls xee 0.1.x, whose open_dataset() no longer accepts the
+# scale=/geometry= arguments the reference loader passes, so the Earth Engine path fails.
+# Install the reference with (Windows: .venv-ref\Scripts\pip):
+#   .venv-ref/bin/pip install -c bench/reference-constraints.txt "git+https://github.com/haytamelyo/SnowMapPy@5e13e83" psutil
 xee==0.0.24
 earthengine-api==1.7.12
 geemap==0.37.1

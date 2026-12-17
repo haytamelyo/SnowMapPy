@@ -96,13 +96,15 @@ pub fn inspect(input: &Path) -> Res<Value> {
     if let Some(missing) = ["MOD.zarr", "MOD_class.zarr", "DEM.zarr"].iter().find(|n| !input.join(n).is_dir()) {
         return Err(format!("{missing} not found in {}", input.display()).into());
     }
-    // a run labels its grid EPSG:4326: inputs saved in a projected system (metres under the
-    // names lat and lon, with the `spatial_ref` rioxarray writes) would be labelled wrongly
+    // a run labels its grid EPSG:4326: inputs saved in another system (metres under the names
+    // lat and lon, with the `spatial_ref` rioxarray writes) would be labelled wrongly
     let dem = std::sync::Arc::new(zarrs::filesystem::FilesystemStore::new(input.join("DEM.zarr"))?);
     if let Ok(saved) = zarrs::array::Array::open(dem, "/spatial_ref")
-        && saved.attributes().get("crs_wkt").and_then(Value::as_str).is_some_and(|wkt| wkt.starts_with("PROJCS") || wkt.starts_with("PROJCRS"))
+        && let Some(wkt) = saved.attributes().get("crs_wkt").and_then(Value::as_str)
+        && !wkt.starts_with("GEOGCS[\"WGS 84\"")
+        && !wkt.starts_with("GEOGCRS[\"WGS 84\"")
     {
-        return Err(format!("{} was saved in a projected coordinate system: runs read inputs saved with the default --crs (EPSG:4326)", input.display()).into());
+        return Err(format!("{} was saved in a coordinate system other than EPSG:4326: runs read inputs saved with the default --crs", input.display()).into());
     }
     let source = Cached::in_dir(input, None)?;
     let times = source.terra_times();

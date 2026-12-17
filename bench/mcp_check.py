@@ -9,7 +9,8 @@ its own jobs folder. Checked, through the protocol only:
   1. the handshake, and that every tool has a description and an input schema;
   2. a run is validated, started, followed to "done", and its output passes both output checks;
   3. paths outside the allowed folders are refused (inputs, output, result, `..`, relative),
-     and so are a result that already exists and inputs saved in a projected system;
+     and so are a result that already exists, inputs saved in a coordinate system other than
+     EPSG:4326, and, where Earth Engine is not ready, runs that download (started or resumed);
   4. `summarize_output` equals what xarray computes for the same months;
   5. `preview_image` is a PNG of the right size, `pixel_series` equals the stored values,
      `inspect_metadata` marks file content as such;
@@ -147,15 +148,17 @@ try:
     # 3. refusals
     store = str(out / "plain" / "out.zarr")
     outside = tempfile.mkdtemp(prefix="snowmcp-outside-")
-    # saved inputs on a grid in metres (a projected --crs): a run would label them in degrees
-    projected = out / "projected"
-    for part in ("MOD.zarr", "MOD_class.zarr", "DEM.zarr/spatial_ref"):
-        (projected / part).mkdir(parents=True)
-    (projected / "DEM.zarr/spatial_ref/zarr.json").write_text(json.dumps({
-        "zarr_format": 3, "node_type": "array", "shape": [], "data_type": "int64", "fill_value": 0,
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}}, "chunk_key_encoding": {"name": "default"},
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "attributes": {"crs_wkt": 'PROJCS["WGS 84 / UTM zone 29N",GEOGCS["WGS 84"],AUTHORITY["EPSG","32629"]]'}}))
+    # saved inputs in another system (a --crs other than the default): a run would label them EPSG:4326
+    def saved_in(folder: str, wkt: str) -> str:
+        for part in ("MOD.zarr", "MOD_class.zarr", "DEM.zarr/spatial_ref"):
+            (out / folder / part).mkdir(parents=True)
+        (out / folder / "DEM.zarr/spatial_ref/zarr.json").write_text(json.dumps({
+            "zarr_format": 3, "node_type": "array", "shape": [], "data_type": "int64", "fill_value": 0,
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}}, "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "attributes": {"crs_wkt": wkt}}))
+        return str(out / folder)
+    utm = saved_in("utm", 'PROJCS["WGS 84 / UTM zone 29N",GEOGCS["WGS 84"],AUTHORITY["EPSG","32629"]]')
+    nad27 = saved_in("nad27", 'GEOGCS["NAD27",DATUM["North_American_Datum_1927"],AUTHORITY["EPSG","4267"]]')
     refusals = {
         "inputs outside": host.call("start_job", from_cached=outside, out_dir=str(out)),
         "region outside": host.call("start_job", shapefile=str(Path(outside) / "region.shp"), start="2020-01-01", end="2020-02-01", out_dir=str(out)),
@@ -170,14 +173,31 @@ try:
         "name with a folder in it": host.call("start_job", from_cached=short, out_dir=str(out), name="../elsewhere"),
         "a folder that is not a result": host.call("summarize_output", store=short),
         "unknown job": host.call("job_status", job_id="../../etc"),
-        "inputs saved in a projected system": host.call("validate_job", from_cached=str(projected), out_dir=str(out)),
+        "inputs saved in metres": host.call("validate_job", from_cached=utm, out_dir=str(out)),
+        "inputs saved on another datum": host.call("validate_job", from_cached=nad27, out_dir=str(out)),
     }
     accepted = [why for why, (worked, _, _) in refusals.items() if worked]
     vague = [why for why in ("inputs outside", "region outside", "output outside", "output through ..", "new output folder through ..", "result outside") if "may use" not in str(refusals[why][1])]
     worked, listed, _ = host.call("list_jobs")
     problems = [f"accepted: {accepted}"] * bool(accepted) + [f"no reason given: {vague}"] * bool(vague) + ([] if len(listed) == 1 else ["a refused job was started"])
     problems += [] if not os.listdir(outside) and not (tmp / "elsewhere").exists() else ["something was written outside"]
-    problems += [] if "projected" in str(refusals["inputs saved in a projected system"][1]) else [f"projected inputs: {refusals['inputs saved in a projected system'][1]}"]
+    problems += [f"{why}: {refusals[why][1]}" for why in ("inputs saved in metres", "inputs saved on another datum") if "other than EPSG:4326" not in str(refusals[why][1])]
+    # a run that downloads, refused when it could only fail in its worker, with what to do instead
+    worked, earth, _ = host.call("auth_status")
+    gate = 0
+    if not worked or earth["earth_engine"] not in ("ready", "not ready", "not available") or (earth["earth_engine"] != "ready") != bool(earth["how_to_fix"]):
+        problems.append(f"auth_status: {earth}")
+    elif earth["earth_engine"] != "ready":
+        worked, refusal, _ = host.call("validate_job", shapefile=str(out / "region.shp"), start="2020-01-01", end="2020-02-01", out_dir=str(out))
+        problems += [] if not worked and refusal.startswith(f"Earth Engine is {earth['earth_engine']} here") else [f"a download where Earth Engine is {earth['earth_engine']}: {refusal}"]
+        # a failed run that downloads, as another program sharing the jobs folder leaves it
+        (jobs / "downloaded-1").mkdir(parents=True, exist_ok=True)
+        (jobs / "downloaded-1" / "job.json").write_text(json.dumps({"shapefile": str(out / "region.shp"), "start": "2020-01-01", "end": "2020-02-01", "out_dir": str(out / "downloaded")}))
+        (jobs / "downloaded-1" / "status.json").write_text(json.dumps({"state": "failed", "heartbeat": 0}))
+        worked, refusal, _ = host.call("resume_job", job_id="downloaded-1")
+        problems += [] if not worked and refusal.startswith("Earth Engine is") else [f"resume of a download where Earth Engine is {earth['earth_engine']}: {refusal}"]
+        shutil.rmtree(jobs / "downloaded-1")
+        gate = 2
     worked, plan, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), overwrite=True)
     problems += [] if worked else [f"overwrite, when asked for, is refused: {plan}"]
     # a job somebody else started outside the allowed folders: seen, but not stopped or continued
@@ -189,7 +209,7 @@ try:
         worked, refusal, _ = host.call(tool, job_id=theirs)
         problems += [] if not worked and "may use" in refusal else [f"{tool} on a job outside the allowed folders: {refusal}"]
     problems += [] if seen and follow(host, theirs, ended)["state"] == "done" else ["a job started elsewhere is not seen, or was stopped"]
-    step("refusals", problems, f"{len(refusals) + 2} refused")
+    step("refusals", problems, f"{len(refusals) + 2 + gate} refused; Earth Engine {earth.get('earth_engine') if isinstance(earth, dict) else '?'}")
     shutil.rmtree(outside, ignore_errors=True)
 
     # 4. the summary against xarray

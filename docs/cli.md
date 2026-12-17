@@ -208,7 +208,7 @@ If SnowMapPy is installed in a virtual environment, set `command` to the full pa
 - The tools that read results (`summarize_output`, `preview_image`, `pixel_series`, `inspect_metadata`) read a result on a latitude and longitude grid, stored as `(time, lat, lon)`: one of the server's runs, or one of `snowmappy` with the default `--crs`. A result written with a projected `--crs`, or by SnowMapPy 0.0.1, is refused.
 
 !!! note "Inputs of the runs started by the assistant"
-    From this package, the server's runs read inputs saved earlier with `--save-original` and the default `--crs` (EPSG:4326): the folder that holds `MOD.zarr`, `MOD_class.zarr` and `DEM.zarr`, plus `MYD.zarr` and `MYD_class.zarr` when Aqua data exist. Such a run needs no sign-in. Inputs saved with a projected `--crs` are refused.
+    From this package, the server's runs read inputs saved earlier with `--save-original` and the default `--crs` (EPSG:4326): the folder that holds `MOD.zarr`, `MOD_class.zarr` and `DEM.zarr`, plus `MYD.zarr` and `MYD_class.zarr` when Aqua data exist. Such a run needs no sign-in. Inputs saved with another `--crs` are refused.
 
     A run from a shapefile and dates downloads from Earth Engine with a Google sign-in of SnowMapPy's own (kept in the system's credential store), separate from the `earthengine authenticate` sign-in that `snowmappy` and the Python functions use. The Python package has no such sign-in, so its server refuses these runs; the `auth_status` tool says whether Earth Engine can be used. An assistant can never sign in for you.
 

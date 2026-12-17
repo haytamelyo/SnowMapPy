@@ -149,7 +149,7 @@ fn with_follow(mut job: Value) -> Value {
 }
 
 /// What auth_status says when this build has no Google sign-in client, as in the Python package.
-const NO_SIGN_IN: &str = "this installation of SnowMapPy cannot download from Earth Engine (the Python package has no sign-in for it): runs read inputs saved on disk instead (from_cached), which the person makes with the snowmappy command and --save-original";
+const NO_SIGN_IN: &str = "this installation of SnowMapPy has no Google sign-in, so it cannot download from Earth Engine (the Python package never has one): runs read inputs saved on disk instead (from_cached), which the person makes with the snowmappy command and --save-original";
 /// What auth_status says when no one is signed in or no project is chosen.
 const SIGN_IN: &str = "the person signs in to Earth Engine with SnowMapPy's own sign-in and chooses a Cloud project (not the earthengine authenticate sign-in); an assistant cannot sign in for them. Runs from saved inputs (from_cached) need no sign-in";
 
@@ -163,6 +163,18 @@ fn earth_engine() -> Res<Value> {
     let ready = s["signed_in"] == true && s["project"].is_string();
     Ok(json!({"earth_engine": if ready { "ready" } else { "not ready" }, "signed_in": s["signed_in"], "project_chosen": s["project"].is_string(),
         "how_to_fix": if ready { Value::Null } else { json!(SIGN_IN) }}))
+}
+
+/// A run that downloads, refused now when it could only fail in its worker, with what to do instead.
+fn downloads(request: &Value) -> Res<()> {
+    let given = |key: &str| request[key].as_str().is_some_and(|p| !p.is_empty());
+    if given("shapefile") && !given("from_cached") {
+        let ee = earth_engine()?;
+        if ee["earth_engine"] != "ready" {
+            return Err(format!("Earth Engine is {} here: {}", ee["earth_engine"].as_str().unwrap_or_default(), ee["how_to_fix"].as_str().unwrap_or_default()).into());
+        }
+    }
+    Ok(())
 }
 
 impl Server {
@@ -197,13 +209,7 @@ impl Server {
                 request[key] = json!(self.inside(path)?);
             }
         }
-        // a download that could only fail in its worker is refused now, with what to do instead
-        if job.shapefile.is_some() && job.from_cached.is_none() {
-            let ee = earth_engine()?;
-            if ee["earth_engine"] != "ready" {
-                return Err(format!("Earth Engine is {} here: {}", ee["earth_engine"].as_str().unwrap_or_default(), ee["how_to_fix"].as_str().unwrap_or_default()).into());
-            }
-        }
+        downloads(&request)?;
         for (key, value) in [("start", job.start), ("end", job.end), ("until", job.until), ("name", job.name), ("method", job.method), ("spatial", job.spatial), ("dtype", job.dtype)] {
             if let Some(value) = value {
                 request[key] = json!(value);
@@ -216,11 +222,12 @@ impl Server {
     }
 
     /// A job this server may stop or continue: one that reads and writes inside the allowed
-    /// folders, whoever started it.
-    fn mine(&self, job_id: &str) -> Res<()> {
-        let status = snowmappy_jobs::status(&self.jobs, job_id)?;
+    /// folders, whoever started it. Returns what it was asked for.
+    fn mine(&self, job_id: &str) -> Res<Value> {
+        let mut status = snowmappy_jobs::status(&self.jobs, job_id)?;
         let paths = ["shapefile", "from_cached", "out_dir"].map(|key| status["request"][key].as_str().unwrap_or(""));
-        paths.iter().filter(|p| !p.is_empty()).try_for_each(|p| self.inside(p).map(|_| ()))
+        paths.iter().filter(|p| !p.is_empty()).try_for_each(|p| self.inside(p).map(|_| ()))?;
+        Ok(status["request"].take())
     }
 
     fn store(&self, path: &str) -> Res<Store> {
@@ -250,14 +257,14 @@ impl Server {
         answer(Ok(json!({
             "what_it_does": "Fills the cloud gaps of daily MODIS NDSI snow cover (Terra MOD10A1 merged with Aqua MYD10A1) with a 6-day moving window: a snow line correction in space, then interpolation over time. The result is one Zarr store.",
             "inputs": "A region (a shapefile in any coordinate system, with its .prj) and dates (start, end; the end is left out): MODIS Terra and Aqua and the SRTM elevation are downloaded from Earth Engine while the run computes, which needs SnowMapPy's own Earth Engine sign-in (auth_status says whether this installation has it). Or from_cached: a folder of inputs saved by the SnowMapPy Python package (snowmappy ... --save-original, with the default --crs EPSG:4326), which needs no sign-in.",
-            "method": {"nearest": "the closest clear day in the window (default; values stay whole numbers)", "linear": "a straight line between clear days", "cubic": "a curve through clear days"},
-            "spatial": {"elevation_mean": "a cloudy pixel above the day's mean snow elevation becomes full snow (default)", "neighbor_based": "above the snow within two pixels of it", "none": "no snow line correction"},
+            "method": {"nearest": "the latest clear day before it in the window, or the first clear day after it if there is none before (default; values stay whole numbers)", "linear": "a straight line between clear days", "cubic": "a curve through clear days"},
+            "spatial": {"elevation_mean": "a pixel without a clear view becomes full snow if it lies above the mean elevation of the day's full-snow pixels; skipped on a day when 60% or more of the pixels above 1000 m have no clear view, or 10 or fewer pixels show full snow (default)", "neighbor_based": "a pixel without a clear view at 1000 m or higher becomes full snow if it lies above the mean elevation of the full-snow pixels within two pixels of it", "none": "no snow line correction"},
             "dtype": {"float16": "default, the type of the published version", "uint8": "about a fifth smaller, same values; only with nearest"},
             "result_days": "the first 3 and the last 2 days of the inputs are window padding and are not in the result",
             "values": "NDSI snow cover from 0 to 100 (NDSI x 100, not a snow-covered fraction); no value outside the region and where no clear day was in the window; 0 below 1000 m",
             "allowed_folders": self.allowed.iter().map(|d| d.display().to_string().trim_start_matches(r"\\?\").to_owned()).collect::<Vec<_>>(),
             "running": "start_job returns at once with a job_id; ask job_status until the state is done, failed, cancelled or interrupted (resume_job continues the last three). One job computes at a time; others wait as queued.",
-            "follow": "follow: true keeps a result up to date: it ends 3 days before the newest MODIS day (2 days before the last Terra day of saved inputs), then grows by the days that have arrived each time resume_job is called on it, up to until if given. cancel_job switches its updates off; resume_job switches them back on.",
+            "follow": "follow: true keeps a result up to date: it ends 3 days before the newest MODIS day (2 days before the last Terra day of saved inputs), then grows by the days that have arrived each time resume_job is called on it (for saved inputs: the days saved into their folder since), up to until if given. cancel_job switches its updates off; resume_job switches them back on.",
         })))
     }
 
@@ -306,7 +313,7 @@ impl Server {
     /// Continue a cancelled, failed or interrupted job after its last saved day. The result is the same as an uninterrupted run. For a run kept up to date, this switches its updates back on and looks for new days.
     #[tool]
     fn resume_job(&self, Parameters(JobId { job_id }): Parameters<JobId>) -> CallToolResult {
-        answer(self.mine(&job_id).and_then(|_| snowmappy_jobs::resume(&self.jobs, &job_id, &self.worker)))
+        answer(self.mine(&job_id).and_then(|request| downloads(&request)).and_then(|_| snowmappy_jobs::resume(&self.jobs, &job_id, &self.worker)))
     }
 
     /// The 50 most recent jobs of the jobs folder, newest first.
@@ -360,7 +367,11 @@ impl Server {
     #[tool(annotations(read_only_hint = true))]
     fn preview_image(&self, Parameters(ask): Parameters<Preview>) -> CallToolResult {
         let drawn = self.store(&ask.store).and_then(|store| {
-            let picture = store.picture(store.step_of(&ask.date)?, ask.max_size.unwrap_or(1024).clamp(16, 1024), None)?;
+            let step = store.step_of(&ask.date)?;
+            if step >= store.days().1 {
+                return Err(format!("{} is not saved in this result yet", ask.date).into());
+            }
+            let picture = store.picture(step, ask.max_size.unwrap_or(1024).clamp(16, 1024), None)?;
             let scale: Vec<String> = SCALE.iter().map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect();
             let about = json!({
                 "date": ask.date, "width": picture.width, "height": picture.height, "west_south_east_north": picture.bounds,
