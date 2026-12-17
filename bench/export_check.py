@@ -13,14 +13,23 @@ way QGIS reads them, and compared with what xarray reads from the store:
              coordinates, dates, CF attributes, and every value bit for bit; also as snow
              fraction from a straight line and from an exponential, against numpy.
   pixel-csv  the series of a few pixels, line for line.
-  region     the region's series as CSV, against the same series as JSON.
+  region     the region's series as CSV: the default columns against the same series as JSON,
+             every column against numpy (areas and shares as whole pixels, FSC from a line),
+             a few columns in their fixed order, and unknown or no columns refused.
+  fsc        the fractional snow cover as a Zarr store: float32, the result's coordinates and
+             chunks bit for bit, every value against numpy and against the NetCDF of the same
+             reading, its attributes.
 Then: a store whose rows run from south to north (written here with xarray) gives the same
-file as its north-first twin; days that are not there, a float64 store and a place outside
-the grid are refused, and a refused GeoTIFF leaves no file behind.
+file as its north-first twin; an FSC store of a result that grows is continued for the same
+reading and replaced for another, and replaced for a result that does not grow; days that are
+not there, a float64 store and a place outside the grid are refused, and a refused GeoTIFF
+leaves no file behind; an FSC store into the result, inside it, over a folder that is not one,
+or over the FSC store of another result is refused, and nothing is changed.
 Exit 0 only if everything passes.
 """
 import argparse
 import csv
+import hashlib
 import json
 import shutil
 import subprocess
@@ -33,6 +42,7 @@ from pathlib import Path
 import numpy as np
 import rasterio
 import xarray as xr
+import zarr
 from PIL import Image
 
 warnings.simplefilter("ignore")  # zarr's note about the reference's codec
@@ -44,6 +54,9 @@ a = ap.parse_args()
 a.bin = str(Path(a.bin).resolve())
 tmp = Path(tempfile.mkdtemp(prefix="snowexport-"))
 failed = []
+# the columns a region CSV can hold after its date, in their order
+COLUMNS = ["mean_ndsi_snow_cover", "area_with_value_km2", "area_under_snow_km2", "share_under_snow_percent", "fsc_area_km2", "mean_fsc_percent",
+           "snow_cover_area_km2", "n_pixels_roi", "n_missing_initial", "n_filled_spatial", "n_filled_temporal"]
 
 
 def call(*args: str, ok: bool = True) -> str:
@@ -52,9 +65,9 @@ def call(*args: str, ok: bool = True) -> str:
     return (done.stdout if ok else done.stderr).strip()
 
 
-def make(fixture: str, dtype: str) -> Path:
-    name = f"{fixture}_{dtype}"
-    job = json.loads(call("start", "--from-cached", str(BENCH / "fixtures" / fixture), "--out", str(tmp), "--name", name, "--dtype", dtype, "--jobs", str(tmp / "jobs")))["id"]
+def make(fixture: str, dtype: str, follow: bool = False) -> Path:
+    name = f"{fixture}_{dtype}{'_follow' if follow else ''}"
+    job = json.loads(call("start", "--from-cached", str(BENCH / "fixtures" / fixture), "--out", str(tmp), "--name", name, "--dtype", dtype, "--jobs", str(tmp / "jobs"), *(["--follow"] if follow else [])))["id"]
     for _ in range(600):
         state = json.loads(call("status", job, "--jobs", str(tmp / "jobs")))
         if state["state"] in ("done", "failed", "cancelled"):
@@ -103,11 +116,48 @@ def geotiff(store: Path, first: int, last: int, ds: xr.Dataset, north_first: np.
     return problems
 
 
-def as_fsc(values: np.ndarray, snow: dict) -> np.ndarray:
+def fraction(values: np.ndarray, snow: dict) -> np.ndarray:
+    """The snow fraction of each value in float64, NaN where there is none: from the threshold up
+    and above 0, 1 (whole pixels) or a line or an exponential of NDSI kept in 0 to 1; else 0."""
     ndsi = values.astype("float64") / 100
-    x = snow["slope"] * (np.exp(snow["rate"] * ndsi) if "rate" in snow else ndsi)
-    f = np.where((ndsi > 0) & (ndsi >= snow["threshold"]), np.clip(snow["intercept"] + x, 0, 1), 0.0)
-    return np.where(np.isnan(ndsi), np.nan, f * 100).astype("float32")
+    curve = np.clip(snow["intercept"] + snow["slope"] * (np.exp(snow["rate"] * ndsi) if "rate" in snow else ndsi), 0, 1) if "slope" in snow else 1.0
+    return np.where(np.isnan(ndsi), np.nan, np.where((ndsi > 0) & (ndsi >= snow["threshold"]), curve, 0.0))
+
+
+def as_fsc(values: np.ndarray, snow: dict) -> np.ndarray:
+    return (fraction(values, snow) * 100).astype("float32")
+
+
+def tree(folder: Path) -> dict:
+    """Hashes of the files under a folder (a file: its own)."""
+    files = [folder] if folder.is_file() else [p for p in folder.rglob("*") if p.is_file()]
+    return {p.as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+
+
+def meta(folder: Path) -> dict:
+    return json.loads((folder / "zarr.json").read_text())
+
+
+def fsc_zarr(store: Path, out: Path, snow: dict) -> tuple[dict, list]:
+    """Save the FSC of a result as a Zarr store and check it against the result and numpy: its root attributes and the problems."""
+    said = json.loads(call("fsc", str(store), json.dumps(snow), str(out)))
+    src, got = zarr.open_group(str(store), mode="r"), zarr.open_group(str(out), mode="r")
+    values = xr.open_zarr(store, consolidated=True)["NDSI_Snow_Cover"].values
+    v = xr.open_zarr(out, consolidated=True)["fractional_snow_cover"]
+    source, attrs = meta(store)["attributes"], meta(out)["attributes"]
+    chunks = lambda m: (m["chunk_grid"], m["codecs"][0]["configuration"]["chunk_shape"])
+    asked = {"threshold": "snowmappy_fsc_threshold", "intercept": "snowmappy_fsc_intercept", "slope": "snowmappy_fsc_slope", "rate": "snowmappy_fsc_rate"}
+    checks = {
+        "variable": v.dims == ("time", "lat", "lon") and v.dtype == np.float32 and v.attrs.get("units") == "percent" and v.attrs.get("grid_mapping") == "spatial_ref",
+        "coordinates": all(src[c][:].dtype == got[c][:].dtype and src[c][:].tobytes() == got[c][:].tobytes() for c in ("lat", "lon", "time")),
+        "values": same_bits(v.values, as_fsc(values, snow)),
+        "chunks": chunks(meta(store / "NDSI_Snow_Cover")) == chunks(meta(out / "fractional_snow_cover")),
+        "attributes": all(attrs.get(key) == snow.get(word) for word, key in asked.items()) and attrs["snowmappy_source_id"] == source["id"] != attrs["id"]
+            and attrs["history"].startswith(source["history"] + "\n") and attrs["title"].startswith("SnowMapPy fractional snow cover")
+            and not {"snowmappy_status", "snowmappy_days_written"} & attrs.keys() and attrs["snowmappy_roi_sha256"] == source["snowmappy_roi_sha256"],
+        "what the command says": said["days"] == len(values) and abs(said["megabytes"] - sum(f.stat().st_size for f in out.rglob("*") if f.is_file()) / 1e6) < 0.01,
+    }
+    return attrs, [f"{out.name}: {what}" for what, ok in checks.items() if not ok]
 
 
 def netcdf(store: Path, first: int, last: int, ds: xr.Dataset, snow: dict | None = None, want: np.ndarray | None = None) -> list:
@@ -157,17 +207,51 @@ def check(store: Path, label: str) -> None:
         problems += [] if ok else [f"pixel at row {row}, column {col}"]
     step(f"{label} pixel-csv", problems, "3 pixels, line for line")
 
+    # the region day by day: the area and the share under snow are whole pixels, whatever the reading
     snow = {"threshold": 0.2, "intercept": 0.25, "slope": 0.89}
     series = json.loads(call("region", str(store), json.dumps(snow)))
-    out = tmp / f"{store.stem}_region.csv"
-    call("region", str(store), json.dumps(snow), str(out))
-    with open(out, newline="") as file:
-        head, *lines = list(csv.reader(file))
-    num = lambda text: float(text) if text else None
-    ok = head == ["date", "mean_ndsi_snow_cover", "area_with_value_km2", "area_under_snow_km2", "share_under_snow_percent"] \
-        and [l[0] for l in lines] == [str(t)[:10] for t in ds["time"].values] \
-        and [num(l[1]) for l in lines] == series["mean"] and [float(l[2]) for l in lines] == series["valued_km2"] and [float(l[3]) for l in lines] == series["snow_km2"]
-    step(f"{label} region csv", [] if ok else ["the CSV differs from the series"], f"{len(lines)} days, as the JSON series")
+    dates = [str(t)[:10] for t in ds["time"].values]
+
+    def region_csv(*columns: str) -> tuple[list, list, dict]:
+        out = tmp / f"{store.stem}_region_{len(columns)}.csv"
+        call("region", str(store), json.dumps(snow), str(out), *(["--columns", ",".join(columns)] if columns else []))
+        with open(out, newline="") as file:
+            head, *lines = list(csv.reader(file))
+        return head, [l[0] for l in lines], {h: np.array([float(v) if v else np.nan for v in col]) for h, col in zip(head[1:], [*zip(*lines)][1:])}
+
+    head, days, got = region_csv()
+    p = [] if head == ["date", *COLUMNS[:4]] and days == dates else [f"default columns: {head}"]
+    p += [f"{c} differs from the JSON series" for c, s in [("mean_ndsi_snow_cover", "mean"), ("area_with_value_km2", "valued_km2"), ("area_under_snow_km2", "snow_km2")]
+          if not np.array_equal(got[c], np.array(series[s], dtype=float), equal_nan=True)]
+    lat, lon, has = ds["lat"].values, ds["lon"].values, ~np.isnan(values)
+    cell = (abs(lat[-1] - lat[0]) / (len(lat) - 1) * 111.195) * (abs(lon[-1] - lon[0]) / (len(lon) - 1) * 111.195) * np.cos(np.radians(lat))[None, :, None]
+    area = lambda w: np.nansum(w * cell, axis=(1, 2))
+    f, whole = fraction(values, snow), fraction(values, {"threshold": snow["threshold"]})
+    with np.errstate(invalid="ignore", divide="ignore"):
+        want = {
+            "mean_ndsi_snow_cover": np.nanmean(values.astype("float64"), axis=(1, 2)), "area_with_value_km2": area(has),
+            "area_under_snow_km2": area(whole), "share_under_snow_percent": 100 * area(whole) / area(has),
+            "fsc_area_km2": area(f), "mean_fsc_percent": 100 * np.nanmean(f, axis=(1, 2)), "snow_cover_area_km2": (f > 0).sum(axis=(1, 2)) * 0.25,
+            "n_pixels_roi": np.full(len(dates), float(ds["n_pixels_roi"])), **{c: ds[c].values.astype("float64") for c in COLUMNS[-3:]},
+        }
+    head, days, got = region_csv(*COLUMNS)
+    p += [] if head == ["date", *COLUMNS] and days == dates else [f"every column: {head}"]
+    p += [f"{c} differs from numpy" for c in COLUMNS if not np.allclose(got[c], want[c], rtol=1e-9, atol=1e-9, equal_nan=True)]
+    p += [f"{c} is not exact" for c in COLUMNS[6:] if not np.array_equal(got[c], want[c])]  # counts
+    head, _, few = region_csv("n_filled_temporal", "date", "fsc_area_km2")
+    p += [] if head == ["date", "fsc_area_km2", "n_filled_temporal"] and all(np.array_equal(few[c], got[c], equal_nan=True) for c in head[1:]) else [f"a few columns: {head}"]
+    for columns, words in [("snow_area", "not a column"), ("date", "besides the date")]:
+        said = call("region", str(store), json.dumps(snow), str(tmp / "no.csv"), "--columns", columns, ok=False)
+        p += [] if words in said and not (tmp / "no.csv").exists() else [f"--columns {columns}: {said}"]
+    step(f"{label} region csv", p, f"{len(days)} days: the default columns as the JSON series, all {len(COLUMNS)} against numpy, a few in their order, 2 refused")
+
+    out = tmp / f"{store.stem}_FSC.zarr"
+    _, p = fsc_zarr(store, out, line)
+    nc = tmp / f"{store.stem}_all_fsc.nc"
+    call("netcdf", str(store), "0", str(n - 1), str(nc), json.dumps(line))
+    with xr.open_dataset(nc, engine="scipy") as file:
+        p += [] if same_bits(xr.open_zarr(out, consolidated=True)["fractional_snow_cover"].values, file["fractional_snow_cover"].values) else ["the Zarr store and the NetCDF file differ"]
+    step(f"{label} FSC as Zarr", p, f"{n} days from a line: against numpy and the NetCDF, coordinates, chunks, attributes")
 
 
 first = None
@@ -186,12 +270,39 @@ for variable in south_first.variables.values():
 south_first.to_zarr(tmp / "south_first.zarr", zarr_format=3, consolidated=True)
 step("rows from south to north", geotiff(tmp / "south_first.zarr", 0, 9, ds, ds["NDSI_Snow_Cover"].values), "the file is north-first, as from its twin")
 
+# an FSC store saved again: continued for a result that grows and the same reading, else replaced
+line, curve = {"threshold": 0.4, "intercept": -0.01, "slope": 1.45}, {"threshold": 0.2, "intercept": 0.12, "slope": 0.25, "rate": 1.73}
+grows, out = make(a.fixtures[0], "float16", follow=True), tmp / "grows_FSC.zarr"
+one, p = fsc_zarr(grows, out, line)
+two, q = fsc_zarr(grows, out, line)
+p += q + ([] if (two["id"], two["date_created"]) == (one["id"], one["date_created"]) and "date_modified" in two and two["history"].rsplit("\n", 1)[0] == one["history"] else ["the same reading again: not continued"])
+three, q = fsc_zarr(grows, out, curve)
+p += q + ([] if three["id"] != one["id"] and "date_modified" not in three else ["another reading: not replaced"])
+before = meta(tmp / f"{first.stem}_FSC.zarr")["attributes"]["id"]
+again, q = fsc_zarr(first, tmp / f"{first.stem}_FSC.zarr", line)
+p += q + ([] if again["id"] != before else ["the store of a result that does not grow: not replaced"])
+step("FSC saved again", p, "continued (same id, one more history line), replaced for another reading, and for a result that does not grow")
+
 # refusals
 n = ds.sizes["time"]
+float64 = make(a.fixtures[-1], "float64")
+plain = tmp / "plain"
+plain.mkdir()
+(plain / "notes.txt").write_text("not a store", newline="\n")
+problems = []
+for what, (source, out) in {
+    "into the result": (first, first), "inside the result": (first, first / "FSC.zarr"), "over a folder that is not a store": (first, plain),
+    "over the FSC store of another result": (first, tmp / f"{a.fixtures[0]}_uint8_FSC.zarr"), "of a float64 store": (float64, tmp / "no_FSC.zarr"),
+}.items():
+    there, before = out.exists(), (tree(source), tree(out) if out.exists() else None)
+    done = subprocess.run([a.bin, "fsc", str(source), json.dumps(line), str(out)], capture_output=True, text=True)
+    untouched = (tree(source), tree(out) if out.exists() else None) == before and out.exists() == there
+    problems += [] if done.returncode != 0 and done.stderr.strip() and untouched else [f"FSC {what}: {'accepted' if done.returncode == 0 else 'something changed'}"]
+step("FSC refusals", problems, "5 refused, nothing changed or left")
 refused = {
     "days that are not there": ("geotiff", str(first), "0", str(n), str(tmp / "no1.tif")),
     "the last day before the first": ("geotiff", str(first), "5", "3", str(tmp / "no2.tif")),
-    "a float64 store": ("geotiff", str(make(a.fixtures[-1], "float64")), "0", "0", str(tmp / "no3.tif")),
+    "a float64 store": ("geotiff", str(float64), "0", "0", str(tmp / "no3.tif")),
     "NetCDF of days that are not there": ("netcdf", str(first), "0", str(n), str(tmp / "no5.nc")),
     "a place outside the grid": ("pixel-csv", str(first), "170.0", "-80.0", str(tmp / "no4.csv")),
 }

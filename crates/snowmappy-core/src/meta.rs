@@ -1,4 +1,4 @@
-//! Output metadata (checked by bench/check_metadata.py).
+//! Output metadata: CF-1.13 and ACDD-1.3 attributes, checked by bench/check_metadata.py.
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -10,8 +10,8 @@ use crate::time;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const URL: &str = "https://github.com/haytamelyo/SnowMapPy";
 
-// Attribution and data licence: provisional, taken from pyproject.toml.
-// The author list, emails, ORCIDs, institutions and the data licence are still to be confirmed.
+// Attribution and data licence: the package's authors (pyproject.toml).
+// The paper's full author list is in CITATION.cff and the `references` attribute.
 const CREATOR_NAME: &str = "Haytam Elyoussfi, Hatim Bechri, Mostafa Bousbaa";
 const CREATOR_EMAIL: &str = "haytam.elyoussfi@um6p.ma, hatim.bechri@uqtr.ca, mostafa.bousbaa@um6p.ma";
 const INSTITUTION: &str = "Mohammed VI Polytechnic University (UM6P); Université du Québec à Trois-Rivières (UQTR)";
@@ -72,7 +72,8 @@ fn extent(c: &[f64]) -> (f64, f64, f64) {
     (step, a.min(b), a.max(b))
 }
 
-fn uuid4() -> String {
+/// A new dataset identifier: a random UUID.
+pub fn uuid4() -> String {
     use std::hash::{BuildHasher, Hasher};
     // RandomState is seeded from the OS; enough for a dataset identifier without an RNG crate.
     let r = || std::collections::hash_map::RandomState::new().build_hasher().finish();
@@ -199,7 +200,7 @@ pub fn global(r: &Run) -> Map<String, Value> {
         "creator_type": "group",
         "institution": INSTITUTION,
         "acknowledgment": "MODIS snow cover data (MOD10A1, MYD10A1, Collection 6.1) are distributed by the NASA National Snow and Ice Data Center Distributed Active Archive Center (NSIDC DAAC); SRTM elevation by NASA/USGS. Data were accessed through Google Earth Engine.",
-        "references": format!("EGU25-20632, https://doi.org/10.5194/egusphere-egu25-20632; MOD10A1 C6.1, https://doi.org/10.5067/MODIS/MOD10A1.061; MYD10A1 C6.1, https://doi.org/10.5067/MODIS/MYD10A1.061; SRTMGL1, https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003; software, {URL}"),
+        "references": format!("SnowMapPy, SoftwareX 35, 103006 (2026), https://doi.org/10.1016/j.softx.2026.103006; EGU25-20632, https://doi.org/10.5194/egusphere-egu25-20632; MOD10A1 C6.1, https://doi.org/10.5067/MODIS/MOD10A1.061; MYD10A1 C6.1, https://doi.org/10.5067/MODIS/MYD10A1.061; SRTMGL1, https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003; software, {URL}"),
         "license": DATA_LICENSE,
         "geospatial_bounds": format!("POLYGON (({lat0} {lon0}, {lat0} {lon1}, {lat1} {lon1}, {lat1} {lon0}, {lat0} {lon0}))"),
         "geospatial_bounds_crs": "EPSG:4326",

@@ -1,4 +1,4 @@
-"""CPU cost of the zstd level, without any Zarr library in the way.
+"""Evidence for the output's Zarr layout: CPU cost of the zstd level, without any Zarr library in the way.
 
   python bench/codec_cost.py <existing_output.zarr> [--start 2018-09-01 --end 2020-08-31]
       [--layouts 64:first:12,256:last:9]     (spatial chunk : byte order : zstd level)

@@ -1,6 +1,6 @@
 # User Guide
 
-Welcome to the SnowMapPy User Guide. This section provides in-depth explanations of all features and concepts.
+Welcome to the SnowMapPy User Guide. This section explains what SnowMapPy computes, how to choose its options, and how to use its output.
 
 ---
 
@@ -10,17 +10,17 @@ This guide covers:
 
 | Topic | Description |
 |-------|-------------|
-| [Algorithm Overview](algorithm.md) | The science behind the gap-filling process |
-| [Interpolation Methods](interpolation.md) | Choosing the right gap-filling method |
-| [Spatial Correction](spatial-correction.md) | DEM-based snow adjustments |
-| [Output Formats](output.md) | Understanding and using output data |
-| [Memory Optimization](memory.md) | Processing large datasets efficiently |
+| [Algorithm Overview](algorithm.md) | The gap-filling method, step by step |
+| [Interpolation Methods](interpolation.md) | Choosing the temporal interpolation: `nearest`, `linear` or `cubic` |
+| [Spatial Correction](spatial-correction.md) | DEM-based snow correction: `elevation_mean`, `neighbor_based` or `none` |
+| [Output Formats](output.md) | The Zarr store, its metadata and pixel counters, and exports |
+| [Memory Optimization](memory.md) | Why memory stays flat with long time series, and what drives it |
 
 ---
 
 ## Processing Pipeline
 
-SnowMapPy implements a multi-stage processing pipeline:
+SnowMapPy implements a multi-stage processing pipeline. Each output day is computed from a 6-day window: the 3 days before it, the day itself and the 2 days after it.
 
 ```mermaid
 graph TB
@@ -30,38 +30,42 @@ graph TB
         C[SRTM DEM]
         D[Study Area Shapefile]
     end
-    
-    subgraph "Quality Control"
-        E[Remove invalid pixels]
-        F[Apply QA flags]
+
+    subgraph "Quality Control (each day, once)"
+        E[Mask pixels outside the study area]
+        F[Mask classes 200, 201, 211, 237, 239, 250, 254]
     end
-    
+
     subgraph "Sensor Fusion"
         G[Combine Terra + Aqua]
-        H[Priority: Terra > Aqua]
+        H[Terra first, Aqua fills the gaps of Terra]
     end
-    
-    subgraph "Gap Filling"
-        I[6-Day Moving Window]
-        J[Spatial Correction]
-        K[Temporal Interpolation]
+
+    subgraph "Gap Filling (each day, 6-day window)"
+        I[Spatial correction of the day]
+        J[Values above 100 set to missing]
+        K[Temporal interpolation]
+        L[Clip to 0-100, set pixels below 1000 m to 0]
     end
-    
+
     subgraph Output
-        L[Gap-Free Zarr Dataset]
+        M[Zarr store with pixel counters]
     end
-    
+
     A --> E
     B --> E
+    D --> E
+    C --> E
     E --> F
     F --> G
     G --> H
     H --> I
-    C --> J
-    D --> I
+    C --> I
     I --> J
     J --> K
     K --> L
+    C --> L
+    L --> M
 ```
 
 ---
@@ -74,40 +78,40 @@ graph TB
 
     ---
 
-    Understand the 6-day moving window gap-filling algorithm and sensor fusion strategy.
-    
+    Understand the 6-day moving window, the quality control and the Terra/Aqua fusion.
+
     [:octicons-arrow-right-24: Read more](algorithm.md)
 
 -   :material-function:{ .lg .middle } **Interpolation**
 
     ---
 
-    Compare nearest neighbor, linear, and cubic interpolation methods.
-    
+    Compare the nearest, linear and cubic interpolation methods.
+
     [:octicons-arrow-right-24: Read more](interpolation.md)
 
 -   :material-terrain:{ .lg .middle } **Spatial Correction**
 
     ---
 
-    Learn how DEM-based elevation thresholds improve snow detection.
-    
+    Learn how the DEM and the snow seen on a day fill that day's cloud gaps.
+
     [:octicons-arrow-right-24: Read more](spatial-correction.md)
 
 -   :material-memory:{ .lg .middle } **Memory Optimization**
 
     ---
 
-    Process multi-decadal datasets on limited hardware.
-    
+    Memory does not grow with the length of the time series: see what it depends on.
+
     [:octicons-arrow-right-24: Read more](memory.md)
 
 -   :material-file-export:{ .lg .middle } **Output Formats**
 
     ---
 
-    Work with Zarr output and export to other formats.
-    
+    Work with the Zarr output, its metadata and counters, and export to GeoTIFF, NetCDF or CSV.
+
     [:octicons-arrow-right-24: Read more](output.md)
 
 </div>

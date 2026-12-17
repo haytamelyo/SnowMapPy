@@ -12,8 +12,8 @@ signatures of the published version and run on the compiled core (`SnowMapPy._co
     - Elevation-based snow correction
     - Temporal interpolation
 
-Each input day is read, masked and merged once; memory holds a few days around the current
-one, and the output is written while the computation runs. Values are identical, bit for
+Each input day is read, masked and merged once; memory holds one batch of input days (at most
+64) and a few merged days around the current one, and the output is written while the computation runs. Values are identical, bit for
 bit, to those of the published version (haytamelyo/SnowMapPy @ 5e13e83).
 
 Authors: Haytam Elyoussfi, Hatim Bechri
@@ -27,7 +27,7 @@ import xarray as xr
 
 from .. import _core
 from ..core.console import (
-    print_section, print_success, print_info, print_config, print_banner,
+    print_section, print_success, print_info, print_config, _banner_once,
     print_complete, print_warning,
 )
 
@@ -137,16 +137,41 @@ def _feed(sensors):
     each sensor the days of `first .. first + n` (days since 1970-01-01) that have an image, as
     offsets from `first`, with their values and classes as (days, lat, lon) arrays. Days are
     matched by calendar date, as in the published version.
+
+    Dask-backed inputs whose blocks of days (their chunks along time) are at most 64 days are
+    loaded whole blocks at a time, and the blocks of a request are kept for the next one, so each
+    block is read (for Earth Engine data: downloaded) once. Other inputs are read as asked.
     """
     sensors = [
         (v['time'].values.astype('datetime64[D]').astype(np.int64), v.transpose('time', 'lat', 'lon'), c.transpose('time', 'lat', 'lon'))
         for v, c in sensors
     ]
+    # start of each block along time, and the end (None: read as asked)
+    blocks = [v.chunksizes.get('time') for _, v, _ in sensors]
+    edges = [np.concatenate([[0], np.cumsum(b)]) if b and max(b) <= 64 else None for b in blocks]
+    held = [{} for _ in sensors]  # per sensor: block -> (values, classes)
+
+    def take(k, values, classes, i0, i1):
+        if i0 == i1:  # no image in this window (dask would still read a whole block to slice nothing)
+            empty = np.empty((0, *values.shape[1:]), np.float32)
+            return [empty, empty]
+        if edges[k] is None:
+            return _load(values.isel(time=slice(i0, i1)), classes.isel(time=slice(i0, i1)))
+        e = edges[k]
+        need = range(int(np.searchsorted(e, i0, 'right')) - 1, int(np.searchsorted(e, i1, 'left')))
+        kept = {j: held[k][j] for j in need if j in held[k]}
+        new = [j for j in need if j not in kept]
+        loaded = _load(*(a.isel(time=slice(int(e[j]), int(e[j + 1]))) for j in new for a in (values, classes)))
+        kept.update({j: (loaded[2 * m], loaded[2 * m + 1]) for m, j in enumerate(new)})
+        held[k] = kept
+        s = slice(i0 - int(e[need[0]]), i1 - int(e[need[0]]))
+        parts = [[kept[j][x] for j in need] for x in (0, 1)]
+        return [np.ascontiguousarray((p[0] if len(p) == 1 else np.concatenate(p))[s]) for p in parts]
 
     def fetch(first, n):
-        for days, values, classes in sensors:
+        for k, (days, values, classes) in enumerate(sensors):
             i0, i1 = (int(i) for i in np.searchsorted(days, [first, first + n]))
-            yield (days[i0:i1] - first).tolist(), *_load(values.isel(time=slice(i0, i1)), classes.isel(time=slice(i0, i1)))
+            yield (days[i0:i1] - first).tolist(), *take(k, values, classes, i0, i1)
 
     return fetch
 
@@ -243,7 +268,7 @@ def _gap_fill(start, output_zarr, file_name, *, roi_name, var_name, interpolatio
         ds_out = ds_out.rename({'y': 'lat', 'x': 'lon'})
     ds_out = ds_out.astype(np.float64).transpose('lat', 'lon', 'time')
     if verbose:
-        print_success("Processing complete!")
+        print_success("Gap-filled snow cover saved")
     return ds_out, counters
 
 
@@ -276,9 +301,9 @@ def modis_time_series_cloud(
         - Current day (target for gap-filling)
         - 2 days after current day
 
-    Memory: the inputs are read a few days at a time (lazily, if they are Dask-backed or
-    opened from disk) and the output is written while the computation runs, so memory does
-    not grow with the length of the time series.
+    Memory: the inputs are read one batch of days at a time (a stored time chunk, at most 64
+    days; lazily, if they are Dask-backed or opened from disk) and the output is written while
+    the computation runs, so memory does not grow with the length of the time series.
 
     Parameters
     ----------
@@ -502,7 +527,7 @@ def process_modis_ndsi_cloud(
         file_name = f"{roi_name}_NDSI"
 
     if verbose:
-        print_banner()
+        _banner_once()
         print_section("Processing Parameters")
         print_config("Study area", os.path.basename(shapefile_path))
         print_config("Date range", f"{start_date} to {end_date}")
@@ -513,9 +538,6 @@ def process_modis_ndsi_cloud(
         print()
 
     # Load data from Google Earth Engine (reprojection happens on GEE server!)
-    if verbose:
-        print_info("Preparing MODIS Terra and Aqua collections...")
-
     (ds_terra_value_clipped, ds_aqua_value_clipped,
      ds_terra_class_clipped, ds_aqua_class_clipped,
      ds_dem_clipped, roi_checker) = load_modis_cloud_data(

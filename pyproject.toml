@@ -22,14 +22,18 @@ keywords = [
     "gis", "hydrology", "gap-filling", "terra", "aqua", "cryosphere"
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
     # license classifier removed in favor of SPDX expression 'MIT'
-    "Operating System :: OS Independent",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
     "Topic :: Scientific/Engineering :: GIS",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
     "Topic :: Scientific/Engineering :: Hydrology"
@@ -38,19 +42,26 @@ dependencies = [
     "numpy>=1.24.0,<3.0.0",
     "scipy>=1.10.0,<2.0.0",
     "pandas>=2.0.0,<3.0.0",
-    "numba>=0.58.0,<1.0.0",
-    "xarray>=2024.1.0",
+    "numba>=0.58.0,<1.0.0; platform_system != 'Darwin' or platform_machine != 'x86_64'",
+    # Numba 0.62 is the last with wheels for Intel Macs (Python 3.10 to 3.13); without this cap pip
+    # would build a newer one from source there. Only the 0.0.1 helpers use Numba.
+    "numba>=0.58.0,<0.63; platform_system == 'Darwin' and platform_machine == 'x86_64' and python_version < '3.14'",
+    # the store is Zarr v3 with shards: zarr-python 3 reads it (3.0.0 to 3.0.7 are yanked), and
+    # xarray 2025.1.1 is the first that writes the saved inputs with it
+    "xarray>=2025.1.1",
     "dask[array]>=2024.1.0",
     "rasterio>=1.3.0,<2.0.0",
     "rioxarray>=0.15.0",
     "geopandas>=0.14.0,<2.0.0",
     "pyproj>=3.6.0,<4.0.0",
     "shapely>=2.0.0,<3.0.0",
-    "earthengine-api>=0.1.380",
+    "earthengine-api>=0.1.382",  # ee.Authenticate(force=...)
+    # cryptography (through google-auth) has no Intel Mac wheels from 49 on; pip would build it from source
+    "cryptography<49; platform_system == 'Darwin' and platform_machine == 'x86_64'",
     "geemap>=0.32.0",
     "xee>=0.0.15,<0.1",  # 0.1 removed the scale= and geometry= arguments the loader passes
-    "zarr>=2.16.0,<4.0.0",
-    "numcodecs>=0.12.0,<1.0.0",
+    "zarr>=3.0.8,<4.0.0",
+    "numcodecs>=0.14.0,<1.0.0",
     "tqdm>=4.66.0",
     "affine>=2.4.0",
     "questionary>=2.0.0"
@@ -64,7 +75,8 @@ snowmappy = "SnowMapPy.cli:main"
 "Homepage" = "https://github.com/haytamelyo/SnowMapPy"
 "Bug Reports" = "https://github.com/haytamelyo/SnowMapPy/issues"
 "Source" = "https://github.com/haytamelyo/SnowMapPy"
-"Documentation" = "https://github.com/haytamelyo/SnowMapPy#readme"
+"Documentation" = "https://haytamelyo.github.io/SnowMapPy"
+"Changelog" = "https://github.com/haytamelyo/SnowMapPy/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=6.0", "flake8>=3.8", "black>=21.0", "matplotlib>=3.5.0"]

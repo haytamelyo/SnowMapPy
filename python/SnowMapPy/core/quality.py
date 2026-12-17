@@ -9,7 +9,6 @@ clouds, water, night pixels, and other conditions where snow detection
 is unreliable. This module provides utilities for masking these pixels.
 
 Authors: Haytam Elyoussfi, Hatim Bechri
-Version: 2.0.0
 """
 
 import numpy as np

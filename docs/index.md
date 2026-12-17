@@ -1,6 +1,6 @@
 ---
 title: SnowMapPy - Precision Snow Cover Mapping
-description: High-performance MODIS NDSI snow cover processing for Google Earth Engine
+description: Gap-filled daily MODIS NDSI snow cover from Google Earth Engine, computed by a compiled core
 ---
 
 <style>
@@ -20,7 +20,7 @@ description: High-performance MODIS NDSI snow cover processing for Google Earth 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Downloads](https://static.pepy.tech/badge/snowmappy)](https://pepy.tech/project/snowmappy)
 
-*A high-performance Python package for processing MODIS NDSI snow cover data from Google Earth Engine with scientifically validated gap-filling algorithms.*
+*A Python package that turns daily MODIS NDSI snow cover from Google Earth Engine into a gap-filled daily time series, with the method published in SoftwareX and a compiled core.*
 
 [Get Started :material-arrow-right:](installation.md){ .md-button .md-button--primary }
 [View on GitHub :material-github:](https://github.com/haytamelyo/SnowMapPy){ .md-button }
@@ -31,23 +31,33 @@ description: High-performance MODIS NDSI snow cover processing for Google Earth 
 
 ## What is SnowMapPy?
 
-**SnowMapPy** is a Python package designed for researchers and practitioners working with snow cover data. It implements a **6-day moving window gap-filling algorithm** that combines MODIS Terra and Aqua observations to produce continuous, cloud-free daily snow cover time series.
+**SnowMapPy** is a Python package for researchers and practitioners who work with snow cover data. It implements a **6-day moving window gap-filling algorithm** that combines MODIS Terra and Aqua observations into a daily snow cover time series in which cloudy and missing pixels are filled.
 
 !!! success "Key Capabilities"
-    
-    - **Gap-Free Time Series**: Transform cloudy MODIS data into continuous daily observations
-    - **Sensor Fusion**: Combine Terra (morning pass) and Aqua (afternoon pass) for maximum coverage
-    - **Elevation-Aware**: DEM-based snow correction for mountainous regions
-    - **Memory Efficient**: Process 20+ years of data on machines with 8GB RAM
-    - **Publication Ready**: Scientifically validated algorithms with full metadata
+
+    - **Gap-filled time series**: cloudy and missing pixels are filled from neighbouring days and from elevation
+    - **Sensor fusion**: Terra (morning pass) is used first, Aqua (afternoon pass) fills pixels where Terra has no valid observation
+    - **Elevation-aware**: DEM-based snow correction for mountain regions, with a 1000 m elevation threshold
+    - **Flat memory**: memory does not grow with the length of the time series
+    - **Same numbers as published**: output values are identical, bit for bit, to SnowMapPy 0.0.1, the version described in the SoftwareX paper
+
+!!! info "New in 1.0.0"
+
+    - The gap-filling runs in a compiled core written in Rust, shipped inside the wheel. Numba is no longer used on the main path.
+    - Each day is downloaded once and processed while the download goes on.
+    - The Zarr output is smaller (45 to 76 % on three real outputs) and has 18 files where 0.0.1 wrote 126 to 369; `NDSI_Snow_Cover` is stored with dimensions `(time, lat, lon)`.
+    - The metadata follow CF-1.13 and ACDD-1.3, and the pixel counters are stored inside the Zarr store.
+    - New options: `output_dtype="uint8"` (opt-in, with `nearest` only) and `snowmappy mcp`, an MCP server for AI assistants.
+
+    The Python functions keep their parameters and return types, and the `snowmappy` command keeps every flag of 0.0.1. Details in the [Changelog](changelog.md).
 
 ---
 
 ## The Science Behind It
 
-Snow cover mapping using satellite imagery faces a fundamental challenge: **cloud contamination**. On average, 40-70% of daily MODIS observations are obscured by clouds depending on the region and season, making continuous monitoring impossible without gap-filling.
+Snow cover mapping from optical satellite imagery faces a fundamental challenge: **clouds**. Depending on the region and the season, a large share of daily MODIS observations is hidden, which makes continuous monitoring impossible without gap-filling.
 
-SnowMapPy addresses this using a multi-step approach:
+SnowMapPy addresses this with a multi-step approach:
 
 ```mermaid
 graph LR
@@ -57,11 +67,11 @@ graph LR
     D --> E[6-Day Window]
     E --> F[Spatial Correction]
     F --> G[Temporal Interpolation]
-    G --> H[Gap-Free Output]
+    G --> H[Gap-Filled Output]
     I[SRTM DEM] --> F
 ```
 
-The **6-day moving window** (3 days before + current + 2 days after) captures temporal snow dynamics while providing enough observations to fill most gaps.
+The **6-day moving window** (3 days before + current + 2 days after) captures temporal snow dynamics while providing enough observations to fill most gaps. The exact order of the steps is described on the [Algorithm](user-guide/algorithm.md) page.
 
 ---
 
@@ -81,34 +91,23 @@ result, counters = process_modis_ndsi_cloud(
     spatial_correction_method="elevation_mean"
 )
 
-print(f"Processed {len(result.time)} days of gap-filled snow cover data")
+print(f"{result.sizes['time']} days of gap-filled snow cover")
 ```
 
-??? example "Sample Output"
-    
+The same run from the command line:
+
+```bash
+snowmappy -p your-gee-project -s study_area.shp --start 2020-01-01 --end 2020-12-31 -o ./output
+```
+
+??? example "What you get"
+
+    ```text
+    output/
+    └── study_area_NDSI.zarr/    # NDSI_Snow_Cover (time, lat, lon), float16, and the pixel counters
     ```
-    SnowMapPy v0.0.1 | MODIS Snow Cover Gap-Filling
-    
-    Processing Parameters
-    ---------------------
-      Study area:          study_area.shp
-      Date range:          2020-01-01 to 2020-12-31
-      Output:              study_area_NDSI.zarr
-      Target CRS:          EPSG:4326
-      Interpolation:       nearest
-      Spatial correction:  elevation_mean
-    
-    → Loading Terra data from Earth Engine...
-    → Loading Aqua data from Earth Engine...
-    → Loading DEM data from Earth Engine...
-    → Clipping data to study area...
-    → Applying spatio-temporal gap-filling algorithm...
-    Processing MODIS time series: 100%|██████████| 359/359 [02:34<00:00]
-    
-    ============================================================
-      Processing complete!
-    ============================================================
-    ```
+
+    `result` is this store opened lazily: an `xarray.Dataset` whose `NDSI_Snow_Cover` is presented as float64 with dimensions `(lat, lon, time)`, as in 0.0.1. See the [Quick Start](quickstart.md) for how to read and plot it.
 
 ---
 
@@ -120,37 +119,37 @@ print(f"Processed {len(result.time)} days of gap-filled snow cover data")
 
     ---
 
-    Direct integration with Google Earth Engine eliminates local data storage requirements. Data is processed on the cloud and streamed efficiently.
+    Data come straight from Google Earth Engine, reprojected on the server to the coordinate system you choose. Each day is downloaded once and processed while the download goes on; the downloaded MODIS data are kept on disk only if you ask for them.
 
 -   :material-satellite-variant:{ .lg .middle } **Sensor Fusion**
 
     ---
 
-    Combines Terra (~10:30 AM local solar time) and Aqua (~1:30 PM local solar time) observations for maximum daily coverage, prioritizing morning observations.
+    Combines Terra (morning pass) and Aqua (afternoon pass) observations: Terra first, Aqua where Terra is missing. Before Aqua's first images (2002-07-04) the run uses Terra only.
 
--   :material-speedometer:{ .lg .middle } **Numba Acceleration**
-
-    ---
-
-    JIT-compiled interpolation kernels achieve **50-200x speedup** compared to scipy equivalents, enabling multi-decadal analysis.
-
--   :material-memory:{ .lg .middle } **Memory Efficient**
+-   :material-speedometer:{ .lg .middle } **Compiled Core**
 
     ---
 
-    Dask lazy loading and server-side reprojection minimize RAM usage. Process 20+ years on 8GB machines.
+    The gap-filling runs in a compiled core written in Rust. Measured through the Python function on already downloaded synthetic inputs, a run is 5x (120 days) to 35x (1,920 days) faster than with 0.0.1 on a 256 x 256 px grid, and 27x faster on 1024 x 1024 px x 365 days. With a real Earth Engine download, most of the time is the download itself.
 
--   :material-archive:{ .lg .middle } **Optimized Storage**
-
-    ---
-
-    Zarr format with ZSTD compression provides fast access and ~60% compression. Float16 output reduces size by 50%.
-
--   :material-api:{ .lg .middle } **Modern API**
+-   :material-memory:{ .lg .middle } **Flat Memory**
 
     ---
 
-    Clean Python API with full type hints, comprehensive docstrings, and an interactive CLI for ease of use.
+    Memory holds one batch of input days at a time (at most 64). Measured through the Python function on already downloaded synthetic inputs, 256 x 256 px: about 446 MB at 480 days and 431 MB at 1,920 days (0.0.1: 885 MB and 2,324 MB). Peak memory scales with the area of the grid, not the number of days.
+
+-   :material-archive:{ .lg .middle } **Compact Storage**
+
+    ---
+
+    Zarr v3 with zstd compression: chunks of 32 days x 64 x 64 px in shard files, at most 19 files per store until it outgrows one shard (about 36 years of a 900 x 1,300 px region). On three real outputs the store is 45 to 76 % smaller than with 0.0.1. float16 by default.
+
+-   :material-check-decagram:{ .lg .middle } **Same Results, Same API**
+
+    ---
+
+    Output values are identical, bit for bit, to 0.0.1 for every combination of interpolation method and spatial correction. `process_modis_ndsi_cloud`, `modis_time_series_cloud` and the `snowmappy` command (with its interactive wizard) work as before.
 
 </div>
 
@@ -160,12 +159,14 @@ print(f"Processed {len(result.time)} days of gap-filled snow cover data")
 
 | Section | Description |
 |---------|-------------|
-| [**Installation**](installation.md) | Install SnowMapPy via pip or from source |
-| [**Quick Start**](quickstart.md) | Get running in 5 minutes with a basic example |
+| [**Installation**](installation.md) | Install SnowMapPy with pip or from source |
+| [**Quick Start**](quickstart.md) | Run a first analysis and read the result |
+| [**Google Earth Engine Setup**](gee-setup.md) | Sign in and set up a Cloud project for Earth Engine |
 | [**User Guide**](user-guide/index.md) | In-depth explanations of all features |
 | [**API Reference**](api/index.md) | Complete API documentation with examples |
-| [**Examples**](examples/index.md) | Real-world workflows and Jupyter notebooks |
-| [**CLI Reference**](cli.md) | Command-line interface documentation |
+| [**Examples**](examples/index.md) | Worked workflows |
+| [**CLI Reference**](cli.md) | Command-line interface and MCP server |
+| [**Changelog**](changelog.md) | What changed in each release |
 
 ---
 
@@ -173,7 +174,13 @@ print(f"Processed {len(result.time)} days of gap-filled snow cover data")
 
 SnowMapPy implements algorithms validated in peer-reviewed research for snow cover mapping in mountainous regions:
 
-!!! quote "Package Reference"
+!!! quote "Paper"
+    
+    Elyoussfi, H., Bechri, H., Bousbaa, M., Belaqziz, S., Sproles, E. A., Acharki, S., Chehbouni, A., & Boudhar, A. (2026). **SnowMapPy: An automated GEE Python tool for snow cover mapping and monitoring in the Moroccan Atlas Mountains.** *SoftwareX*, 35, 103006.
+    
+    [:material-link: View article](https://doi.org/10.1016/j.softx.2026.103006)
+
+!!! quote "Conference abstract"
     
     Elyoussfi, H., Boudhar, A., Belaqziz, S., Bousbaa, M., Bechri, H., Sproles, E. A., & Benzhair, F. (2025). **SnowMapPy v1.0: A Python Package for Automated Snow Cover Mapping and Monitoring in Mountain Regions.** *EGU General Assembly 2025*, Vienna, Austria, 27 Apr–2 May 2025, EGU25-20632.
     
@@ -185,7 +192,7 @@ SnowMapPy implements algorithms validated in peer-reviewed research for snow cov
     
     [:material-link: Read the paper](https://doi.org/10.1016/j.jag.2024.103851)
 
-The algorithms have been designed for general applicability and can be used for any region within MODIS coverage (global, 60°S to 84°N).
+The method is not tied to one region: it can be applied to any study area covered by the MODIS snow products and the SRTM elevation model.
 
 ---
 

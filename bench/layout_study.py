@@ -1,4 +1,4 @@
-"""Zarr layout study: re-encode real gap-filled output with candidate layouts.
+"""Evidence for the output's Zarr layout: re-encode real gap-filled output with candidate layouts.
 
   python bench/layout_study.py <existing_output.zarr> [--start 2018-09-01 --end 2020-08-31] [--out bench/results/layout.json] [--only REGEX]
 

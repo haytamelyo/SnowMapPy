@@ -15,6 +15,57 @@ struct Var {
     meta: Value,
 }
 
+/// The CF `scale_factor` and `add_offset` of a stored variable, applied as xarray applies them
+/// when the reference opens its cached stores: times the scale, then plus the offset. Earth
+/// Engine stores written through xee carry a `scale_factor`.
+#[derive(Clone, Copy)]
+struct Decode {
+    scale: Option<f64>,
+    offset: Option<f64>,
+    /// float32 data with a (NaN) `_FillValue` stays float32 in xarray, so the scale and the
+    /// offset are rounded to float32 and applied in float32; other data in float64.
+    single: bool,
+}
+
+/// A NaN `_FillValue` as xarray writes it in Zarr v3 (base64 of a little-endian float64).
+const NAN_FILLS: [&str; 2] = ["AAAAAAAA+H8=", "AAAAAAAA+P8="];
+
+impl Decode {
+    /// The decoding of a data variable. Any other fill value than NaN is refused: xarray would
+    /// turn the values equal to it into NaN and decode in float64. So is `_Unsigned`, with which
+    /// xarray reads integers as unsigned. No SnowMapPy store has either.
+    fn of(meta: &Value, name: &str) -> Res<Decode> {
+        let attrs = &meta["attributes"];
+        let attr = |key: &str| match &attrs[key] {
+            Value::Null => Ok(None),
+            // an integer one can make xarray decode in integers, which no MODIS store has
+            Value::Number(n) if n.is_f64() => Ok(n.as_f64()),
+            other => Err(format!("{name}: unsupported {key} {other}")),
+        };
+        let nan = |f: &&Value| f.as_str().is_some_and(|s| NAN_FILLS.contains(&s));
+        if let Some(fill) = attrs.get("missing_value").or_else(|| attrs.get("_FillValue").filter(|f| !nan(f))) {
+            return Err(format!("{name}: unsupported fill value {fill} (only NaN)").into());
+        }
+        if attrs.get("_Unsigned").is_some() {
+            return Err(format!("{name}: unsupported _Unsigned").into());
+        }
+        let single = meta["data_type"] == "float32" && attrs.get("_FillValue").is_some();
+        Ok(Decode { scale: attr("scale_factor")?, offset: attr("add_offset")?, single })
+    }
+
+    /// `v` is the stored value widened to f64.
+    #[inline]
+    fn apply(self, v: f64) -> f64 {
+        if self.single {
+            let v = v as f32; // exact: v came from an f32
+            let v = self.scale.map_or(v, |s| v * s as f32);
+            return self.offset.map_or(v, |o| v + o as f32) as f64;
+        }
+        let v = self.scale.map_or(v, |s| v * s);
+        self.offset.map_or(v, |o| v + o)
+    }
+}
+
 enum Raw {
     F64(Vec<f64>),
     F32(Vec<f32>),
@@ -75,11 +126,14 @@ struct Tile<'a> {
     /// ROI mask of the band, row-major, `nx` wide.
     outside: &'a [bool],
     merge: bool,
+    /// Decoding of the values and of the classes.
+    dec: [Decode; 2],
 }
 
 /// Mask one chunk's values and put them into the band's frames, a row of one day at a time.
 fn fill<V: Num, C: Num>(val: &[V], cls: &[C], band: &mut [&mut [f64]], t: &Tile) {
     let [sy, sx, st] = t.stride;
+    let [dv, dc] = t.dec;
     for y in 0..t.rows {
         let at = y * t.nx + t.x0;
         let outside = &t.outside[at..at + t.cols];
@@ -87,7 +141,7 @@ fn fill<V: Num, C: Num>(val: &[V], cls: &[C], band: &mut [&mut [f64]], t: &Tile)
             let src = y * sy + (t.t0 + k) * st;
             let cells = val[src..].iter().step_by(sx).zip(cls[src..].iter().step_by(sx)).zip(outside);
             for (dst, ((v, c), &out)) in band[f][at..at + t.cols].iter_mut().zip(cells) {
-                let v = kernels::masked(v.f(), c.f(), out);
+                let v = kernels::masked(dv.apply(v.f()), dc.apply(c.f()), out);
                 *dst = if t.merge { kernels::merge(*dst, v) } else { v };
             }
         }
@@ -159,10 +213,11 @@ fn read_coord(store: &Arc<FilesystemStore>, name: &str) -> Res<Vec<f64>> {
 /// `elevation` of a DEM store as a row-major (lat, lon) f64 frame.
 fn read_dem(path: &Path) -> Res<Vec<f64>> {
     let var = Var::open(&open_store(path)?, "elevation")?;
-    let (dims, shape, raw) = (var.dims(), var.shape(), var.read_all()?);
+    let (dims, shape, raw, dec) = (var.dims(), var.shape(), var.read_all()?, Decode::of(&var.meta, "elevation")?);
+    let get = |i| dec.apply(raw.get(i));
     match dims[..] {
-        ["lat", "lon"] => Ok((0..shape[0] * shape[1]).map(|i| raw.get(i)).collect()),
-        ["lon", "lat"] => Ok((0..shape[0] * shape[1]).map(|i| raw.get(i % shape[0] * shape[1] + i / shape[0])).collect()),
+        ["lat", "lon"] => Ok((0..shape[0] * shape[1]).map(get).collect()),
+        ["lon", "lat"] => Ok((0..shape[0] * shape[1]).map(|i| get(i % shape[0] * shape[1] + i / shape[0])).collect()),
         _ => Err(format!("DEM dims must be (lat, lon), got {dims:?}").into()),
     }
 }
@@ -171,6 +226,8 @@ fn read_dem(path: &Path) -> Res<Vec<f64>> {
 pub struct Sensor {
     val: Var,
     cls: Var,
+    /// Decoding of the values and of the classes.
+    dec: [Decode; 2],
     /// Epoch seconds of every time step, ascending.
     pub secs: Vec<i64>,
     /// Calendar day (days since 1970-01-01) of every time step.
@@ -198,7 +255,8 @@ impl Sensor {
         }
         let (lat, lon) = (read_coord(&vs, "lat")?, read_coord(&vs, "lon")?);
         let days = secs.iter().map(|s| s.div_euclid(time::DAY)).collect();
-        Ok(Sensor { val, cls, secs, days, lat, lon, axes, chunk })
+        let dec = [Decode::of(&val.meta, "NDSI_Snow_Cover")?, Decode::of(&cls.meta, "NDSI_Snow_Cover_Class")?];
+        Ok(Sensor { val, cls, dec, secs, days, lat, lon, axes, chunk })
     }
 
     /// Time steps per stored chunk.
@@ -246,6 +304,7 @@ impl Sensor {
                         stride: [strides[ay], strides[ax], strides[at]],
                         outside: &outside[by * cy * nx..(by * cy + rows) * nx],
                         merge,
+                        dec: self.dec,
                     };
                     typed!(&val, v => typed!(&cls, c => fill(v, c, &mut band, &tile)));
                 }
@@ -273,10 +332,20 @@ impl Cached {
         Ok(Cached { terra, aqua, dem: dem.to_path_buf() })
     }
 
-    /// `MOD.zarr`, `MOD_class.zarr`, `DEM.zarr` and, when there, `MYD.zarr` and `MYD_class.zarr` in `dir`.
-    pub fn in_dir(dir: &Path) -> Res<Cached> {
+    /// `MOD.zarr`, `MOD_class.zarr`, `DEM.zarr` and, when there, `MYD.zarr` and `MYD_class.zarr` in
+    /// `dir`. With `end` (days since 1970-01-01), the time steps of that day and later are left
+    /// out, as Earth Engine's `filterDate` leaves out its end.
+    pub fn in_dir(dir: &Path, end: Option<i64>) -> Res<Cached> {
         let [terra, terra_class, aqua, aqua_class, dem] = ["MOD", "MOD_class", "MYD", "MYD_class", "DEM"].map(|n| dir.join(format!("{n}.zarr")));
-        Cached::open([&terra, &terra_class], aqua.exists().then_some([&aqua, &aqua_class]), &dem)
+        let mut cached = Cached::open([&terra, &terra_class], aqua.exists().then_some([&aqua, &aqua_class]), &dem)?;
+        if let Some(end) = end {
+            for sensor in std::iter::once(&mut cached.terra).chain(cached.aqua.as_mut()) {
+                let keep = sensor.days.partition_point(|d| *d < end);
+                sensor.days.truncate(keep);
+                sensor.secs.truncate(keep);
+            }
+        }
+        Ok(cached)
     }
 }
 
@@ -376,23 +445,50 @@ impl Out for u8 {
     }
 }
 
-/// Storage of the data variable: inner chunk in (time, y, x) elements, zstd level, and whether
-/// a chunk's bytes are stored time-last (the `transpose` codec) instead of in dimension order.
+/// Storage of the data variable: inner chunk in (time, y, x) elements, zstd level, whether
+/// a chunk's bytes are stored time-last (the `transpose` codec) instead of in dimension order,
+/// and whether the store grows (a run kept up to date): its time chunk and the size of its shard
+/// index then never depend on the length of the series. A store is made so, or not, for good.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     pub chunk: [usize; 3],
     pub zstd_level: i32,
     pub time_last: bool,
+    pub grow: bool,
 }
 
 /// Most inner chunks in one shard file: bounds the shard index at 2 MB.
 const SHARD_ENTRIES: usize = 131_072;
+/// Blocks of days in each shard file of a store that grows (16,384 days, 45 years, at 32 days a
+/// block), whatever its length: its index keeps its size, and a longer series adds shard files.
+const GROW_BLOCKS: usize = 512;
+/// Output days that each update of a store that grows computes again, with the block they start
+/// in, so that images Earth Engine adds late are taken in.
+const RECHECK: usize = 8;
+
+/// The day a store that grows is continued from: whole blocks of `block` days, at most `days`
+/// (the days it holds), and so that the last `RECHECK` days of the last series it was written
+/// for (`length` days, complete or not) are computed again; at most `new_length`.
+fn grow_from(days: usize, length: usize, new_length: usize, block: usize) -> usize {
+    days.min(length.saturating_sub(RECHECK)).min(new_length) / block * block
+}
+
+/// Whether a data array that `Writer` made grows (`Layout::grow`), from its `zarr.json`: its
+/// shards hold the days a store that grows holds, whatever its length. An array whose length
+/// gives both layouts the same shards counts as growing.
+pub fn grows(array: &Value) -> bool {
+    let size = |v: &Value, a: usize| v[a].as_u64().unwrap_or(0) as usize;
+    let (shape, outer, inner) = (&array["shape"], &array["chunk_grid"]["configuration"]["chunk_shape"], &array["codecs"][0]["configuration"]["chunk_shape"]);
+    let cells: usize = (1..3).map(|a| size(shape, a).div_ceil(size(inner, a).max(1)).max(1)).product();
+    size(inner, 0) > 0 && size(outer, 0) == size(inner, 0) * (SHARD_ENTRIES / cells).clamp(1, GROW_BLOCKS)
+}
 
 /// Every chunk is first compressed at this fast zstd level. Only chunks it shrinks at least
 /// `REDUNDANT` times are compressed again at `Layout::zstd_level`. Real snow cover is that
 /// redundant (the 5th percentile of stored chunks of three basins is above 20 times) and a strong
 /// level costs little there; on noise-like data a strong level costs 20 times the time for a
-/// few percent (measured with bench/layout_study.py). Readers see plain zstd frames.
+/// few percent (measured with bench/layout_study.py and bench/codec_cost.py). Readers see plain
+/// zstd frames.
 const FAST_LEVEL: i32 = 3;
 const REDUNDANT: usize = 8;
 
@@ -434,7 +530,7 @@ pub type Create<'a> =
 const STATUS: &str = "snowmappy_status";
 const DAYS_WRITTEN: &str = "snowmappy_days_written";
 /// Root attributes that differ between two runs of the same job.
-const VOLATILE: [&str; 5] = ["id", "history", "date_created", STATUS, DAYS_WRITTEN];
+const VOLATILE: [&str; 6] = ["id", "history", "date_created", "date_modified", STATUS, DAYS_WRITTEN];
 
 /// Replace a small file in one step: a temporary file, forced to disk, renamed over it. On
 /// Windows the rename fails while a reader has the old file open, so it is tried again.
@@ -456,20 +552,37 @@ fn replace(path: &Path, bytes: &[u8]) -> Res<()> {
     Ok(())
 }
 
-/// Days already stored at `path` by an earlier run of the same job: same data array (shape,
-/// type, layout) and same root attributes apart from the `VOLATILE` ones. A finished store
-/// counts as all its days.
-fn stored_days(path: &Path, var: &str, array: &Value, attrs: &Map<String, Value>) -> Option<usize> {
-    let read = |p: &Path| serde_json::from_str::<Value>(&std::fs::read_to_string(p).ok()?).ok();
+fn without(v: &Value, keys: &[&str]) -> Option<Map<String, Value>> {
+    Some(v.as_object()?.iter().filter(|(k, _)| !keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
+/// A small JSON file, if it is there and readable.
+fn read(p: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+/// What an earlier run of the same job left at `path`: the days it holds (a finished store
+/// counts as all its days), the length of its series and its root attributes. The same job
+/// means the same data array and the same root attributes apart from the `VOLATILE` ones. For a
+/// store that grows it means the same data array but for its shape and attributes, and the same
+/// parameters (but the end date), region and bounds: a list of what decides the values, so that
+/// a later version of SnowMapPy, with other words in the other attributes, goes on with it.
+fn stored(path: &Path, var: &str, array: &Value, attrs: &Map<String, Value>, grow: bool) -> Option<(usize, usize, Value)> {
     // the new metadata goes through text like the stored one, so that numbers compare equal
     let text = |v: &Value| serde_json::from_str::<Value>(&v.to_string()).ok();
-    let stable = |v: &Value| -> Option<Map<String, Value>> {
-        Some(v.as_object()?.iter().filter(|(k, _)| !VOLATILE.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
+    let (root, old, new) = (read(&path.join("zarr.json"))?, read(&path.join(var).join("zarr.json"))?, text(array)?);
+    let (old_attrs, new_attrs) = (&root["attributes"], text(&Value::Object(attrs.clone()))?);
+    let decides = |a: &Value| -> Option<Value> {
+        let config: Value = serde_json::from_str(a["snowmappy_config"].as_str()?).ok()?;
+        Some(json!([without(&config, &["end_date"])?, a["snowmappy_roi_sha256"], a["geospatial_bounds"]]))
     };
-    let root = read(&path.join("zarr.json"))?;
-    let same = read(&path.join(var).join("zarr.json"))? == text(array)?
-        && stable(&root["attributes"])? == stable(&text(&Value::Object(attrs.clone()))?)?;
-    same.then(|| root["attributes"][DAYS_WRITTEN].as_u64().or(array["shape"][0].as_u64()).unwrap_or(0) as usize)
+    let same = if grow {
+        without(&old, &["shape", "attributes"])? == without(&new, &["shape", "attributes"])? && decides(old_attrs)? == decides(&new_attrs)?
+    } else {
+        old == new && without(old_attrs, &VOLATILE)? == without(&new_attrs, &VOLATILE)?
+    };
+    let length = old["shape"][0].as_u64().unwrap_or(0) as usize;
+    same.then(|| (old_attrs[DAYS_WRITTEN].as_u64().map_or(length, |d| d as usize), length, old_attrs.clone()))
 }
 
 impl Writer {
@@ -477,14 +590,18 @@ impl Writer {
     /// days, and return it with 0. An existing Zarr store at the path is replaced; anything else
     /// there is an error, so a wrong path never deletes other data. With `resume`, a store left
     /// by an earlier run of the same job is kept instead, and the number of days it holds is
-    /// returned: the next `write_days` starts there.
-    pub fn create<T: Out>((path, var, yx, (lat, lon), times, layout, (var_attrs, coord_attrs, attrs), resume): Create) -> Res<(Writer, usize)> {
-        let [y_attrs, x_attrs, t_attrs, crs_attrs] = coord_attrs;
+    /// returned: the next `write_days` starts there. On resume, a store that grows is never
+    /// replaced, nor is any store replaced by one that grows (another job's is an error, unless
+    /// it holds no day yet); continued, it takes the new length and its last `RECHECK` days are
+    /// computed again.
+    pub fn create<T: Out>((path, var, yx, (lat, lon), times, layout, (var_attrs, coord_attrs, mut attrs), resume): Create) -> Res<(Writer, usize)> {
+        let [y_attrs, x_attrs, mut t_attrs, crs_attrs] = coord_attrs;
         let shape = [times.len(), lat.len(), lon.len()];
-        let chunk: [usize; 3] = std::array::from_fn(|a| layout.chunk[a].clamp(1, shape[a].max(1)));
+        let most = |a: usize| if layout.grow && a == 0 { usize::MAX } else { shape[a].max(1) };
+        let chunk: [usize; 3] = std::array::from_fn(|a| layout.chunk[a].clamp(1, most(a)));
         // a shard is a whole number of inner chunks; it may overhang the array edge
         let grid: [usize; 3] = std::array::from_fn(|a| shape[a].div_ceil(chunk[a]).max(1));
-        let shard_blocks = (SHARD_ENTRIES / (grid[1] * grid[2])).clamp(1, grid[0]);
+        let shard_blocks = (SHARD_ENTRIES / (grid[1] * grid[2])).clamp(1, if layout.grow { GROW_BLOCKS } else { grid[0] });
         let mut codecs = vec![
             json!({"name": "bytes", "configuration": {"endian": "little"}}),
             json!({"name": "zstd", "configuration": {"level": layout.zstd_level, "checksum": false}}),
@@ -505,20 +622,61 @@ impl Writer {
             }}],
             "attributes": var_attrs, "dimension_names": ["time", yx[0], yx[1]],
         });
-        let stored = if resume { stored_days(path, var, &array, &attrs) } else { None };
-        if stored.is_none() && path.exists() {
+        let found = if resume { stored(path, var, &array, &attrs, layout.grow) } else { None };
+        if found.is_none() && path.exists() {
             if !path.join("zarr.json").is_file() && !path.join(".zgroup").is_file() {
                 return Err(format!("{} exists and is not a Zarr store; not overwriting it", path.display()).into());
             }
+            // a resume never replaces a store that grows, nor is a store replaced by one that
+            // grows; a root with no attributes yet holds no day, and may go
+            let holds = read(&path.join("zarr.json")).is_some_and(|root| root["attributes"].is_object());
+            if resume && holds && (layout.grow || read(&path.join(var).join("zarr.json")).is_some_and(|a| grows(&a))) {
+                return Err(format!("{}: the result does not match this run; nothing was changed", path.display()).into());
+            }
             std::fs::remove_dir_all(path)?;
         }
+        if let Some((_, _, old)) = &found {
+            // the same dataset, continued: its id and creation date stay, its history grows
+            let now = attrs.insert("date_created".into(), old["date_created"].clone());
+            attrs.insert("date_modified".into(), now.unwrap_or_default());
+            attrs.insert("id".into(), old["id"].clone());
+            let history = format!("{}\n{}", old["history"].as_str().unwrap_or_default(), attrs.get("history").and_then(Value::as_str).unwrap_or_default());
+            attrs.insert("history".into(), json!(history));
+        }
+        // whole days when every time is at midnight (always, for MODIS dailies), else seconds
+        t_attrs.insert("calendar".into(), json!("proleptic_gregorian"));
+        let whole_days = times.iter().all(|t| t % time::DAY == 0);
+        t_attrs.insert("units".into(), json!(if whole_days { "days since 1970-01-01" } else { "seconds since 1970-01-01" }));
+        let put_time = |w: &Writer| {
+            if whole_days {
+                w.put("time", &["time"], times.iter().map(|t| (t / time::DAY) as i32).collect(), data_type::int32(), 0i32, t_attrs.clone())
+            } else {
+                w.put("time", &["time"], times.to_vec(), data_type::int64(), 0i64, t_attrs.clone())
+            }
+        };
         let (level, time_last) = (layout.zstd_level, layout.time_last);
         let w = Writer { store: open_store(path)?, root: path.to_path_buf(), var: var.into(), shape, chunk, shard_blocks, level, time_last, attrs };
-        if let Some(days) = stored {
-            // whole blocks only, unless every day is there
-            let days = if days < shape[0] { days / chunk[0] * chunk[0] } else { shape[0] };
-            w.rewind(days)?;
-            return Ok((w, days));
+        match found {
+            Some((days, length, _)) if layout.grow => {
+                if length > shape[0] {
+                    return Err(format!("{} holds {length} days and this run {}: nothing was changed", path.display(), shape[0]).into());
+                }
+                // the root says what is kept before anything is cut, so that a stop at any moment
+                // leaves a store that says what it holds
+                let kept = grow_from(days, length, shape[0], chunk[0]);
+                w.checkpoint(Some(kept))?;
+                w.rewind(kept)?;
+                replace(&path.join(var).join("zarr.json"), serde_json::to_string_pretty(&array)?.as_bytes())?;
+                put_time(&w)?;
+                return Ok((w, kept));
+            }
+            Some((days, _, _)) => {
+                // whole blocks only, unless every day is there
+                let days = if days < shape[0] { days / chunk[0] * chunk[0] } else { shape[0] };
+                w.rewind(days)?;
+                return Ok((w, days));
+            }
+            None => {}
         }
         std::fs::create_dir_all(path.join(var))?;
         // a root from the first moment: a run stopped right here leaves a store, not an unknown folder
@@ -526,16 +684,7 @@ impl Writer {
         std::fs::write(path.join(var).join("zarr.json"), serde_json::to_string_pretty(&array)?)?;
         w.put(yx[0], &[yx[0]], lat.to_vec(), data_type::float64(), f64::NAN, y_attrs)?;
         w.put(yx[1], &[yx[1]], lon.to_vec(), data_type::float64(), f64::NAN, x_attrs)?;
-        // whole days when every time is at midnight (always, for MODIS dailies), else seconds
-        let mut t_attrs = t_attrs;
-        t_attrs.insert("calendar".into(), json!("proleptic_gregorian"));
-        if times.iter().all(|t| t % time::DAY == 0) {
-            t_attrs.insert("units".into(), json!("days since 1970-01-01"));
-            w.put("time", &["time"], times.iter().map(|t| (t / time::DAY) as i32).collect(), data_type::int32(), 0i32, t_attrs)?;
-        } else {
-            t_attrs.insert("units".into(), json!("seconds since 1970-01-01"));
-            w.put("time", &["time"], times.to_vec(), data_type::int64(), 0i64, t_attrs)?;
-        }
+        put_time(&w)?;
         w.put("spatial_ref", &[], vec![0i64], data_type::int64(), 0i64, crs_attrs)?;
         Ok((w, 0))
     }
@@ -737,5 +886,47 @@ impl Writer {
             "consolidated_metadata": {"kind": "inline", "must_understand": false, "metadata": nodes},
         });
         replace(&self.root.join("zarr.json"), serde_json::to_string_pretty(&root)?.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(meta: &str) -> Decode {
+        Decode::of(&serde_json::from_str(meta).unwrap(), "v").unwrap()
+    }
+
+    /// A stored elevation of a real test set, with the scale_factor that xee
+    /// writes; the expected values are what xarray 2025.11 (numpy 2.3.5) decodes.
+    #[test]
+    fn decoding_matches_xarray() {
+        let raw = 215836.94f32 as f64;
+        let filled = decode(r#"{"data_type": "float32", "attributes": {"scale_factor": 0.004633127165279166, "_FillValue": "AAAAAAAA+H8="}}"#);
+        assert_eq!(filled.apply(raw), 1000.0); // float32 arithmetic
+        let plain = decode(r#"{"data_type": "float32", "attributes": {"scale_factor": 0.004633127165279166}}"#);
+        assert_eq!(plain.apply(raw), 999.9999784019116); // float64 arithmetic
+        let offset = decode(r#"{"data_type": "float64", "attributes": {"scale_factor": 2.0, "add_offset": 1.0}}"#);
+        assert_eq!(offset.apply(3.0), 7.0); // scale first
+        let none = decode(r#"{"data_type": "float32", "attributes": {"_FillValue": "AAAAAAAA+H8="}}"#);
+        assert_eq!(none.apply(-0.0).to_bits(), (-0.0f64).to_bits());
+        let refused = |meta: &str| Decode::of(&serde_json::from_str(meta).unwrap(), "v").is_err();
+        assert!(refused(r#"{"data_type": "float32", "attributes": {"scale_factor": 2}}"#)); // decoded in integers
+        // a fill other than NaN (-9999.0), or any missing_value: xarray would mask it
+        assert!(refused(r#"{"data_type": "float32", "attributes": {"_FillValue": "AAAAAICHw8A="}}"#));
+        assert!(refused(r#"{"data_type": "int32", "attributes": {"_FillValue": 0}}"#));
+        assert!(refused(r#"{"data_type": "float64", "attributes": {"missing_value": 0.0}}"#));
+        assert!(refused(r#"{"data_type": "int32", "attributes": {"_Unsigned": "true"}}"#));
+    }
+
+    /// Where an update of a store that grows starts, in blocks of 32 days.
+    #[test]
+    fn growing_recomputes_the_last_days() {
+        assert_eq!(grow_from(100, 100, 133, 32), 64); // complete: from the block holding day 92
+        assert_eq!(grow_from(64, 133, 134, 32), 64); // stopped before its first block: no step back
+        // stopped in its last block after writing day 127 of 133: days 125.. were computed
+        // with the newest images of then, so they are computed again
+        assert_eq!(grow_from(128, 133, 134, 32), 96);
+        assert_eq!(grow_from(5, 5, 6, 32), 0);
     }
 }

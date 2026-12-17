@@ -15,7 +15,8 @@ its own jobs folder. Checked, through the protocol only:
      `inspect_metadata` marks file content as such;
   6. cancel and resume through the tools end in an output that passes both judges;
   7. a job started through the server goes on after the server is closed;
-  8. no answer is larger than the limit.
+  8. no answer is larger than the limit;
+  9. `--help` prints the options, and an unknown option or one without its folder is refused.
 Exit 0 only if everything passes.
 """
 import argparse
@@ -270,6 +271,15 @@ try:
     step("a job goes on after the server is closed", problems or judged(a.long, "outlives"))
 
     step("size of answers", [] if largest <= 100_000 else [f"an answer of {largest} bytes"], f"largest {largest} bytes")
+
+    # --help prints the options and ends; a mistyped option or one without its folder is refused
+    # before the server starts, instead of leaving it on its default folder
+    asked = subprocess.run([*SERVER, "--help"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    problems = [] if asked.returncode == 0 and "--allow-dir FOLDER" in asked.stdout else [f"--help: exit {asked.returncode}, {asked.stdout[:80]!r}"]
+    for wrong in (["--allow-dirs", str(out)], ["--allow-dir"], ["--jobs", str(jobs), "extra"]):
+        said = subprocess.run([*SERVER, *wrong], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        problems += [] if said.returncode != 0 and "unknown option" in said.stderr and not said.stdout else [f"{wrong}: exit {said.returncode}, {said.stderr[:80]!r}"]
+    step("--help, and options it does not know", problems)
 finally:
     try:
         host.close()

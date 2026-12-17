@@ -14,7 +14,7 @@ use snowmappy_core::pipeline::Source;
 use snowmappy_core::{kernels, roi};
 use snowmappy_ee::auth::Tokens;
 use snowmappy_ee::rest::Client;
-use snowmappy_ee::source::{Ask, Earth};
+use snowmappy_ee::source::{Ask, Earth, latest_day};
 
 const SCALE: f64 = 463.312716528 ; // nominal scale in metres
 const DAY_MS: i64 = 86_400_000;
@@ -151,7 +151,11 @@ fn typed(node: &Value) -> Result<(), String> {
 
 fn answer(path: &str, auth: &str, body: &str, latest: i64, [x0, y0, x1, y1]: [f64; 4]) -> (&'static str, Vec<u8>) {
     if auth != "Authorization: Bearer token-abc" || !path.starts_with(&format!("/v1/projects/{PROJECT}/")) {
-        return ("403 Forbidden", format!(r#"{{"error": {{"message": "projects/{PROJECT} may not do this"}}}}"#).into_bytes());
+        // like Google's: the project number first, then the project asked for, from character 295 on
+        let asked = path.strip_prefix("/v1/projects/").and_then(|p| p.split('/').next()).unwrap_or("");
+        let lead = "Earth Engine API has not been used in project 123456789012 before (?project=123456789012).";
+        let message = format!("{lead}{}projects/{asked} may not do this", " ".repeat(286 - lead.len()));
+        return ("403 Forbidden", json!({"error": {"message": message}}).to_string().into_bytes());
     }
     let req: Value = serde_json::from_str(body).unwrap();
     let e = &req["expression"];
@@ -161,6 +165,9 @@ fn answer(path: &str, auth: &str, body: &str, latest: i64, [x0, y0, x1, y1]: [f6
     if path.ends_with("value:compute") {
         let mut found = Vec::new();
         find_all(e, "Element.get", &mut found);
+        if found.first().is_some_and(|f| *f == &e["values"]["0"]["functionInvocationValue"]) {
+            return ("200 OK", json!({"result": latest}).to_string().into_bytes()); // the latest day alone
+        }
         if !found.is_empty() {
             let ring = json!([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]);
             return ("200 OK", json!({"result": [latest, {"type": "Polygon", "coordinates": [ring]}]}).to_string().into_bytes());
@@ -354,6 +361,7 @@ fn check(bounds: [f64; 4], k: f64, end: &str, label: &str) {
     // the end is after the latest image: clamped to its date, which is then left out
     let ask = Ask { shapefile: &shp, start: "2020-01-01", end };
     let earth = Earth::open(&ask, Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).unwrap();
+    assert_eq!(latest_day(&Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).unwrap(), day(2020, 3, 20), "the latest day alone");
     let scale = SCALE * 0.00001;
     let (nx, ny) = (((bounds[2] - bounds[0]) / scale).round_ties_even() as usize, ((bounds[3] - bounds[1]) / scale).round_ties_even() as usize);
     assert_eq!((earth.lon().len(), earth.lat().len()), (nx, ny));
@@ -421,8 +429,18 @@ fn check(bounds: [f64; 4], k: f64, end: &str, label: &str) {
     let wrong = Client::at(&url, "other-project", Box::new(Fixed)).unwrap();
     assert!(Client::at("https://example.com/v1", PROJECT, Box::new(Fixed)).is_err(), "tokens to another host");
     let err = wrong.value(json!({})).unwrap_err().to_string();
-    assert!(err.contains("403") && !err.contains("other-project"), "{err}");
+    assert!(err.contains("403") && !err.contains("othe") && !err.contains("123456"), "{err}");
+    assert!(err.contains("project <project> before (?project=<project>)"), "{err}");
     assert_eq!(refused.redact(&format!("projects/{PROJECT}/x")), "projects/<project>/x");
+    assert_eq!(refused.redact("2020-01-01: 3 images, 1 project"), "2020-01-01: 3 images, 1 project");
+    for (said, shown) in [
+        ("for consumer 'project_number:123456789012'.", "for consumer 'project_number:<project>'."),
+        ("project:123456789 and Project #123456789", "project:<project> and Project #<project>"),
+        ("in project \"123456789012\"", "in project \"<project>\""),
+        ("tile 1234567 of the project area", "tile 1234567 of the project area"),
+    ] {
+        assert_eq!(refused.redact(said), shown);
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -444,7 +462,7 @@ fn a_whole_run_from_the_stand_in_server() {
         *last.lock().unwrap() = Some(p);
         true
     };
-    let layout = snowmappy_core::store::Layout { chunk: [32, 64, 64], zstd_level: 3, time_last: false };
+    let layout = snowmappy_core::store::Layout { chunk: [32, 64, 64], zstd_level: 3, time_last: false, grow: false };
     let opt = Options {
         method: Method::Nearest, spatial: Spatial::ElevationMean, threads: 2, layout, crs: "EPSG:4326", projection: None,
         roi_name: "test", var_name: snowmappy_core::store::VAR, counters_csv: true, resume: false,
@@ -487,7 +505,7 @@ fn a_run_stopped_and_resumed() {
         let earth = Earth::open(&ask, Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).unwrap();
         assert_eq!(earth.window(), 48, "78 days in two windows");
         let progress = |p: Progress| p.written < stop_at;
-        let layout = snowmappy_core::store::Layout { chunk: [32, 64, 64], zstd_level: 3, time_last: false };
+        let layout = snowmappy_core::store::Layout { chunk: [32, 64, 64], zstd_level: 3, time_last: false, grow: false };
         let opt = Options {
             method: Method::Nearest, spatial: Spatial::ElevationMean, threads: 2, layout, crs: "EPSG:4326", projection: None,
             roi_name: "test", var_name: snowmappy_core::store::VAR, counters_csv: true, resume,

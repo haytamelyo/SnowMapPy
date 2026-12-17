@@ -8,7 +8,6 @@ Fetches Terra (MOD10A1) and Aqua (MYD10A1) daily snow products
 for a specified region and time period.
 
 Authors: Haytam Elyoussfi, Hatim Bechri, Mostafa Bousbaa
-Version: 0.0.1
 """
 
 import os
@@ -53,7 +52,6 @@ def _fix_proj_path():
 _fix_proj_path()
 
 import ee
-import numpy as np
 import geemap
 import xarray as xr
 import geopandas as gpd
@@ -137,10 +135,12 @@ def load_modis_cloud_data(project_name, shapefile_path, start_date, end_date, cr
     tuple
         (terra_value, aqua_value, terra_class, aqua_class, dem, roi_gdf)
         Clipped datasets (Dask-backed for lazy loading) and the region of interest GeoDataFrame.
+        The MODIS days are downloaded when their values are read, and again at each read:
+        call ``.load()`` on a dataset (or save it) to read it more than once.
     """
     import gc
     import dask.array as da
-    from ..core.utils import calculate_optimal_chunks, validate_modis_date_range, check_aqua_availability
+    from ..core.utils import validate_modis_date_range, check_aqua_availability
     
     # MEMORY OPTIMIZATION: Load directly in target CRS from GEE
     # GEE handles reprojection on the server side - no local memory needed!
@@ -291,6 +291,21 @@ def load_modis_cloud_data(project_name, shapefile_path, start_date, end_date, cr
         ds_aqua_class = standardize_dims(ds_aqua_class)
     ds_dem = standardize_dims(ds_dem)
     
+    # Make the MODIS data lazy (dask) before the clip: the clip masks the study area with
+    # `where`, which on a plain Earth Engine dataset downloads every day of the period at once.
+    # Dask-backed, each block of days is downloaded when the gap-filling reads it. A block is
+    # whole images (Earth Engine is then asked for the same tiles as by a full read) of the days
+    # the gap-filling reads at a time: at most 64, about 256 MB for the four arrays.
+    from .processor import _window
+    days = _window(ds_terra_value['NDSI_Snow_Cover'], 1 if ds_aqua_value is None else 2)
+    chunk_dict = {'time': days, 'lat': -1, 'lon': -1}
+    
+    ds_terra_value = ds_terra_value.chunk(chunk_dict)
+    ds_terra_class = ds_terra_class.chunk(chunk_dict)
+    if ds_aqua_value is not None:
+        ds_aqua_value = ds_aqua_value.chunk(chunk_dict)
+        ds_aqua_class = ds_aqua_class.chunk(chunk_dict)
+    
     # Set spatial dimensions and CRS (data is already in target_crs from GEE)
     ds_terra_value = ds_terra_value.rio.set_spatial_dims(x_dim="lon", y_dim="lat", inplace=False)
     ds_terra_value = ds_terra_value.rio.write_crs(target_crs)
@@ -322,24 +337,6 @@ def load_modis_cloud_data(project_name, shapefile_path, start_date, end_date, cr
     if ds_aqua_value is not None:
         del ds_aqua_value, ds_aqua_class
     gc.collect()
-    
-    # Apply Dask lazy loading with optimal chunking
-    sample_shape = ds_terra_value_clipped['NDSI_Snow_Cover'].shape
-    
-    # Calculate optimal chunks based on data dimensions
-    if len(sample_shape) == 3:
-        optimal_chunks = calculate_optimal_chunks(sample_shape, dtype=np.float32)
-        chunk_dict = {'lat': optimal_chunks[0], 'lon': optimal_chunks[1], 'time': optimal_chunks[2]}
-    else:
-        optimal_chunks = calculate_optimal_chunks(sample_shape, dtype=np.float32)
-        chunk_dict = {dim: optimal_chunks[i] for i, dim in enumerate(ds_terra_value_clipped.dims)}
-    
-    # Apply chunking to all datasets - this makes them Dask-backed and lazy
-    ds_terra_value_clipped = ds_terra_value_clipped.chunk(chunk_dict)
-    ds_terra_class_clipped = ds_terra_class_clipped.chunk(chunk_dict)
-    if ds_aqua_value_clipped is not None:
-        ds_aqua_value_clipped = ds_aqua_value_clipped.chunk(chunk_dict)
-        ds_aqua_class_clipped = ds_aqua_class_clipped.chunk(chunk_dict)
     
     # DEM may have a singleton time dimension - squeeze it out
     if 'time' in ds_dem_clipped.dims:

@@ -1,16 +1,18 @@
 //! Reading a result back, for the app's map and for agents: what a store holds, one day as a
 //! picture, one pixel as a series, the region day by day; and saving days as a GeoTIFF or a
-//! NetCDF file, the region's series or a pixel as a CSV file. Nothing here defines or changes a stored value: fractional snow cover
+//! NetCDF file, the region's series or a pixel as a CSV file, the fractional snow cover as a
+//! Zarr store of its own. Nothing here defines or changes a stored value: fractional snow cover
 //! and areas are computed from the stored values for display and export, never written back.
 
 use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use snowmappy_core::{Res, time};
+use snowmappy_core::store::{Layout, Writer, grows};
+use snowmappy_core::{Res, meta, time};
 use zarrs::array::{Array, ArraySubset};
 use zarrs::filesystem::FilesystemStore;
 
@@ -22,6 +24,7 @@ const MERCATOR_LIMIT: f64 = 85.051_128;
 
 /// An output store, open for reading. It may still be growing: a run writes it block by block.
 pub struct Store {
+    path: PathBuf,
     data: Array<FilesystemStore>,
     files: Arc<FilesystemStore>,
     /// The root group's metadata: attributes and the metadata of every array.
@@ -102,6 +105,11 @@ impl Snow {
         }
     }
 
+    /// The fraction in percent, as every saved file of fractional snow cover holds it.
+    pub fn percent(&self, stored: f32) -> f32 {
+        (self.fraction(stored) * 100.0) as f32
+    }
+
     /// The reading in words, for the files it is written into.
     pub fn describe(&self) -> String {
         match self.curve {
@@ -112,13 +120,19 @@ impl Snow {
     }
 }
 
-/// The region over the days written so far, for one way of reading snow.
+/// The region over the days written so far, read both ways from one `Snow`: as whole pixels
+/// (`Snow::is_snow`) and as fractional snow cover (`Snow::fraction`).
 pub struct Region {
     /// Per day: the mean of the stored values (none on a day without any), the area of the
-    /// pixels that hold a value, and the area under snow, in km2.
+    /// pixels that hold a value, the area under snow as whole pixels, and as each pixel's snow
+    /// fraction, in km2; the mean snow fraction of the pixels with a value, in percent (none on
+    /// a day without any), and the pixels with a snow fraction above 0.
     pub mean: Vec<Option<f64>>,
     pub valued_km2: Vec<f64>,
     pub snow_km2: Vec<f64>,
+    pub fsc_km2: Vec<f64>,
+    pub mean_fsc: Vec<Option<f64>>,
+    pub fsc_pixels: Vec<u64>,
     /// Per pixel: the days it holds a value, and those of them under snow.
     valued_days: Vec<u32>,
     snow_days: Vec<u32>,
@@ -128,9 +142,21 @@ pub struct Region {
 
 impl Region {
     pub fn series(&self) -> Value {
-        json!({"mean": self.mean, "valued_km2": self.valued_km2, "snow_km2": self.snow_km2, "top": self.top})
+        json!({"mean": self.mean, "valued_km2": self.valued_km2, "snow_km2": self.snow_km2, "fsc_km2": self.fsc_km2, "top": self.top})
     }
 }
+
+/// The columns a region CSV can hold, in the order they are written: the date, what `region`
+/// gives, then the run's pixel counts. Without a choice, the first five.
+pub const REGION_COLUMNS: [&str; 12] = [
+    "date", "mean_ndsi_snow_cover", "area_with_value_km2", "area_under_snow_km2", "share_under_snow_percent", "fsc_area_km2", "mean_fsc_percent",
+    "snow_cover_area_km2", "n_pixels_roi", "n_missing_initial", "n_filled_spatial", "n_filled_temporal",
+];
+/// Area counted for each pixel with snow in `snow_cover_area_km2`: 500 m x 500 m, the nominal
+/// MODIS pixel, whatever the pixel's true area.
+const SNOW_PIXEL_KM2: f64 = 0.25;
+/// Fractional snow cover is saved with this zstd level, as the runs save the NDSI.
+const FSC_ZSTD_LEVEL: i32 = 15;
 /// Most values decoded in one read (about 256 MB as float32).
 const BLOCK: usize = 64_000_000;
 /// Most bytes of values, before compression, in one GeoTIFF: the format places everything
@@ -147,6 +173,12 @@ fn column(files: &Arc<FilesystemStore>, root: &Value, name: &str) -> Res<Vec<f64
         Some("int64") => array.retrieve_array_subset::<Vec<i64>>(&all)?.into_iter().map(|v| v as f64).collect(),
         other => return Err(format!("{name}: unsupported data type {other:?}").into()),
     })
+}
+
+/// Bytes of the files in a folder and in its folders.
+fn bytes(folder: &Path) -> u64 {
+    let size = |e: std::fs::DirEntry| if e.path().is_dir() { bytes(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) };
+    std::fs::read_dir(folder).into_iter().flatten().flatten().map(size).sum()
 }
 
 /// The pixel a position falls in, along one axis of pixel centres `c` that are `step` apart.
@@ -196,7 +228,7 @@ impl Store {
         }
         let written = root["attributes"]["snowmappy_days_written"].as_u64().map_or(days.len(), |d| d as usize).min(days.len());
         let data = Array::open(files.clone(), &format!("/{var}")).map_err(|e| format!("{var}: {e}"))?;
-        Ok(Store { data, files, var: var.clone(), root, lat, lon, step, days, written })
+        Ok(Store { path: path.to_path_buf(), data, files, var: var.clone(), root, lat, lon, step, days, written })
     }
 
     fn node(&self) -> &Value {
@@ -329,7 +361,7 @@ impl Store {
         }
         let mut grid = self.values([t..t + 1, 0..self.lat.len(), 0..self.lon.len()])?;
         if let Some(snow) = snow {
-            grid.iter_mut().for_each(|v| *v = (snow.fraction(*v) * 100.0) as f32);
+            grid.iter_mut().for_each(|v| *v = snow.percent(*v));
         }
         Ok(self.draw(&grid, max_px))
     }
@@ -341,33 +373,45 @@ impl Store {
         self.draw(&region.snow_days.iter().zip(&region.valued_days).map(share).collect::<Vec<_>>(), max_px)
     }
 
-    /// The region day by day (see `Region`). Every value written so far is decoded, at most
-    /// `BLOCK` at a time. Areas are those of the grid's cells on a sphere.
+    /// The region day by day (see `Region`), both readings in one pass. Every value written so
+    /// far is decoded, at most `BLOCK` at a time. Areas are those of the grid's cells on a sphere.
     pub fn region(&self, snow: Snow) -> Res<Region> {
         let (rows, cols, pixels) = (self.lat.len(), self.lon.len(), self.pixels());
         let cell: Vec<f64> = self.lat.iter().map(|lat| self.step[0] * KM_PER_DEGREE * self.step[1] * KM_PER_DEGREE * lat.to_radians().cos()).collect();
-        let mut region = Region { mean: Vec::new(), valued_km2: Vec::new(), snow_km2: Vec::new(), valued_days: vec![0; pixels], snow_days: vec![0; pixels], top: None };
+        let mut region = Region {
+            mean: Vec::new(), valued_km2: Vec::new(), snow_km2: Vec::new(), fsc_km2: Vec::new(), mean_fsc: Vec::new(), fsc_pixels: Vec::new(),
+            valued_days: vec![0; pixels], snow_days: vec![0; pixels], top: None,
+        };
         let mut sums = vec![0f64; pixels];
         let together = (BLOCK / pixels).max(1);
         for start in (0..self.written).step_by(together) {
             let block = self.values([start..(start + together).min(self.written), 0..rows, 0..cols])?;
             // a day's sums run over its pixels in order, whatever the number of threads
-            let days: Vec<(f64, u64, f64, f64)> = block.par_chunks(pixels).map(|day| {
-                let (mut sum, mut values, mut valued, mut under) = (0f64, 0u64, 0f64, 0f64);
+            let days: Vec<(f64, u64, f64, f64, f64, f64, u64)> = block.par_chunks(pixels).map(|day| {
+                let (mut sum, mut values, mut valued, mut under, mut fsc, mut fractions, mut above) = (0f64, 0u64, 0f64, 0f64, 0f64, 0f64, 0u64);
                 for (row, line) in day.chunks(cols).enumerate() {
                     for &v in line.iter().filter(|v| !v.is_nan()) {
+                        let fraction = snow.fraction(v);
                         sum += f64::from(v);
                         values += 1;
                         valued += cell[row];
-                        under += snow.fraction(v) * cell[row];
+                        if snow.is_snow(v) {
+                            under += cell[row];
+                        }
+                        fsc += fraction * cell[row];
+                        fractions += fraction;
+                        above += u64::from(fraction > 0.0);
                     }
                 }
-                (sum, values, valued, under)
+                (sum, values, valued, under, fsc, fractions, above)
             }).collect();
-            for (sum, values, valued, under) in days {
+            for (sum, values, valued, under, fsc, fractions, above) in days {
                 region.mean.push((values > 0).then(|| sum / values as f64));
                 region.valued_km2.push(valued);
                 region.snow_km2.push(under);
+                region.fsc_km2.push(fsc);
+                region.mean_fsc.push((values > 0).then(|| 100.0 * fractions / values as f64));
+                region.fsc_pixels.push(above);
             }
             for day in block.chunks(pixels) {
                 for (i, v) in day.iter().enumerate().filter(|(_, v)| !v.is_nan()) {
@@ -453,9 +497,7 @@ impl Store {
 
     /// What `geotiff` and `netcdf` share: the checks, no half file left behind, the answer.
     fn save(&self, steps: Range<usize>, out: &Path, snow: Option<Snow>, kind: &str, write: fn(&Self, Range<usize>, &Path, Option<Snow>) -> Res<()>) -> Res<Value> {
-        if self.node()["data_type"] == "float64" {
-            return Err(format!("this result is stored as 64-bit numbers and the {kind} written here holds 32-bit ones: it is not saved rather than rounded").into());
-        }
+        self.refuse_float64(kind)?;
         if steps.is_empty() || steps.end > self.written {
             return Err(format!("nothing to save: the result has {} saved days", self.written).into());
         }
@@ -470,13 +512,21 @@ impl Store {
         }))
     }
 
+    /// A file of 32-bit numbers is not made from a store of 64-bit ones: they would be rounded.
+    fn refuse_float64(&self, kind: &str) -> Res<()> {
+        if self.node()["data_type"] == "float64" {
+            return Err(format!("this result is stored as 64-bit numbers and the {kind} written here holds 32-bit ones: it is not saved rather than rounded").into());
+        }
+        Ok(())
+    }
+
     /// Values of days `steps` a block at a time, as snow fraction in percent with `snow`.
     fn blocks(&self, steps: Range<usize>, snow: Option<Snow>, mut each: impl FnMut(Vec<f32>) -> Res<()>) -> Res<()> {
         let together = (BLOCK / self.pixels()).max(1);
         for start in steps.clone().step_by(together) {
             let mut block = self.values([start..(start + together).min(steps.end), 0..self.lat.len(), 0..self.lon.len()])?;
             if let Some(snow) = snow {
-                block.iter_mut().for_each(|v| *v = (snow.fraction(*v) * 100.0) as f32);
+                block.iter_mut().for_each(|v| *v = snow.percent(*v));
             }
             each(block)?;
         }
@@ -565,16 +615,133 @@ impl Store {
         Ok(file.flush()?)
     }
 
-    /// The region day by day (see `region`) as a CSV file: a line per day written so far.
-    pub fn region_csv(&self, region: &Region, out: &Path) -> Res<Value> {
-        let mut text = String::from("date,mean_ndsi_snow_cover,area_with_value_km2,area_under_snow_km2,share_under_snow_percent\n");
-        for (t, mean) in region.mean.iter().enumerate() {
+    /// The region day by day (see `region`) as a CSV file: a line per day written so far, with
+    /// the `columns` asked for (see `REGION_COLUMNS`; none asked, the first five), in that
+    /// order, the date first. An empty value where a day has none. The pixel counts are the
+    /// run's counters: a result that has none refuses them.
+    pub fn region_csv(&self, region: &Region, columns: &[String], out: &Path) -> Res<Value> {
+        if let Some(unknown) = columns.iter().find(|c| !REGION_COLUMNS.contains(&c.as_str())) {
+            return Err(format!("{unknown:?} is not a column; the columns are {}", REGION_COLUMNS.join(", ")).into());
+        }
+        let chosen: Vec<&str> = (REGION_COLUMNS.iter().enumerate())
+            .filter(|&(i, c)| i == 0 || if columns.is_empty() { i < 5 } else { columns.iter().any(|asked| asked == c) })
+            .map(|(_, c)| *c)
+            .collect();
+        if chosen.len() == 1 {
+            return Err("choose a column besides the date".into());
+        }
+        let counters: Vec<(&str, Vec<f64>)> = (chosen.iter().filter(|c| c.starts_with("n_")))
+            .map(|&c| Ok((c, column(&self.files, &self.root, c).map_err(|_| format!("this result holds no {c} (the pixel counts a SnowMapPy run keeps): leave the pixel counts out"))?)))
+            .collect::<Res<_>>()?;
+        let number = |v: Option<f64>| v.map_or(String::new(), |v| v.to_string());
+        let mut text = chosen.join(",") + "\n";
+        for t in 0..region.mean.len() {
             let (valued, under) = (region.valued_km2[t], region.snow_km2[t]);
-            let share = if valued > 0.0 { (100.0 * under / valued).to_string() } else { String::new() };
-            text += &format!("{},{},{valued},{under},{share}\n", self.date(t), mean.map_or(String::new(), |m| m.to_string()));
+            let line: Vec<String> = (chosen.iter())
+                .map(|&c| match c {
+                    "date" => self.date(t),
+                    "mean_ndsi_snow_cover" => number(region.mean[t]),
+                    "area_with_value_km2" => number(Some(valued)),
+                    "area_under_snow_km2" => number(Some(under)),
+                    "share_under_snow_percent" => number((valued > 0.0).then(|| 100.0 * under / valued)),
+                    "fsc_area_km2" => number(Some(region.fsc_km2[t])),
+                    "mean_fsc_percent" => number(region.mean_fsc[t]),
+                    "snow_cover_area_km2" => number(Some(region.fsc_pixels[t] as f64 * SNOW_PIXEL_KM2)),
+                    // the pixels in the region are one number, the other counts one per day
+                    counter => number(counters.iter().find(|(name, _)| *name == counter).and_then(|(name, v)| v.get(if *name == "n_pixels_roi" { 0 } else { t })).copied()),
+                })
+                .collect();
+            text += &(line.join(",") + "\n");
         }
         std::fs::write(out, text)?;
         Ok(json!({"file": out, "days": region.mean.len()}))
+    }
+
+    /// The fractional snow cover (see `Snow`) of the days written so far as a Zarr store of its
+    /// own at `out`: `fractional_snow_cover` in percent as 32-bit floats (the numbers of the
+    /// GeoTIFF and NetCDF files), stored as this result is (dimensions, chunks, growing or not),
+    /// its coordinates copied, its attributes this result's with what was done. At `out` already:
+    /// such a store of this result with the same reading, when the result grows, is continued
+    /// (its last days computed again, as an update of the run does); one with another reading,
+    /// or of a result that does not grow, is replaced; anything else is refused.
+    pub fn fsc_zarr(&self, snow: Snow, out: &Path) -> Res<Value> {
+        self.refuse_float64("Zarr store of fractional snow cover")?;
+        let (n, here, source) = (self.written, out.display(), &self.root["attributes"]);
+        if n == 0 {
+            return Err("nothing to save: the result has no saved day".into());
+        }
+        // never into the result: a folder in it would become part of it
+        let mine = std::fs::canonicalize(&self.path)?;
+        if std::path::absolute(out)?.ancestors().find(|p| p.exists()).map(std::fs::canonicalize).transpose()?.is_some_and(|p| p.starts_with(&mine)) {
+            return Err(format!("{here} is the result itself or inside it: choose another folder").into());
+        }
+        let old = crate::read_json(&out.join("zarr.json"));
+        let ours = old["attributes"]["snowmappy_source_id"].as_str().is_some_and(|id| source["id"].as_str() == Some(id));
+        if out.exists() && !ours {
+            return Err(format!("{here} exists and is not fractional snow cover saved from this result: choose another place for it, or delete it").into());
+        }
+
+        let mut attrs = source.as_object().cloned().unwrap_or_default();
+        for key in ["snowmappy_status", "snowmappy_days_written", "date_modified"] {
+            attrs.remove(key);
+        }
+        let now = time::iso_datetime(time::now());
+        let roi = source["snowmappy_roi_name"].as_str().unwrap_or_default();
+        for (key, value) in [
+            ("id", json!(meta::uuid4())),
+            ("title", json!(format!("SnowMapPy fractional snow cover: {roi}"))),
+            ("summary", json!(format!("Daily fractional snow cover in percent ({}), from the gap-filled NDSI snow cover of the SnowMapPy dataset {}.", snow.describe(), source["id"].as_str().unwrap_or_default()))),
+            ("date_created", json!(now)),
+            ("time_coverage_start", json!(time::iso_datetime(self.days[0] * time::DAY))),
+            ("time_coverage_end", json!(time::iso_datetime(self.days[n - 1] * time::DAY))),
+            ("time_coverage_duration", json!(format!("P{n}D"))),
+            ("snowmappy_source_id", source["id"].clone()),
+            ("snowmappy_fsc_threshold", json!(snow.threshold)),
+            ("snowmappy_fsc_intercept", json!(snow.curve.map(|c| c.intercept))),
+            ("snowmappy_fsc_slope", json!(snow.curve.map(|c| c.slope))),
+            ("snowmappy_fsc_rate", json!(snow.curve.and_then(|c| c.rate))),
+        ] {
+            if !value.is_null() {
+                attrs.insert(key.into(), value);
+            }
+        }
+        // the same reading as the store at `out`, compared as written
+        let reading = |a: &Value| ["snowmappy_fsc_threshold", "snowmappy_fsc_intercept", "snowmappy_fsc_slope", "snowmappy_fsc_rate"].map(|k| a[k].clone());
+        let as_written: Value = serde_json::from_str(&Value::Object(attrs.clone()).to_string())?;
+        let grow = grows(self.node());
+        let continued = grow && ours && reading(&old["attributes"]) == reading(&as_written);
+        // continued, the store's history grows by this line (`Writer::create`)
+        let line = format!("{now} SnowMapPy {}: fractional_snow_cover, {}", meta::VERSION, snow.describe());
+        let history = if continued { line } else { format!("{}\n{line}", source["history"].as_str().unwrap_or_default()) };
+        attrs.insert("history".into(), json!(history));
+
+        let variable = json!({
+            "long_name": "Fractional snow cover from the gap-filled NDSI snow cover", "standard_name": "surface_snow_area_fraction",
+            "units": "percent", "valid_range": [0.0, 100.0], "grid_mapping": "spatial_ref", "coordinates": "spatial_ref",
+            "coverage_content_type": "modelResult", "comment": snow.describe(),
+        });
+        let nodes = &self.root["consolidated_metadata"]["metadata"];
+        let coords = ["lat", "lon", "time", "spatial_ref"].map(|name| nodes[name]["attributes"].as_object().cloned().unwrap_or_default());
+        let node = self.node();
+        let inner = match &node["codecs"][0]["configuration"]["chunk_shape"] {
+            Value::Null => &node["chunk_grid"]["configuration"]["chunk_shape"],
+            sharded => sharded,
+        };
+        let layout = Layout { chunk: [0, 1, 2].map(|a| inner[a].as_u64().unwrap_or(1) as usize), zstd_level: FSC_ZSTD_LEVEL, time_last: false, grow };
+        let times: Vec<i64> = self.days[..n].iter().map(|d| d * time::DAY).collect();
+        let (variable, lat_lon) = (variable.as_object().cloned().unwrap_or_default(), (&self.lat[..], &self.lon[..]));
+        let (writer, kept) = Writer::create::<f32>((out, "fractional_snow_cover", ["lat", "lon"], lat_lon, &times, layout, (variable, coords, attrs), continued))?;
+        // from here a stop leaves a store that says what it holds
+        writer.checkpoint(Some(kept))?;
+        let days = writer.block_days();
+        for t0 in (kept..n).step_by(days) {
+            let mut block = self.values([t0..(t0 + days).min(n), 0..self.lat.len(), 0..self.lon.len()])?;
+            block.iter_mut().for_each(|v| *v = snow.percent(*v));
+            writer.write_days(t0, &block)?;
+        }
+        writer.sync_days(kept, n)?;
+        writer.checkpoint(None)?;
+        Ok(json!({"file": out, "days": n, "first_day": self.date(0), "last_day": self.date(n - 1), "megabytes": (bytes(out) as f64 / 1e4).round() / 100.0}))
     }
 
     /// The file of `geotiff`: the bands, each one compressed strip, then the directory.

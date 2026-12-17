@@ -10,13 +10,14 @@ ENHANCEMENTS:
 - Memory usage tracking with Dask awareness
 
 Authors: Haytam Elyoussfi, Hatim Bechri
-Version: 2.0.0
 """
 
 import gc
 import sys
 from typing import Optional, Callable
 import numpy as np
+
+from .console import _print
 
 
 def get_memory_usage_mb() -> float:
@@ -223,7 +224,7 @@ class MemoryTracker:
         self.peak_gb = max(self.start_memory, self.end_memory)
         
         if self.verbose and self.operation_name and self.end_memory >= 0:
-            print(f"  [Memory] Finished {self.operation_name}: {self.end_memory:.2f} GB (Δ{delta:+.2f} GB)")
+            _print(f"  [Memory] Finished {self.operation_name}: {self.end_memory:.2f} GB (Δ{delta:+.2f} GB)")
         
         return False
 
@@ -266,5 +267,5 @@ def print_memory_summary(config: dict) -> None:
     
     # Check if we have enough memory
     if not check_memory_available(estimates['total_peak_gb']):
-        print("⚠ WARNING: Estimated memory exceeds available RAM!")
+        _print("⚠ WARNING: Estimated memory exceeds available RAM!")
         print("  Consider using a smaller date range or closing other applications.")

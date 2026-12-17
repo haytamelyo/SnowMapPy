@@ -3,10 +3,10 @@
 //! proven with PKCE, and exchanges it for tokens.
 //!
 //! What is kept, and where: the refresh token and the chosen Cloud project, in the system's
-//! credential store (Windows Credential Manager, macOS Keychain, the Secret Service on Linux),
-//! never in a file. Access tokens live in memory for their hour. The scope is
-//! `earthengine.readonly` (plus `openid email` to show who is signed in): enough to read
-//! pixels, not to write or delete anything in the person's Earth Engine assets.
+//! credential store (Windows Credential Manager, macOS Keychain, the kernel keyring on Linux,
+//! which is emptied at a restart), never in a file. Access tokens live in memory for their
+//! hour. The scope is `earthengine.readonly` (plus `openid email` to show who is signed in):
+//! enough to read pixels, not to write or delete anything in the person's Earth Engine assets.
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Mutex;
@@ -161,6 +161,10 @@ pub trait Tokens: Send + Sync {
     fn expire(&self);
 }
 
+/// What a refused refresh says: Google ends a sign-in when it is withdrawn, and after 7 days for
+/// a client still in testing. The stored token stays (a new sign-in replaces it).
+pub const SIGN_IN_ENDED: &str = "the Earth Engine sign-in has ended: sign in again on the Earth Engine account page, then resume the run";
+
 #[derive(Default)]
 pub struct Account(Mutex<Option<(String, Instant)>>);
 
@@ -174,10 +178,8 @@ impl Tokens for Account {
         }
         let (id, secret) = client()?;
         let refresh = stored("refresh")?.ok_or("not signed in to Earth Engine: sign in on the Earth Engine account page")?;
-        // Google ends a sign-in when it is withdrawn, and after 7 days for a client still in testing
-        let answer = post_form(TOKEN, &[("refresh_token", &refresh), ("client_id", &id), ("client_secret", &secret), ("grant_type", "refresh_token")]).map_err(|e| {
-            if e.to_string().contains("invalid_grant") { "the Earth Engine sign-in has ended: sign in again on the Earth Engine account page, then resume the run".into() } else { e }
-        })?;
+        let answer = post_form(TOKEN, &[("refresh_token", &refresh), ("client_id", &id), ("client_secret", &secret), ("grant_type", "refresh_token")])
+            .map_err(|e| if e.to_string().contains("invalid_grant") { SIGN_IN_ENDED.into() } else { e })?;
         let token = answer["access_token"].as_str().ok_or("Google gave no access token")?.to_owned();
         let life = answer["expires_in"].as_u64().unwrap_or(3600).saturating_sub(300);
         *held = Some((token.clone(), Instant::now() + Duration::from_secs(life)));

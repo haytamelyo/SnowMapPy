@@ -51,12 +51,16 @@ pub struct Options<'a> {
     pub counters_csv: bool,
     /// Go on from the last complete block of a store that an earlier run of the same job left
     /// unfinished (same inputs, options and layout); anything else at the output path is replaced.
+    /// With a layout that grows, a finished store goes on to the new end of the series; a
+    /// store of another job is an error then, and so is a store that grows for any resume
+    /// (`store::Writer::create`).
     pub resume: bool,
     /// The state of the output (data, counters, days written) is forced to disk when a block
     /// is finished and this much time has passed since the last time: what a crash can cost
     /// besides the block in work. Zero: after every block.
     pub checkpoint: Duration,
-    /// Called after every burst of work. Returning `false` stops the run; its output can be resumed.
+    /// Called after every burst of work, and every 250 ms while the next input day is on its way
+    /// (a download). Returning `false` stops the run; its output can be resumed.
     pub progress: Option<&'a (dyn Fn(Progress) -> bool + Sync)>,
 }
 
@@ -100,7 +104,7 @@ fn save(writer: &Writer, counts: &[Counts], from: usize, to: usize) -> Res<()> {
 /// Run from cached raw stores (`MOD.zarr`, `MOD_class.zarr`, optional `MYD.zarr` and
 /// `MYD_class.zarr`, `DEM.zarr` in `input`) into `<out_dir>/<name>.zarr`.
 pub fn run_cached<T: Out>(input: &Path, out_dir: &Path, name: &str, opt: &Options) -> Res<Timings> {
-    run::<T>(&Cached::in_dir(input)?, out_dir, name, opt)
+    run::<T>(&Cached::in_dir(input, None)?, out_dir, name, opt)
 }
 
 /// Gap-fill the days of `source` into `<out_dir>/<name>.zarr`.
@@ -156,6 +160,8 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
         if T::fill().is_number() {
             // an integer has no NaN: readers mask the fill value through this attribute
             variable.insert("_FillValue".into(), T::fill());
+            // and the valid range of integer data is written in integers
+            variable.insert("valid_range".into(), serde_json::json!([0, 100]));
         }
         Ok::<_, crate::Error>((variable, meta::coords(opt.crs, opt.projection, lat, lon)?, meta::global(run)))
     };
@@ -172,9 +178,17 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
         }
         writer.checkpoint(Some(0))?;
     } else {
-        for (name, _, field) in COUNTERS {
-            counts.iter_mut().zip(writer.get_i32(name)?).for_each(|(c, v)| *field(c) = v);
+        for (name, long_name, field) in COUNTERS {
+            let mut stored = writer.get_i32(name)?;
+            counts.iter_mut().zip(&stored).for_each(|(c, v)| *field(c) = *v);
+            // a store that grows: its counters take the new length
+            if stored.len() != n_out {
+                stored.resize(n_out, 0);
+                writer.put(name, &["time"], stored, data_type::int32(), 0i32, meta::counter(long_name))?;
+            }
         }
+        // the root's copy of the arrays' metadata, at their new lengths
+        writer.checkpoint(Some(done))?;
     }
 
     let block_days = writer.block_days();
@@ -218,13 +232,32 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
             secs
         });
 
+        // Asks the caller whether to go on, with output days 0..o computed; a stop first saves
+        // what is written since `saved`.
+        let go_on = |o: usize, saved: usize, counts: &[Counts]| -> Res<()> {
+            let written = if o == n_out { o } else { o / block_days * block_days };
+            let now = Progress { ingested: ingested.load(Relaxed), computed: o, written, days_in: n_in, days_out: n_out };
+            if opt.progress.is_none_or(|go_on| go_on(now)) {
+                return Ok(());
+            }
+            if written > saved {
+                save(&writer, counts, saved, written)?;
+            }
+            Err("stopped on request; the output can be resumed".into())
+        };
+
         // Output day o needs merged days o..=o+5 (its own day is o+3). Compute starts with the
         // sixth frame and takes whatever else has arrived, up to one task per thread.
         let mut ring: VecDeque<Vec<f64>> = VecDeque::new();
         let (mut o, mut saved) = (done, (done, Instant::now())); // `saved`: days safe on disk, and since when
         while o < n_out {
             while ring.len() < 6 {
-                ring.push_back(rx.recv().map_err(|_| "ingest stopped")??);
+                // while the next day is on its way (a download), the caller can still stop the run
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(frame) => ring.push_back(frame?),
+                    Err(mpsc::RecvTimeoutError::Timeout) => go_on(o, saved.0, &counts)?,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err("ingest stopped".into()),
+                }
             }
             let limit = (block_days - o % block_days).min(n_out - o).min(threads);
             while ring.len() < 5 + limit {
@@ -257,14 +290,7 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
                 }
                 spent.write += t.elapsed().as_secs_f64();
             }
-            let written = if o == n_out { o } else { o / block_days * block_days };
-            let now = Progress { ingested: ingested.load(Relaxed), computed: o, written, days_in: n_in, days_out: n_out };
-            if opt.progress.is_some_and(|go_on| !go_on(now)) {
-                if written > saved.0 {
-                    save(&writer, &counts, saved.0, written)?;
-                }
-                return Err("stopped on request; the output can be resumed".into());
-            }
+            go_on(o, saved.0, &counts)?;
         }
         drop(rx); // nothing more is needed: lets the ingest end if it still holds frames
         spent.ingest = ingest.join().map_err(|_| "ingest thread panicked")?;

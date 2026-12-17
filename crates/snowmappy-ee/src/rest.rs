@@ -43,10 +43,29 @@ impl Client {
         Ok(Client { base: base.to_owned(), project: project.to_owned(), tokens, gate: Mutex::new((0, START_IN_FLIGHT, 0)), freed: Condvar::new() })
     }
 
-    /// The same text with the project id taken out: every error goes through here before it
-    /// is shown, logged or written to a job folder.
+    /// The same text with the project id taken out, and the project number Google's messages
+    /// sometimes give ("project 123456789012", "?project=123456789012", "projects/123456789012",
+    /// "consumer 'project_number:123456789012'"): every error goes through here before it is
+    /// shown, logged or written to a job folder.
     pub fn redact(&self, text: &str) -> String {
-        if self.project.is_empty() { text.to_owned() } else { text.replace(&self.project, "<project>") }
+        let text = if self.project.is_empty() { text.to_owned() } else { text.replace(&self.project, "<project>") };
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(i) = rest.find(|c: char| c.is_ascii_digit()) {
+            let n = rest[i..].find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len() - i);
+            let mut from = i.saturating_sub(20);
+            while !rest.is_char_boundary(from) {
+                from -= 1;
+            }
+            let before = rest[from..i].to_ascii_lowercase();
+            let before = before.trim_end_matches([' ', '=', ':', '/', '\'', '"', '#']);
+            let named = ["project", "projects", "project_number", "project number"].iter().any(|p| before.ends_with(p));
+            out.push_str(&rest[..i]);
+            out.push_str(if named && n >= 6 { "<project>" } else { &rest[i..i + n] });
+            rest = &rest[i + n..];
+        }
+        out.push_str(rest);
+        out
     }
 
     pub fn value(&self, expression: Value) -> Res<Value> {
@@ -101,7 +120,7 @@ impl Client {
                         continue;
                     }
                     let busy = matches!(code, 429 | 500 | 502 | 503 | 504);
-                    (busy, explain(code, &said))
+                    (busy, explain(code, &self.redact(&said))) // before explain() shortens it
                 }
                 Err(e) => {
                     self.leave(false);
@@ -148,6 +167,15 @@ impl Client {
 
 use std::io::Read as _;
 
+const BUSY: &str = "Earth Engine is busy or this project's quota is used up: wait a few minutes, then resume the run";
+const TROUBLE: &str = "Earth Engine is having trouble right now: resume the run in a few minutes";
+
+/// Whether an error may pass by itself, so that trying again later can work: Earth Engine busy
+/// or in trouble, or no connection.
+pub fn passing(error: &str) -> bool {
+    [BUSY, TROUBLE, "cannot reach"].iter().any(|s| error.contains(s))
+}
+
 /// Earth Engine's refusals, said so that the person knows what to do next.
 fn explain(code: u16, said: &str) -> String {
     let said: String = said.chars().take(300).collect();
@@ -159,9 +187,9 @@ fn explain(code: u16, said: &str) -> String {
     } else if code == 403 {
         "this Google account may not use this Cloud project with Earth Engine: choose one of your own projects on the Earth Engine account page"
     } else if code == 429 {
-        "Earth Engine is busy or this project's quota is used up: wait a few minutes, then resume the run"
+        BUSY
     } else if code >= 500 {
-        "Earth Engine is having trouble right now: resume the run in a few minutes"
+        TROUBLE
     } else {
         return format!("Earth Engine refused a request ({code}: {said})");
     };
@@ -184,5 +212,18 @@ pub mod expr {
     }
     pub fn root(node: Value) -> Value {
         json!({"result": "0", "values": {"0": node}})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A follow run that failed this way is tried again at the next check.
+    #[test]
+    fn passing_failures() {
+        assert!(passing(&explain(429, "quota")) && passing(&explain(503, "unavailable")));
+        assert!(passing("cannot reach Earth Engine (timed out): check the internet connection, then resume the run"));
+        assert!(!passing(&explain(403, "not registered")) && !passing(&explain(400, "bad")));
     }
 }

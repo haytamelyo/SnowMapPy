@@ -1,0 +1,139 @@
+# Builds the wheels and the source distribution of a release, checks that each installs and
+# runs, then publishes them: TestPyPI first, then PyPI. Publishing uses PyPI's trusted
+# publishing, so no token is stored anywhere.
+#
+# A pushed tag vX.Y.Z (equal to the version in crates/snowmappy-py/Cargo.toml) publishes.
+# "Run workflow" (manual) builds and checks everything without publishing.
+#
+# One-time setup, by a maintainer:
+# - pypi.org, project SnowMapPy > Settings > Publishing > add a trusted publisher: owner
+#   haytamelyo, repository SnowMapPy, workflow release.yml, environment pypi.
+# - test.pypi.org, the same with environment testpypi; while SnowMapPy has no upload there yet,
+#   add it as a pending publisher under Your account > Publishing, project name SnowMapPy.
+# - GitHub, Settings > Environments: create "testpypi" and "pypi"; "pypi" can require a reviewer,
+#   so nothing reaches PyPI before someone has looked at the TestPyPI upload.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: Wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, runner: windows-latest, target: x64 }
+          - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64 }
+          - { name: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64 }
+          - { name: macos-x86_64, runner: macos-15-intel, target: x86_64 }
+          - { name: macos-arm64, runner: macos-latest, target: aarch64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      # one abi3 wheel per platform serves every Python from 3.11 on
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          manylinux: '2_28'
+      - name: The wheel installs with its dependencies and runs, on Python 3.11
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then bin=Scripts; else bin=bin; fi
+          python -m venv clean
+          clean/$bin/python -m pip install dist/*.whl
+          clean/$bin/snowmappy --version
+          clean/$bin/python -c "import SnowMapPy; print(SnowMapPy.__version__)"
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            | clean/$bin/snowmappy mcp --allow-dir . | grep -q '"name":"snowmappy"'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      # the same abi3 wheel on the newest Python (without dependencies: their own wheels are theirs to ship)
+      - name: The compiled core loads on Python 3.14
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then bin=Scripts; else bin=bin; fi
+          python -m venv clean314
+          clean314/$bin/python -m pip install --no-deps dist/*.whl
+          clean314/$bin/python -c "import SnowMapPy._core as core; print(core.__version__)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist/*.whl
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: It builds from source and runs (the runner has Rust)
+        run: |
+          python -m venv clean
+          clean/bin/python -m pip install dist/*.tar.gz
+          clean/bin/snowmappy --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  testpypi:
+    name: Publish to TestPyPI
+    needs: [wheels, sdist]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/SnowMapPy/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: The tag is the package version, and all six files are there
+        run: |
+          ls dist
+          test -f "dist/snowmappy-${GITHUB_REF_NAME#v}.tar.gz"
+          test "$(ls dist/*.whl | wc -l)" -eq 5
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true  # a run started again after a failed PyPI step
+
+  pypi:
+    name: Publish to PyPI
+    needs: testpypi
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/SnowMapPy/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1

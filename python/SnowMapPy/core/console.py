@@ -5,9 +5,9 @@ Console Utilities
 Terminal output formatting with colors and warning suppression.
 
 Authors: Haytam Elyoussfi, Hatim Bechri
-Version: 2.0.0
 """
 
+import re
 import sys
 import os
 import warnings
@@ -102,21 +102,18 @@ suppress_warnings()
 class Colors:
     """ANSI color codes for terminal output."""
     
-    # Check if colors are supported
-    _enabled = sys.stdout.isatty() and os.name != 'nt' or \
-               os.environ.get('TERM_PROGRAM') == 'vscode' or \
-               os.environ.get('WT_SESSION') or \
-               'ANSICON' in os.environ
+    # Colors only on a terminal (never in a file or a pipe), and not with NO_COLOR
+    # (no stdout at all under pythonw)
+    _enabled = bool(getattr(sys.stdout, 'isatty', lambda: False)()) and 'NO_COLOR' not in os.environ
     
-    # Try to enable colors on Windows
-    if os.name == 'nt':
+    # On Windows the console must accept the color codes
+    if _enabled and os.name == 'nt':
         try:
             import ctypes
             kernel32 = ctypes.windll.kernel32
-            kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), 7)
-            _enabled = True
+            _enabled = bool(kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), 7))
         except Exception:
-            pass
+            _enabled = False
     
     # Color codes
     RESET = '\033[0m' if _enabled else ''
@@ -183,44 +180,76 @@ def dim(text):
 # FORMATTED OUTPUT
 # =============================================================================
 
+def _print(*args, **kwargs):
+    """Print, replacing the characters the output cannot show (a file or pipe on Windows)."""
+    try:
+        print(*args, **kwargs)
+    except UnicodeEncodeError:
+        enc = getattr(kwargs.get('file') or sys.stdout, 'encoding', None) or 'ascii'
+        sep = kwargs.pop('sep', None)
+        text = (' ' if sep is None else sep).join(str(a) for a in args)
+        print(text.encode(enc, 'replace').decode(enc), **kwargs)
+
+
 def print_header(title, char='=', width=60):
     """Print a formatted header."""
     line = char * width
-    print(f"\n{blue(line)}")
-    print(f"  {bold(white(title))}")
-    print(f"{blue(line)}\n")
+    _print(f"\n{blue(line)}")
+    _print(f"  {bold(white(title))}")
+    _print(f"{blue(line)}\n")
 
 
 def print_section(title, char='-', width=40):
     """Print a section header."""
     line = char * width
-    print(f"\n{blue(title)}")
-    print(f"{dim(line)}")
+    _print(f"\n{blue(title)}")
+    _print(f"{dim(line)}")
 
 
 def print_success(message):
     """Print a success message."""
-    print(f"{green('✓')} {message}")
+    _print(f"{green('✓')} {message}")
 
 
 def print_error(message):
     """Print an error message."""
-    print(f"{red('✗')} {red(message)}")
+    _print(f"{red('✗')} {red(message)}")
+
+
+def _redact(text, project_name=None):
+    """The text with the Cloud project id taken out, and the project number that Google's
+    messages sometimes give ("project 123456789012", "projects/123456789012",
+    "project_number:123456789012"), as the desktop app does before showing an error."""
+    text = str(text)
+    if project_name:
+        text = text.replace(str(project_name), '<project>')
+    return re.sub(r"(?i)\b(projects/|project(?:_number| number)?[ =:'\"#]+)\d{6,}\b", r'\1<project>', text)
 
 
 def print_warning(message):
     """Print a warning message."""
-    print(f"{yellow('⚠')} {yellow(message)}")
+    _print(f"{yellow('⚠')} {yellow(message)}")
 
 
 def print_info(message):
     """Print an info message."""
-    print(f"{cyan('→')} {message}")
+    _print(f"{cyan('→')} {message}")
 
 
 def print_config(label, value):
     """Print a configuration key-value pair."""
-    print(f"  {white(label + ':')} {dim(str(value))}")
+    _print(f"  {white(label + ':')} {dim(str(value))}")
+
+
+_banner_shown = False
+
+
+def _banner_once():
+    """The banner of the package's own runs: printed once per session."""
+    global _banner_shown
+    if not _banner_shown:
+        _banner_shown = True
+        print_banner()
 
 
 def print_banner(title=None):
@@ -234,28 +263,29 @@ def print_banner(title=None):
  |____/|_| |_|\___/ \_/\_/   |_|  |_|\__,_| .__/|_|    \__, |
                                           |_|          |___/ 
 """
-    print()
+    _print()
     # Print ASCII art in cyan color
     for line in ascii_banner.split('\n'):
         if line.strip():  # Only print non-empty lines
-            print(cyan(line))
-    print()
-    print(f"           {dim('v2.0.0')}  {dim('|')}  {dim('MODIS Snow Cover Gap-Filling')}")
-    print(f"           {dim('https://github.com/haytamelyo/SnowMapPy')}")
-    print()
+            _print(cyan(line))
+    _print()
+    from .. import __version__
+    _print(f"           {dim('v' + __version__)}  {dim('|')}  {dim('MODIS Snow Cover Gap-Filling')}")
+    _print(f"           {dim('https://github.com/haytamelyo/SnowMapPy')}")
+    _print()
 
 
 def print_complete(message=None, elapsed_seconds=None):
     """Print completion message."""
-    print()
-    print(green("=" * 60))
+    _print()
+    _print(green("=" * 60))
     if message:
-        print(f"  {bold(green(message))}")
+        _print(f"  {bold(green(message))}")
     else:
-        print(f"  {bold(green('Processing Complete!'))}")
-    print(green("=" * 60))
+        _print(f"  {bold(green('Processing Complete!'))}")
+    _print(green("=" * 60))
     if elapsed_seconds is not None:
         minutes = elapsed_seconds / 60
-        print()
-        print(f"  {white('Total time:')} {green(f'{elapsed_seconds:.1f}s')} ({minutes:.1f} minutes)")
-    print()
+        _print()
+        _print(f"  {white('Total time:')} {green(f'{elapsed_seconds:.1f}s')} ({minutes:.1f} minutes)")
+    _print()

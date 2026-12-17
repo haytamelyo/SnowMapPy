@@ -51,6 +51,7 @@ fn main() -> snowmappy_core::Res<()> {
             chunk: triple(get("--chunk").unwrap_or("32,64,64"))?,
             zstd_level: get("--zstd").map(str::parse).transpose()?.unwrap_or(15),
             time_last: args.iter().any(|a| a == "--time-last"),
+            grow: false,
         },
         crs: fixture["crs"].as_str().unwrap_or("EPSG:4326"),
         projection: None,

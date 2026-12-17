@@ -8,7 +8,6 @@ Uses Zarr format with ZSTD compression for efficient storage and
 fast random access to large snow cover datasets.
 
 Authors: Haytam Elyoussfi, Hatim Bechri
-Version: 2.0.0
 """
 
 import os

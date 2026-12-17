@@ -31,8 +31,8 @@ except ImportError:
 
 from ._core import __version__
 from .core.console import (
-    suppress_warnings, print_banner, print_section, print_config,
-    print_success, print_error, print_info, print_complete, green, red, cyan
+    suppress_warnings, _banner_once, print_section, print_config,
+    print_success, print_error, print_info, green, red, cyan, _redact
 )
 
 # Suppress unnecessary warnings
@@ -124,12 +124,14 @@ def run_interactive():
         print_info("Or use command-line arguments: snowmappy --help")
         return 1
     
-    print_banner()
+    _banner_once()
     print()
     print_info("Welcome to SnowMapPy Interactive Mode!")
     print_info("Press Ctrl+C at any time to cancel.")
+    # questions use unsafe_ask: Ctrl+C raises KeyboardInterrupt (exit code 1) instead of a None answer
     print()
-    
+
+    project_name = None  # taken out of error messages
     try:
         # =====================================================================
         # Google Earth Engine Project
@@ -141,7 +143,7 @@ def run_interactive():
             instruction="(e.g., ee-myproject)",
             style=CUSTOM_STYLE,
             validate=lambda x: len(x) > 0 or "Project name is required"
-        ).ask()
+        ).unsafe_ask()
         
         if project_name is None:
             return 1
@@ -158,7 +160,7 @@ def run_interactive():
             file_filter=lambda x: x.endswith('.shp') or os.path.isdir(x),
             style=CUSTOM_STYLE,
             validate=lambda x: validate_shapefile(x) or "Please select a valid .shp file"
-        ).ask()
+        ).unsafe_ask()
         
         if shapefile_path is None:
             return 1
@@ -178,7 +180,7 @@ def run_interactive():
             default="2020-01-01",
             style=CUSTOM_STYLE,
             validate=lambda x: validate_date(x) or "Invalid date format. Use YYYY-MM-DD"
-        ).ask()
+        ).unsafe_ask()
         
         if start_date is None:
             return 1
@@ -189,7 +191,7 @@ def run_interactive():
             default="2020-12-31",
             style=CUSTOM_STYLE,
             validate=lambda x: validate_date(x) or "Invalid date format. Use YYYY-MM-DD"
-        ).ask()
+        ).unsafe_ask()
         
         if end_date is None:
             return 1
@@ -210,7 +212,7 @@ def run_interactive():
             only_directories=True,
             style=CUSTOM_STYLE,
             default="./"
-        ).ask()
+        ).unsafe_ask()
         
         if output_path is None:
             return 1
@@ -221,7 +223,7 @@ def run_interactive():
             default=default_name,
             style=CUSTOM_STYLE,
             validate=lambda x: len(x) > 0 or "Filename is required"
-        ).ask()
+        ).unsafe_ask()
         
         if output_name is None:
             return 1
@@ -247,7 +249,7 @@ def run_interactive():
             default="nearest",
             style=CUSTOM_STYLE,
             instruction="(use arrow keys)"
-        ).ask()
+        ).unsafe_ask()
         
         if interpolation is None:
             return 1
@@ -267,7 +269,7 @@ def run_interactive():
             default="elevation_mean",
             style=CUSTOM_STYLE,
             instruction="(use arrow keys)"
-        ).ask()
+        ).unsafe_ask()
         
         if spatial_correction is None:
             return 1
@@ -280,7 +282,7 @@ def run_interactive():
             "Show advanced options?",
             default=False,
             style=CUSTOM_STYLE
-        ).ask()
+        ).unsafe_ask()
         
         save_original = False
         save_counters = False
@@ -294,26 +296,26 @@ def run_interactive():
                 "Save original Terra/Aqua data?",
                 default=False,
                 style=CUSTOM_STYLE
-            ).ask()
+            ).unsafe_ask()
             
             save_counters = questionary.confirm(
                 "Save pixel counters to CSV?",
                 default=False,
                 style=CUSTOM_STYLE
-            ).ask()
+            ).unsafe_ask()
             
             change_crs = questionary.confirm(
                 "Change coordinate reference system?",
                 default=False,
                 style=CUSTOM_STYLE
-            ).ask()
+            ).unsafe_ask()
             
             if change_crs:
                 crs = questionary.text(
                     "Enter CRS:",
                     default="EPSG:4326",
                     style=CUSTOM_STYLE
-                ).ask()
+                ).unsafe_ask()
         
         # =====================================================================
         # Confirmation
@@ -333,7 +335,7 @@ def run_interactive():
             "Proceed with processing?",
             default=True,
             style=CUSTOM_STYLE
-        ).ask()
+        ).unsafe_ask()
         
         if not confirm:
             print_info("Processing cancelled.")
@@ -374,8 +376,7 @@ def run_interactive():
         
         elapsed = time.time() - start_time
         
-        print()
-        print_complete(f"Processing completed in {elapsed:.1f} seconds!")
+        print_success(f"Finished in {elapsed:.1f} s")
         print_success(f"Output saved to: {output_path}/{output_name}.zarr")
         
         return 0
@@ -386,7 +387,7 @@ def run_interactive():
         return 1
     except Exception as e:
         print()
-        print_error(f"Error: {e}")
+        print_error(f"Error: {_redact(e, project_name)}")
         return 1
 
 
@@ -475,8 +476,6 @@ For an AI assistant (MCP server on stdin and stdout; it may use the folders give
         'none': 'none'
     }
     
-    print_banner()
-    
     try:
         from .cloud.processor import process_modis_ndsi_cloud
         
@@ -496,11 +495,14 @@ For an AI assistant (MCP server on stdin and stdout; it may use the folders give
             save_pixel_counters=args.save_counters
         )
         
-        print_complete("Processing completed successfully!")
         return 0
         
+    except KeyboardInterrupt:
+        print()
+        print_info("Processing cancelled by user.")
+        return 1
     except Exception as e:
-        print_error(f"Processing failed: {e}")
+        print_error(f"Processing failed: {_redact(e, args.project)}")
         return 1
 
 

@@ -5,7 +5,6 @@ Utility Functions
 Helper functions for file handling and date manipulation.
 
 Authors: Haytam Elyoussfi, Hatim Bechri
-Version: 2.0.0
 """
 
 import os
@@ -219,7 +218,7 @@ def _get_latest_modis_date(project_name: str) -> Optional[str]:
         # Initialize if not already done
         try:
             ee.Initialize(project=project_name, opt_url='https://earthengine-highvolume.googleapis.com')
-        except:
+        except Exception:
             pass
         
         # Query Terra collection for latest image

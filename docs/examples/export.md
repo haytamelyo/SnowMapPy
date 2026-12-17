@@ -6,7 +6,28 @@ Export SnowMapPy results to various formats for use in GIS software and other ap
 
 ## Overview
 
-SnowMapPy outputs data in Zarr format by default. This guide shows how to export to other common formats.
+SnowMapPy saves its result as a Zarr store (`<file_name>.zarr` in `output_path`). The examples below open
+that store with xarray and write other formats with rioxarray and xarray, both installed with SnowMapPy.
+
+What matters for exporting:
+
+- `NDSI_Snow_Cover` is stored with dimensions `(time, lat, lon)` (`(time, y, x)` for a projected `crs`),
+  `lat` running from north to south.
+- The store carries a CF grid mapping, `spatial_ref`, with the coordinate system and the pixel grid, so
+  rioxarray knows the CRS without being told: after `import rioxarray`, `ds.rio.crs` returns it.
+- The values are float16 by default, with NaN for missing pixels. NetCDF has no float16 type and
+  float32 is the usual floating-point type of GeoTIFF files, so the examples convert to float32. Every
+  float16 value is exactly representable in float32: the numbers do not change.
+- A store saved with `output_dtype="uint8"` reads back as float32 with NaN for missing pixels (xarray
+  applies its `_FillValue` of 255), so the same code works for it.
+
+```python
+import xarray as xr
+import rioxarray  # adds the .rio accessor
+
+ds = xr.open_zarr('./output/study_area_NDSI.zarr')
+print(ds.rio.crs)  # the crs of the run, EPSG:4326 by default
+```
 
 ---
 
@@ -17,87 +38,46 @@ SnowMapPy outputs data in Zarr format by default. This guide shows how to export
 Export one day as a GeoTIFF:
 
 ```python
-import xarray as xr
-import rasterio
-from rasterio.transform import from_bounds
 import numpy as np
+import xarray as xr
+import rioxarray  # adds the .rio accessor
 
 # Load data
-ds = xr.open_zarr('./output/snow_cover.zarr')
+ds = xr.open_zarr('./output/study_area_NDSI.zarr')
 
 # Select a specific date
 date = '2020-02-15'
-data = ds['NDSI'].sel(time=date, method='nearest').values
+day = ds['NDSI_Snow_Cover'].sel(time=date).astype('float32')
 
-# Handle NaN values
-data = np.nan_to_num(data, nan=-9999)
+# Missing pixels stay NaN, and NaN is declared as the "no data" value
+day = day.rio.write_nodata(np.nan, encoded=False)
 
-# Create geotransform
-transform = from_bounds(
-    float(ds.x.min()), float(ds.y.min()),
-    float(ds.x.max()), float(ds.y.max()),
-    data.shape[1], data.shape[0]
-)
-
-# Write GeoTIFF
-with rasterio.open(
-    f'snow_cover_{date}.tif',
-    'w',
-    driver='GTiff',
-    height=data.shape[0],
-    width=data.shape[1],
-    count=1,
-    dtype='float32',
-    crs='EPSG:4326',
-    transform=transform,
-    nodata=-9999,
-    compress='lzw'
-) as dst:
-    dst.write(data.astype('float32'), 1)
-    dst.update_tags(date=date, source='SnowMapPy')
+# Write GeoTIFF (CRS and pixel grid come from the store)
+day.rio.to_raster(f'snow_cover_{date}.tif', compress='deflate')
 
 print(f"Saved: snow_cover_{date}.tif")
 ```
 
 ### Multi-Band Stack
 
-Export all time steps as a multi-band GeoTIFF:
+Export a period as one multi-band GeoTIFF, one band per day, each band named by its date:
 
 ```python
-import xarray as xr
-import rasterio
-from rasterio.transform import from_bounds
 import numpy as np
+import xarray as xr
+import rioxarray  # adds the .rio accessor
 
-ds = xr.open_zarr('./output/snow_cover.zarr')
-data = ds['NDSI'].values  # (time, y, x)
-data = np.nan_to_num(data, nan=-9999)
+ds = xr.open_zarr('./output/study_area_NDSI.zarr')
 
-transform = from_bounds(
-    float(ds.x.min()), float(ds.y.min()),
-    float(ds.x.max()), float(ds.y.max()),
-    data.shape[2], data.shape[1]
-)
+# (time, lat, lon): time becomes the band dimension
+stack = ds['NDSI_Snow_Cover'].sel(time=slice('2020-01-01', '2020-03-31')).astype('float32')
+stack = stack.rio.write_nodata(np.nan, encoded=False)
 
-with rasterio.open(
-    'snow_cover_stack.tif',
-    'w',
-    driver='GTiff',
-    height=data.shape[1],
-    width=data.shape[2],
-    count=data.shape[0],
-    dtype='float32',
-    crs='EPSG:4326',
-    transform=transform,
-    nodata=-9999,
-    compress='lzw'
-) as dst:
-    for i in range(data.shape[0]):
-        dst.write(data[i].astype('float32'), i + 1)
-        # Add date as band description
-        dst.set_band_description(i + 1, str(ds.time.values[i])[:10])
+# Band descriptions: one date per band
+stack = stack.assign_attrs(long_name=tuple(stack.time.dt.strftime('%Y-%m-%d').values))
 
-print(f"Saved: snow_cover_stack.tif ({data.shape[0]} bands)")
+stack.rio.to_raster('snow_cover_stack.tif', compress='deflate')
+print(f"Saved: snow_cover_stack.tif ({stack.sizes['time']} bands)")
 ```
 
 ### Batch Export
@@ -105,46 +85,27 @@ print(f"Saved: snow_cover_stack.tif ({data.shape[0]} bands)")
 Export each day as a separate GeoTIFF:
 
 ```python
-import xarray as xr
-import rasterio
-from rasterio.transform import from_bounds
 from pathlib import Path
-import numpy as np
-from tqdm import tqdm
 
-ds = xr.open_zarr('./output/snow_cover.zarr')
+import numpy as np
+import xarray as xr
+import rioxarray  # adds the .rio accessor
+
+ds = xr.open_zarr('./output/study_area_NDSI.zarr')
 output_dir = Path('./geotiffs')
 output_dir.mkdir(exist_ok=True)
 
-transform = from_bounds(
-    float(ds.x.min()), float(ds.y.min()),
-    float(ds.x.max()), float(ds.y.max()),
-    ds.dims['x'], ds.dims['y']
-)
+snow = ds['NDSI_Snow_Cover']
 
-for i, time in enumerate(tqdm(ds.time.values, desc="Exporting")):
-    date_str = str(time)[:10]
-    data = ds['NDSI'].isel(time=i).values
-    data = np.nan_to_num(data, nan=-9999)
-    
-    output_path = output_dir / f'snow_{date_str}.tif'
-    
-    with rasterio.open(
-        output_path,
-        'w',
-        driver='GTiff',
-        height=data.shape[0],
-        width=data.shape[1],
-        count=1,
-        dtype='float32',
-        crs='EPSG:4326',
-        transform=transform,
-        nodata=-9999,
-        compress='lzw'
-    ) as dst:
-        dst.write(data.astype('float32'), 1)
+# The store keeps days in blocks of 32: reading one month at a time
+# decompresses each block once or twice instead of once per day.
+for _, month in snow.resample(time='MS'):
+    month = month.astype('float32').load()
+    for date in month.time.dt.strftime('%Y-%m-%d').values:
+        day = month.sel(time=date).rio.write_nodata(np.nan, encoded=False)
+        day.rio.to_raster(output_dir / f'snow_{date}.tif', compress='deflate')
 
-print(f"Exported {len(ds.time)} GeoTIFFs to {output_dir}/")
+print(f"Exported {snow.sizes['time']} GeoTIFFs to {output_dir}/")
 ```
 
 ---
@@ -153,27 +114,31 @@ print(f"Exported {len(ds.time)} GeoTIFFs to {output_dir}/")
 
 ### Full Dataset
 
+The store already carries CF-1.13 and ACDD-1.3 metadata; the NetCDF file keeps it, along with the pixel
+counters and the `spatial_ref` grid mapping.
+
 ```python
 import xarray as xr
 
-ds = xr.open_zarr('./output/snow_cover.zarr')
+ds = xr.open_zarr('./output/study_area_NDSI.zarr')
 
-# Add attributes
-ds.attrs['title'] = 'MODIS NDSI Snow Cover'
-ds.attrs['source'] = 'SnowMapPy'
-ds.attrs['Conventions'] = 'CF-1.8'
+# NetCDF has no float16 type and no boolean attributes
+ds['NDSI_Snow_Cover'] = ds['NDSI_Snow_Cover'].astype('float32')
+ds.attrs = {k: int(v) if isinstance(v, bool) else v for k, v in ds.attrs.items()}
 
-# Save as NetCDF4
+# xarray writes NetCDF4 if the netCDF4 or h5netcdf library is installed,
+# otherwise NetCDF3 with scipy (installed with SnowMapPy)
+ds.to_netcdf('snow_cover.nc')
+```
+
+For a compressed NetCDF4 file, install the netCDF4 library (`pip install netCDF4`) and pass an encoding:
+
+```python
+# ds as prepared above (float32 data, no boolean attributes)
 ds.to_netcdf(
     'snow_cover.nc',
     engine='netcdf4',
-    encoding={
-        'NDSI': {
-            'dtype': 'float32',
-            'zlib': True,
-            'complevel': 4
-        }
-    }
+    encoding={'NDSI_Snow_Cover': {'zlib': True, 'complevel': 4}}
 )
 ```
 
@@ -182,18 +147,19 @@ ds.to_netcdf(
 ```python
 import xarray as xr
 
-ds = xr.open_zarr('./output/snow_cover.zarr')
+ds = xr.open_zarr('./output/study_area_NDSI.zarr')
+snow = ds['NDSI_Snow_Cover'].astype('float32')
 
 # Temporal subset
-winter = ds.sel(time=slice('2020-12-01', '2021-02-28'))
+winter = snow.sel(time=slice('2020-12-01', '2021-02-28'))
 winter.to_netcdf('winter_2020_2021.nc')
 
-# Spatial subset
-subset = ds.sel(x=slice(-8.0, -6.0), y=slice(34.0, 32.0))
+# Spatial subset (lat runs from north to south: slice from the larger value)
+subset = snow.sel(lon=slice(8.0, 9.0), lat=slice(47.0, 46.0))
 subset.to_netcdf('subset_region.nc')
 
-# Monthly mean
-monthly = ds.resample(time='1M').mean()
+# Monthly mean (float32 avoids float16 overflow in the sums)
+monthly = snow.resample(time='MS').mean()
 monthly.to_netcdf('monthly_mean.nc')
 ```
 
@@ -204,73 +170,68 @@ monthly.to_netcdf('monthly_mean.nc')
 ### Point Time Series
 
 ```python
-import xarray as xr
 import pandas as pd
+import xarray as xr
 
-ds = xr.open_zarr('./output/snow_cover.zarr')
+ds = xr.open_zarr('./output/study_area_NDSI.zarr')
+snow = ds['NDSI_Snow_Cover'].astype('float32')
 
-# Define analysis points
+# Define analysis points (latitude, longitude)
 points = {
     'station_A': (46.8, 8.2),
     'station_B': (47.0, 9.5),
     'station_C': (45.9, 7.8)
 }
 
-# Extract time series
-records = []
-for name, (lat, lon) in points.items():
-    ts = ds['NDSI'].sel(y=lat, x=lon, method='nearest')
-    for i, time in enumerate(ds.time.values):
-        records.append({
-            'station': name,
-            'date': str(time)[:10],
-            'latitude': lat,
-            'longitude': lon,
-            'ndsi': float(ts.isel(time=i).values)
-        })
+# One column per station, one row per day
+df = pd.DataFrame({
+    name: snow.sel(lat=lat, lon=lon, method='nearest').to_series()
+    for name, (lat, lon) in points.items()
+}).rename_axis('date')
 
-df = pd.DataFrame(records)
-df.to_csv('point_timeseries.csv', index=False)
-print(f"Saved: point_timeseries.csv ({len(df)} records)")
+df.to_csv('point_timeseries.csv')
+print(f"Saved: point_timeseries.csv ({len(df)} days)")
 ```
 
 ### Regional Statistics
 
+Daily statistics over the study area, with the pixel counters stored next to the data:
+
 ```python
-import xarray as xr
 import pandas as pd
-import numpy as np
+import xarray as xr
 
-ds = xr.open_zarr('./output/snow_cover.zarr')
+ds = xr.open_zarr('./output/study_area_NDSI.zarr')
+snow = ds['NDSI_Snow_Cover'].astype('float32')
+space = ['lat', 'lon']
 
-# Calculate daily regional statistics
-stats = []
-for i, time in enumerate(ds.time.values):
-    day_data = ds['NDSI'].isel(time=i)
-    
-    stats.append({
-        'date': str(time)[:10],
-        'mean': float(day_data.mean()),
-        'std': float(day_data.std()),
-        'min': float(day_data.min()),
-        'max': float(day_data.max()),
-        'snow_fraction': float((day_data > 50).sum() / day_data.count())
-    })
+df = pd.DataFrame({
+    'mean': snow.mean(space).to_series(),
+    'std': snow.std(space).to_series(),
+    'min': snow.min(space).to_series(),
+    'max': snow.max(space).to_series(),
+    # share of the pixels with data whose NDSI snow cover is above 50
+    'share_above_50': ((snow > 50).sum(space) / snow.count(space)).to_series(),
+})
 
-df = pd.DataFrame(stats)
-df.to_csv('daily_statistics.csv', index=False)
+# Pixel counters of each day (also written as <name>_pixel_counters.csv with save_pixel_counters=True)
+counters = ds[['n_missing_initial', 'n_filled_spatial', 'n_filled_temporal']].drop_vars('spatial_ref').to_dataframe()
+
+df.join(counters).rename_axis('date').to_csv('daily_statistics.csv')
 ```
 
 ---
 
 ## Export for QGIS
 
+QGIS opens the GeoTIFFs above directly; the multi-band stack shows one band per day, named by its date.
+
 ### Virtual Raster (VRT)
 
-Create a VRT for time series in QGIS:
+Create a VRT from the daily GeoTIFFs of the batch export. `gdalbuildvrt` is one of the GDAL command-line
+tools, which come with QGIS or with the `gdal` package of conda-forge (not with rasterio):
 
 ```python
-import xarray as xr
 from pathlib import Path
 import subprocess
 
@@ -280,10 +241,7 @@ import subprocess
 # Then create VRT
 geotiffs = sorted(Path('./geotiffs').glob('snow_*.tif'))
 file_list = Path('./geotiffs/files.txt')
-
-with open(file_list, 'w') as f:
-    for tif in geotiffs:
-        f.write(f"{tif}\n")
+file_list.write_text("".join(f"{tif}\n" for tif in geotiffs))
 
 # Create VRT using GDAL
 subprocess.run([
@@ -291,7 +249,7 @@ subprocess.run([
     '-separate',
     '-input_file_list', str(file_list),
     './snow_timeseries.vrt'
-])
+], check=True)
 
 print("Created: snow_timeseries.vrt")
 ```
@@ -299,31 +257,15 @@ print("Created: snow_timeseries.vrt")
 ### GeoPackage
 
 ```python
+import numpy as np
 import xarray as xr
-import rasterio
-from rasterio.transform import from_bounds
+import rioxarray  # adds the .rio accessor
 
-ds = xr.open_zarr('./output/snow_cover.zarr')
-data = ds['NDSI'].isel(time=0).values
+ds = xr.open_zarr('./output/study_area_NDSI.zarr')
+day = ds['NDSI_Snow_Cover'].sel(time='2020-02-15').astype('float32')
+day = day.rio.write_nodata(np.nan, encoded=False)
 
-transform = from_bounds(
-    float(ds.x.min()), float(ds.y.min()),
-    float(ds.x.max()), float(ds.y.max()),
-    data.shape[1], data.shape[0]
-)
-
-with rasterio.open(
-    'snow_cover.gpkg',
-    'w',
-    driver='GPKG',
-    height=data.shape[0],
-    width=data.shape[1],
-    count=1,
-    dtype='float32',
-    crs='EPSG:4326',
-    transform=transform
-) as dst:
-    dst.write(data.astype('float32'), 1)
+day.rio.to_raster('snow_cover.gpkg', driver='GPKG')
 ```
 
 ---
@@ -332,8 +274,8 @@ with rasterio.open(
 
 | Format | Use Case | Pros | Cons |
 |--------|----------|------|------|
-| **Zarr** | Cloud storage, large data | Fast, chunked, lazy loading | Limited GIS support |
-| **GeoTIFF** | GIS software | Universal support | One file per time step |
-| **NetCDF** | Scientific analysis | CF conventions, metadata | Larger files |
+| **Zarr** | SnowMapPy output, large data | Chunked, lazy loading, few files per store, counters and metadata included | Limited GIS support |
+| **GeoTIFF** | GIS software | Universal support | One file per day, or one band per day |
+| **NetCDF** | Scientific analysis | CF metadata kept, single file | float16 must become float32 |
 | **CSV** | Spreadsheets, simple analysis | Human readable | No spatial info |
 | **GeoPackage** | QGIS native | Single file | Less common |

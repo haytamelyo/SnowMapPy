@@ -146,6 +146,23 @@ fn packed(id: &str) -> Value {
     call("Image.toUint16", &[("value", call("Image.add", &[("image1", fill(select(image, &[BANDS[0]]), SNOW_NONE)), ("image2", flag)]))])
 }
 
+/// `system:time_start` of the newest Terra image, in milliseconds. Not filtered by date: on an
+/// empty collection `Element.get` fails instead of giving nothing.
+fn latest() -> Value {
+    let newest = call("Collection.limit", &[("collection", call("ImageCollection.load", &[("id", c(json!(TERRA)))])), ("key", c(json!("system:time_start"))), ("ascending", c(json!(false)))]);
+    call("Element.get", &[("object", call("Collection.first", &[("collection", newest)])), ("property", c(json!("system:time_start")))])
+}
+
+fn day_of(ms: &Value) -> Res<i64> {
+    Ok(ms.as_i64().ok_or("Earth Engine gave no latest MODIS date")?.div_euclid(DAY * 1000))
+}
+
+/// The day of the newest Terra image in Earth Engine (days since 1970-01-01), in one small
+/// request. A run ends before it, as in the reference: its last output day is 3 days earlier.
+pub fn latest_day(client: &Client) -> Res<i64> {
+    day_of(&client.value(root(latest()))?)
+}
+
 impl Earth {
     pub fn open(ask: &Ask, client: Client) -> Res<Earth> {
         let client = Arc::new(client);
@@ -167,10 +184,8 @@ impl Earth {
             })
             .collect();
         let geometry = call("Collection.geometry", &[("collection", call("Collection", &[("features", list(features))]))]);
-        let latest = call("Collection.limit", &[("collection", call("ImageCollection.load", &[("id", c(json!(TERRA)))])), ("key", c(json!("system:time_start"))), ("ascending", c(json!(false)))]);
-        let latest = call("Element.get", &[("object", call("Collection.first", &[("collection", latest)])), ("property", c(json!("system:time_start")))]);
         let bounds = call("Geometry.bounds", &[("geometry", geometry), ("maxError", call("ErrorMargin", &[("value", c(json!(1)))]))]);
-        let latest_and_bounds = root(list(vec![latest, bounds]));
+        let latest_and_bounds = root(list(vec![latest(), bounds]));
 
         // 2. the images of the dates and the scale, asked at the same time as step 1: the end is
         // clamped once the latest date is known, and the images from that day on are dropped then
@@ -194,7 +209,7 @@ impl Earth {
             (first.join().unwrap(), second)
         });
         let first = first?;
-        let latest_day = first[0].as_i64().ok_or("Earth Engine gave no latest MODIS date")?.div_euclid(DAY * 1000);
+        let latest_day = day_of(&first[0])?;
         // the reference clamps the end to the latest image's date, which filterDate then excludes
         end = end.min(latest_day);
         if start > end {

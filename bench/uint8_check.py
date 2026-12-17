@@ -6,7 +6,8 @@ For each fixture (whole-number inputs) x 3 spatial corrections, with `nearest`:
   - opened with plain xarray, the uint8 store must give the golden's values: NaN in the same
     places (255 on disk, masked through `_FillValue`), every other value equal;
   - the counters CSV must be the golden's, byte for byte, and the metadata judge must pass;
-  - the stored type must be uint8, and the size is printed next to the float16 output's.
+  - the stored type must be uint8, with `valid_range` in integers, and the size is printed next
+    to the float16 output's.
 It must refuse to run with `linear` or `cubic`, and on the `--lossy` fixture, whose values are
 not whole numbers (nothing may be rounded silently). Exit 0 only if everything passes.
 """
@@ -56,6 +57,8 @@ for name in a.fixtures:
             stored = zarr.open_group(str(tmp / tag / "out.zarr"), mode="r")[VAR]
             if stored.dtype != np.uint8:
                 problems.append(f"{tag}: stored as {stored.dtype}")
+            if [type(v) for v in stored.attrs["valid_range"]] != [int, int]:
+                problems.append(f"{tag}: valid_range {stored.attrs['valid_range']} is not in integers")
             got = xr.open_zarr(tmp / tag / "out.zarr")[VAR]
             want = xr.open_zarr(golden / "out.zarr")[VAR].transpose(*got.dims)
             got, want = got.values, want.values.astype(np.float64)

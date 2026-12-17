@@ -12,7 +12,8 @@ values are identical, bit for bit, to those of the published version.
 
 Memory:
     - Each input day is read, masked and merged once, as it arrives
-    - Memory holds a few days around the current one, never the whole time series
+    - Memory holds one batch of input days (at most 64) and a few merged days around the
+      current one, never the whole time series
     - The output is written block by block while the computation runs
 
 Key Features:

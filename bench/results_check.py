@@ -109,10 +109,11 @@ def check(store: Path, label: str) -> None:
         want = np.array([day[day_has].mean() if day_has.any() else np.nan for day, day_has in zip(values, has)])
         equal += (np.allclose(mean, want, rtol=1e-12, atol=0, equal_nan=True)
                   and np.allclose(got["valued_km2"], (has * cell).sum(axis=(1, 2)), rtol=1e-9, atol=0)
-                  and np.allclose(got["snow_km2"], (fraction(snow) * cell).sum(axis=(1, 2)), rtol=1e-9, atol=1e-9)
+                  and np.allclose(got["snow_km2"], (fraction({"threshold": snow["threshold"]}) * cell).sum(axis=(1, 2)), rtol=1e-9, atol=1e-9)
+                  and np.allclose(got["fsc_km2"], (fraction(snow) * cell).sum(axis=(1, 2)), rtol=1e-9, atol=1e-9)
                   and got["top"] == [float(lon[best % len(lon)]), float(lat[best // len(lon)])])
     refused = call("region", str(store), json.dumps({"threshold": 2}), ok=False)
-    step(f"{label} region series", equal == 3 and "threshold" in refused, f"{len(mean)} days: mean, area with a value, snow area as whole pixels, from a line and from an exponential, the pixel of the highest mean")
+    step(f"{label} region series", equal == 3 and "threshold" in refused, f"{len(mean)} days: mean, area with a value, snow area as whole pixels, FSC area for whole pixels, a line and an exponential, the pixel of the highest mean")
 
     palette = [tuple(int(h[i:i + 2], 16) for i in (1, 3, 5)) for h in info["scale"]]
     wrong, seen = 0, 0

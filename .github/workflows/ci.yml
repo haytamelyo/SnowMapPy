@@ -1,6 +1,6 @@
-# Build the core, the Python package and the job runner on the three desktop systems, and
-# hold the new code to the reference (haytamelyo/SnowMapPy @ 5e13e83): values bit for bit,
-# metadata as bench/check_metadata.py requires.
+# Build the core, the Python package, the job runner and the MCP server on Windows, Linux and
+# macOS, and hold them to SnowMapPy 0.0.1 (haytamelyo/SnowMapPy @ 5e13e83): output values bit
+# for bit, metadata as bench/check_metadata.py requires. Wheels for release are built by release.yml.
 
 name: CI
 
@@ -86,6 +86,9 @@ jobs:
 
       - name: Job runner (start, cancel, kill, resume, queue)
         run: $NEW bench/jobs_check.py --short synth_small --long synth256_480 --long-threads 1
+
+      - name: Runs kept up to date grow to the bytes of a fresh run
+        run: $NEW bench/follow_check.py --fixture synth256_480
 
       - name: Reading a result back (summary, pixel series, pictures) equals xarray
         run: $NEW bench/results_check.py --fixtures synth_small synth_odd

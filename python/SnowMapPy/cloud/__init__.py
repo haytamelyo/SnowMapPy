@@ -11,7 +11,6 @@ This module handles the complete cloud processing pipeline:
     - Elevation-based snow correction
 
 Authors: Haytam Elyoussfi, Hatim Bechri
-Version: 2.0.0
 """
 
 from .._lazy import lazy

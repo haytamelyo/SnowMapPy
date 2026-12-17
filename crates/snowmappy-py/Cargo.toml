@@ -1,6 +1,6 @@
 [package]
 name = "snowmappy-py"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Python bindings of the SnowMapPy core (the SnowMapPy._core module)"
 license = "MIT"

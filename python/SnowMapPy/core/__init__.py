@@ -13,7 +13,6 @@ processing pipelines:
     - Console utilities for colored output
 
 Authors: Haytam Elyoussfi, Hatim Bechri
-Version: 2.0.0
 """
 
 from .._lazy import lazy

@@ -191,7 +191,7 @@ fn go(py: Python<'_>, source: &dyn Source, raised: &Raised, out_dir: PathBuf, na
         method,
         spatial,
         threads: get("threads")?.extract()?,
-        layout: Layout { chunk: get("chunk")?.extract()?, zstd_level: get("zstd_level")?.extract()?, time_last: false },
+        layout: Layout { chunk: get("chunk")?.extract()?, zstd_level: get("zstd_level")?.extract()?, time_last: false, grow: false },
         crs: &crs,
         projection: projection.as_ref(),
         roi_name: &roi_name,

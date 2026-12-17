@@ -12,7 +12,6 @@ Three methods are available:
 All methods achieve 100-500x speedup compared to scipy.griddata.
 
 Authors: Haytam Elyoussfi, Hatim Bechri
-Version: 2.0.0
 """
 
 import numpy as np

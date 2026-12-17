@@ -49,8 +49,12 @@ struct Job {
     shapefile: Option<String>,
     /// First day of the inputs, like 2019-09-01 (MODIS starts on 2000-02-24).
     start: Option<String>,
-    /// Day after the last day of the inputs, like 2020-09-01 (left out). At least 6 days after `start`.
+    /// Day after the last day of the inputs, like 2020-09-01 (left out). At least 6 days after `start`. Not with `follow`.
     end: Option<String>,
+    /// Keep the result up to date: no `end`; it grows as new MODIS days arrive, while the SnowMapPy desktop app runs. From Earth Engine, `start` must be at least 10 days before today.
+    follow: Option<bool>,
+    /// With `follow`: the last day to add to the result, like 2027-06-30. Absent: the result keeps growing.
+    until: Option<String>,
     /// Instead of the region and dates: full path of a folder of saved inputs (MOD.zarr, MOD_class.zarr, DEM.zarr, and MYD.zarr, MYD_class.zarr for Aqua).
     from_cached: Option<String>,
     /// Full path of the folder to write the result into.
@@ -135,6 +139,15 @@ fn answer(result: Res<Value>) -> CallToolResult {
     }
 }
 
+/// A job's status with its `follow` summary (runs kept up to date only), `checked` absent
+/// read as never checked.
+fn with_follow(mut job: Value) -> Value {
+    if job["follow"].is_object() && job["follow"]["checked"].is_null() {
+        job["follow"]["checked"] = json!("never checked");
+    }
+    job
+}
+
 impl Server {
     /// A path the assistant gave, if it lies inside the allowed folders. The part of it that
     /// exists is judged by its real path; what does not exist yet must be plain names.
@@ -167,10 +180,13 @@ impl Server {
                 request[key] = json!(self.inside(path)?);
             }
         }
-        for (key, value) in [("start", job.start), ("end", job.end), ("name", job.name), ("method", job.method), ("spatial", job.spatial), ("dtype", job.dtype)] {
+        for (key, value) in [("start", job.start), ("end", job.end), ("until", job.until), ("name", job.name), ("method", job.method), ("spatial", job.spatial), ("dtype", job.dtype)] {
             if let Some(value) = value {
                 request[key] = json!(value);
             }
+        }
+        if let Some(follow) = job.follow {
+            request["follow"] = json!(follow);
         }
         Ok(request)
     }
@@ -217,6 +233,7 @@ impl Server {
             "values": "NDSI snow cover from 0 to 100 (NDSI x 100, not a snow-covered fraction); no value outside the region and where no clear day was in the window; 0 below 1000 m",
             "allowed_folders": self.allowed.iter().map(|d| d.display().to_string().trim_start_matches(r"\\?\").to_owned()).collect::<Vec<_>>(),
             "running": "start_job returns at once with a job_id; ask job_status until the state is done, failed or cancelled. One job computes at a time; others wait as queued. Jobs also show in the SnowMapPy desktop app.",
+            "follow": "follow: true keeps a result up to date: it ends 3 days before the newest MODIS day (2 days before the last Terra day of saved inputs), then grows as days arrive, up to until if given. Updates happen while the SnowMapPy desktop app runs; cancel_job switches them off, resume_job back on.",
         })))
     }
 
@@ -244,25 +261,30 @@ impl Server {
     /// Start a run in its own process and return its job_id at once. Follow it with job_status.
     #[tool]
     fn start_job(&self, Parameters(job): Parameters<Job>) -> CallToolResult {
+        let follow = job.follow == Some(true);
         answer(self.request(job).and_then(|request| {
             std::fs::create_dir_all(&self.jobs)?;
-            Ok(json!({"job_id": snowmappy_jobs::start(&self.jobs, &request, &self.worker)?}))
+            let mut started = json!({"job_id": snowmappy_jobs::start(&self.jobs, &request, &self.worker)?});
+            if follow {
+                started["note"] = json!("the result grows with new days while the SnowMapPy desktop app runs");
+            }
+            Ok(started)
         }))
     }
 
-    /// State and progress of a job: days read, computed and saved, time, memory, and the error if it failed.
+    /// State and progress of a job: days read, computed and saved, time, memory, and the error if it failed. A run kept up to date also has `follow`: updates on, finished, last checked, new days.
     #[tool(annotations(read_only_hint = true))]
     fn job_status(&self, Parameters(JobId { job_id }): Parameters<JobId>) -> CallToolResult {
-        answer(snowmappy_jobs::status(&self.jobs, &job_id))
+        answer(snowmappy_jobs::status(&self.jobs, &job_id).map(with_follow))
     }
 
-    /// Ask a job to stop. The days already saved stay on disk and readable; resume_job continues from them.
+    /// Ask a job to stop. The days already saved stay on disk and readable; resume_job continues from them. For a run kept up to date, this switches its updates off.
     #[tool]
     fn cancel_job(&self, Parameters(JobId { job_id }): Parameters<JobId>) -> CallToolResult {
         answer(self.mine(&job_id).and_then(|_| snowmappy_jobs::cancel(&self.jobs, &job_id)))
     }
 
-    /// Continue a cancelled, failed or interrupted job after its last saved day. The result is the same as an uninterrupted run.
+    /// Continue a cancelled, failed or interrupted job after its last saved day. The result is the same as an uninterrupted run. For a run kept up to date, this switches its updates back on and looks for new days.
     #[tool]
     fn resume_job(&self, Parameters(JobId { job_id }): Parameters<JobId>) -> CallToolResult {
         answer(self.mine(&job_id).and_then(|_| snowmappy_jobs::resume(&self.jobs, &job_id, &self.worker)))
@@ -273,9 +295,9 @@ impl Server {
     fn list_jobs(&self, Parameters(Jobs { state }): Parameters<Jobs>) -> CallToolResult {
         answer(snowmappy_jobs::list(&self.jobs).map(|jobs| {
             let wanted = jobs.into_iter().filter(|job| state.as_deref().is_none_or(|s| job["state"] == s));
-            json!(wanted.take(50).map(|job| json!({
+            json!(wanted.take(50).map(with_follow).map(|job| json!({
                 "job_id": job["id"], "state": job["state"], "name": job["request"]["name"], "result": job["output"],
-                "days_saved": job["written"], "days": job["days_out"], "error": job["error"],
+                "days_saved": job["written"], "days": job["days_out"], "error": job["error"], "follow": job["follow"],
             })).collect::<Vec<_>>())
         }))
     }
@@ -391,5 +413,24 @@ pub fn run(args: &[String], worker: Vec<OsString>) -> Res<()> {
     if args.first().is_some_and(|a| a == "job-run") {
         return snowmappy_jobs::cli(args).map(|_| ());
     }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    // a mistyped option would otherwise leave the server on its default folder without a word
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        if !matches!(a.as_str(), "--allow-dir" | "--jobs") || rest.next().is_none() {
+            return Err(format!("unknown option or option without its folder: {a}\n{USAGE}").into());
+        }
+    }
     tokio::runtime::Runtime::new()?.block_on(serve(args, worker))
 }
+
+const USAGE: &str = "usage: snowmappy mcp [--allow-dir FOLDER]... [--jobs FOLDER]
+       (snowmappy-mcp beside the desktop app takes the same options)
+
+The MCP server for an AI assistant, on stdin and stdout: the assistant's host starts it.
+  --allow-dir FOLDER  a folder whose files the assistant may read and write (repeat for more);
+                      default: SnowMapPy in your home folder
+  --jobs FOLDER       the folder of runs, shared with the desktop app; default: the app's";
