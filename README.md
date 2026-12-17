@@ -40,7 +40,7 @@ The package name, `import SnowMapPy`, the `snowmappy` command, the parameters an
 - **CF-1.13 and ACDD-1.3 metadata**, with the wrong labels of 0.0.1 fixed.
 - **Returned dataset**: the data of the saved store, read lazily, so what you analyse is what is on disk. With `linear` and `cubic` these are the saved float16 values, where 0.0.1 returned the values before rounding (a difference of at most about 0.03).
 - **Opt-in `uint8` output** for `nearest` (`output_dtype="uint8"`, `--output-dtype uint8`).
-- **`snowmappy mcp`**: an MCP server, so an AI assistant that supports MCP can start and follow runs and read their results (summaries, preview images, pixel series, metadata).
+- **`snowmappy mcp`**: an MCP server, so an AI assistant that supports MCP can start and follow runs from inputs saved with `--save-original` and read their results (summaries, preview images, pixel series, metadata).
 - `save_original_data=True` (`--save-original`) saves the downloaded data and gap-fills from those copies, so nothing is downloaded twice.
 - The command line no longer prints the Earth Engine project name, and `import SnowMapPy` is fast (the 0.0.1 helpers load on first use).
 
@@ -60,7 +60,7 @@ The package name, `import SnowMapPy`, the `snowmappy` command, the parameters an
 | **CF/ACDD Metadata** | CF-1.13 and ACDD-1.3 attributes, processing parameters recorded in the store |
 | **Counters in the Store** | Per-day counts of missing, spatially filled and temporally filled pixels; CSV on request |
 | **uint8 Output (opt-in)** | Whole numbers 0 to 100, 255 for missing, with `nearest` only |
-| **MCP Server** | `snowmappy mcp` lets an AI assistant start and follow runs and read results |
+| **MCP Server** | `snowmappy mcp` lets an AI assistant start and follow runs from saved inputs and read results |
 | **Interactive CLI** | Guided wizard, or command-line flags for scripts |
 | **Progress Tracking** | Progress bar during gap-filling |
 
@@ -237,7 +237,7 @@ snowmappy -p your-gee-project -s study_area.shp --start 2020-01-01 --end 2020-12
 snowmappy mcp --allow-dir /path/to/folder
 ```
 
-`snowmappy mcp` starts an MCP (Model Context Protocol) server on standard input and output, so an AI assistant that supports MCP can start and follow gap-filling runs and read their results (summaries, preview images, pixel series and metadata). The assistant's host application starts the server; the assistant can only read and write inside the allowed folders.
+`snowmappy mcp` starts an MCP (Model Context Protocol) server on standard input and output, so an AI assistant that supports MCP can start and follow gap-filling runs from inputs saved with `--save-original` and read their results (summaries, preview images, pixel series and metadata). The assistant's host application starts the server; the assistant can only read and write inside the allowed folders.
 
 | Option | Description |
 |--------|-------------|

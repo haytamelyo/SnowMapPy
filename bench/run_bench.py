@@ -1,7 +1,8 @@
 """Benchmark reference vs new on the same fixture, and check parity on every run.
 
 Each command is a shell string; {fixture} and {out} are filled in, with a fresh {out}
-folder per run. Example (Linux/macOS; on Windows use .venv-ref\\Scripts\\python):
+folder per run. Example (Linux/macOS; on Windows use .venv-ref\\Scripts\\python and
+target\\release\\snowmappy-core):
 
   python bench/run_bench.py --fixture bench/fixtures/synth256 --golden bench/golden/synth256/nearest_old \\
       --ref ".venv-ref/bin/python bench/replay_reference.py {fixture} {out}" \\
@@ -73,7 +74,7 @@ def bench(label: str, cmd: str, fixture: Path, golden: Path | None, repeat: int,
             size, nfiles = disk_usage(out)
             if golden:
                 problems = compare(golden, out, rename)
-                if label == "new":  # the new implementation must also pass the metadata judge
+                if label == "new":  # the new implementation must also pass the metadata check
                     from check_metadata import check, read
                     for z in out.glob("*.zarr"):
                         problems += [f"metadata: {m}" for m in check(*read(z))]

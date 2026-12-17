@@ -2,9 +2,14 @@
 shapefile per distinct .prj under a folder, converted by the reference stack (geopandas
 read_file, pyogrio/GDAL, then to_crs("EPSG:4326") with pyproj) and by SnowMapPy's PROJ
 binding (crates/snowmappy-ee/src/proj.rs, through its `reproject` example), compared bit for bit.
-Run with the reference's Python:
+Run with the reference's Python, after building the tool
+(`cargo build --release -p snowmappy-ee --example reproject`):
 
-    .venv-ref/Scripts/python bench/region_gate.py FOLDER [--tool target/release/examples/reproject.exe]
+    python bench/region_gate.py FOLDER [--tool PATH]
+
+The tool finds PROJ in target/proj (put there by crates/snowmappy-ee/fetch_proj.py, on Windows),
+or elsewhere in the folder named by SNOWMAPPY_PROJ_DIR: the site-packages folder of a pyproj
+3.7.2 wheel, the reference's.
 
 PASS when every file gives the same 64-bit numbers for every vertex.
 """

@@ -4,6 +4,7 @@ version = "1.0.0"
 edition = "2024"
 description = "SnowMapPy jobs: one folder per job on disk, each run by its own worker process"
 license = "MIT"
+publish = false
 
 [[bin]]
 name = "snowmappy-job"

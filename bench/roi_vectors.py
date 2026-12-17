@@ -2,7 +2,7 @@
 
 Run with the reference venv (rioxarray, rasterio and GDAL as pinned there):
 
-  .venv-ref/Scripts/python -I bench/roi_vectors.py bench/results/roi_vectors.bin [--cases 600] [--seed 0]
+  python -I bench/roi_vectors.py bench/results/roi_vectors.bin [--cases 600] [--seed 0]
 
 Each case is a grid, a polygon or multipolygon, and the mask the reference pipeline gets for
 it: the loader's own call sequence (`rio.set_spatial_dims`, `rio.write_crs`, `rio.clip(...,
@@ -16,6 +16,7 @@ then rows x columns bytes (1 = kept), row-major.
 import argparse
 import struct
 import warnings
+from pathlib import Path
 
 import numpy as np
 import rioxarray  # noqa: F401  (registers the .rio accessor)
@@ -82,6 +83,7 @@ def reference_mask(lat, lon, crs, polys):
 
 
 kept = 0
+Path(a.out).parent.mkdir(parents=True, exist_ok=True)
 with open(a.out, "wb") as f:
     for _ in range(a.cases):
         lat, lon, crs, step = grid()

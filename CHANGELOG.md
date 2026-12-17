@@ -57,8 +57,8 @@ computed, how much memory that takes, and how they are stored and described.
   stays the default.
 - `--export-counters-csv`, another name for `--save-counters`.
 - `snowmappy mcp`: a Model Context Protocol server, so an AI assistant can start and follow
-  runs and read their results (summaries, preview images, pixel series, metadata), inside the
-  folders it is given.
+  runs from inputs saved with `--save-original` and read their results (summaries, preview
+  images, pixel series, metadata), inside the folders it is given.
 - Prebuilt wheels for Windows x64, Linux x86_64 and aarch64, and macOS on Intel and Apple
   silicon, for Python 3.11 to 3.14. Other systems build from the source distribution with Rust.
 - `CITATION.cff`.
@@ -92,7 +92,7 @@ computed, how much memory that takes, and how they are stored and described.
   both satellites) have arrived; on Windows, while the sign-in waits for the browser, once the
   browser answers.
 - `requirements.txt` lists the same dependencies as the package.
-  Colours are only used on a terminal, and printing to a file or a pipe on Windows no longer
+- Colours are only used on a terminal, and printing to a file or a pipe on Windows no longer
   fails on the status symbols; the package also imports where there is no console (`pythonw`).
 - `initialize_earth_engine(..., force_auth=True)` runs the sign-in again, as documented.
 

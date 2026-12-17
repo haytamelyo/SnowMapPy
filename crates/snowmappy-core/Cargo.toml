@@ -4,6 +4,7 @@ version = "1.0.0"
 edition = "2024"
 description = "SnowMapPy core: gap-filling of daily MODIS NDSI snow cover, bit-exact with the reference"
 license = "MIT"
+publish = false
 
 [dependencies]
 crc32c = "0.6"

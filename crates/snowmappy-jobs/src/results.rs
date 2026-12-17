@@ -205,8 +205,8 @@ impl Store {
         let on_grid = |yx: [&str; 2]| nodes.iter().find(|(name, node)| *name != "gap_fill_flag" && dims(node) == ["time", yx[0], yx[1]]);
         let Some((var, _)) = on_grid(["lat", "lon"]) else {
             return Err(match on_grid(["y", "x"]) {
-                Some(_) => format!("{here} is on a projected grid; the map shows results on a latitude and longitude grid only"),
-                None => format!("{here} holds no daily snow cover on a latitude and longitude grid"),
+                Some(_) => format!("{here} is on a projected grid (written with a projected --crs): results are read back on a latitude and longitude grid only"),
+                None => format!("{here} holds no daily snow cover stored as (time, lat, lon), as SnowMapPy 1.0 writes it"),
             }
             .into());
         };

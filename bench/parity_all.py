@@ -1,11 +1,11 @@
-"""Run the new core on every fixture x option combo x thread count and call both judges.
+"""Run the new core on every fixture x option combo x thread count and run both output checks.
 
   python bench/parity_all.py [fixture ...] [--threads 1,2,4,0] [--bin path/to/snowmappy-core]
 
 Fixtures default to every folder in bench/golden/. Thread count 0 means all cores.
 Prints a parity table (one row per fixture, option combination and thread count); exit 0 only if
 every row passes.
-The judges are bench/compare_outputs.py and bench/check_metadata.py, unchanged.
+The checks are bench/compare_outputs.py (values) and bench/check_metadata.py (metadata).
 """
 import argparse
 import shutil

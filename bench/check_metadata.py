@@ -2,7 +2,7 @@
 
   python bench/check_metadata.py <out.zarr>      exit 0 = PASS, 1 = FAIL
 
-Values are judged by compare_outputs.py; this script judges metadata and layout only.
+Values are checked by compare_outputs.py; this script checks metadata and layout only.
 """
 import json
 import sys

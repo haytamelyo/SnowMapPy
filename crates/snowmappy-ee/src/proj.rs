@@ -208,7 +208,7 @@ pub fn to_lon_lat(prj: &str, x: &mut [f64], y: &mut [f64], z: Option<&mut [f64]>
     }
     static API: std::sync::OnceLock<Result<(Api, PathBuf), String>> = std::sync::OnceLock::new();
     let loaded = API.get_or_init(|| {
-        let (bin, share) = folder().ok_or("PROJ is missing from the program's folder (proj\\share\\proj.db): reinstall SnowMapPy")?;
+        let (bin, share) = folder().ok_or("PROJ (proj.db) was found neither next to the program nor in SNOWMAPPY_PROJ_DIR: reinstall SnowMapPy (the Python package takes PROJ from pyproj installed with pip)")?;
         load(&bin).map(|api| (api, share)).map_err(|e| format!("PROJ cannot be loaded: {e}"))
     });
     let (api, share) = loaded.as_ref().map_err(|e| e.clone())?;

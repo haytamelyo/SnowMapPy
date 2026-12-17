@@ -4,6 +4,7 @@ version = "1.0.0"
 edition = "2024"
 description = "SnowMapPy MCP server: lets an AI assistant start, follow and inspect gap-filling runs"
 license = "MIT"
+publish = false
 
 [dependencies]
 base64 = "0.22"

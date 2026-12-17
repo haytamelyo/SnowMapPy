@@ -150,7 +150,7 @@ snowmappy \
 
 ### `snowmappy mcp`
 
-`snowmappy mcp` starts an MCP (Model Context Protocol) server on standard input and output. An AI assistant that supports MCP can use it to start and follow gap-filling runs and to read their results. You do not run this command in a terminal yourself: the assistant's host starts it from its configuration.
+`snowmappy mcp` starts an MCP (Model Context Protocol) server on standard input and output. An AI assistant that supports MCP can use it to start and follow gap-filling runs from saved inputs and to read their results. You do not run this command in a terminal yourself: the assistant's host starts it from its configuration.
 
 ```bash
 snowmappy mcp [--allow-dir FOLDER]... [--jobs FOLDER]
@@ -188,7 +188,7 @@ If SnowMapPy is installed in a virtual environment, set `command` to the full pa
 |------|--------------|
 | `describe_options` | Lists the settings a run accepts, their defaults and the allowed folders |
 | `auth_status` | Says whether runs can download from Earth Engine. Does not reveal the account or the project |
-| `validate_job` | Checks a run without starting it, and reports the days and grid it would cover |
+| `validate_job` | Checks a run without starting it, and reports the days it would cover (and the grid, for saved inputs) |
 | `start_job` | Starts a run in its own process and returns a job id at once |
 | `job_status` | State and progress of a run, with the error if it failed |
 | `cancel_job` | Stops a run. The days already saved stay on disk |
@@ -205,11 +205,12 @@ If SnowMapPy is installed in a virtual environment, set `command` to the full pa
 - An existing result is replaced only when the assistant explicitly asks to overwrite it.
 - Each run computes in its own process and is kept in the jobs folder, so it keeps going if the host closes. One run computes at a time, and the others wait in a queue.
 - Answers are summaries and small pictures, never raw arrays.
+- The tools that read results (`summarize_output`, `preview_image`, `pixel_series`, `inspect_metadata`) read a result on a latitude and longitude grid, stored as `(time, lat, lon)`: one of the server's runs, or one of `snowmappy` with the default `--crs`. A result written with a projected `--crs`, or by SnowMapPy 0.0.1, is refused.
 
-!!! note "Earth Engine for runs started by the assistant"
-    Runs started through the server download from Earth Engine with a Google sign-in and a chosen Cloud project kept in the system's credential store (Windows Credential Manager, macOS Keychain, or on Linux the kernel keyring, which is emptied when the computer restarts). This sign-in is separate from the `earthengine authenticate` sign-in that `snowmappy` and the Python functions use, and the Python package has no command that creates it. The `auth_status` tool says whether it is ready. An assistant can never sign in for you.
+!!! note "Inputs of the runs started by the assistant"
+    From this package, the server's runs read inputs saved earlier with `--save-original` and the default `--crs` (EPSG:4326): the folder that holds `MOD.zarr`, `MOD_class.zarr` and `DEM.zarr`, plus `MYD.zarr` and `MYD_class.zarr` when Aqua data exist. Such a run needs no sign-in. Inputs saved with a projected `--crs` are refused.
 
-    A run can instead read inputs saved earlier with `--save-original`: the folder that holds `MOD.zarr`, `MOD_class.zarr` and `DEM.zarr`, plus `MYD.zarr` and `MYD_class.zarr` when Aqua data exist. Such a run needs no sign-in.
+    A run from a shapefile and dates downloads from Earth Engine with a Google sign-in of SnowMapPy's own (kept in the system's credential store), separate from the `earthengine authenticate` sign-in that `snowmappy` and the Python functions use. The Python package has no such sign-in, so its server refuses these runs; the `auth_status` tool says whether Earth Engine can be used. An assistant can never sign in for you.
 
 ---
 

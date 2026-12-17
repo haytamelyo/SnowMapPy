@@ -42,7 +42,7 @@ jobs:
 
       - name: Core tests, core program, job runner, MCP server
         run: |
-          cargo test --release -p snowmappy-core -p snowmappy-ee
+          cargo test --release -p snowmappy-core -p snowmappy-ee -p snowmappy-jobs -p snowmappy-mcp
           cargo build --release -p snowmappy-core -p snowmappy-jobs -p snowmappy-mcp
 
       - name: Two environments (the reference never shares one with the new package)

@@ -13,7 +13,7 @@ use crate::store::{Cached, Layout, Out, Writer};
 use crate::time::{self, DAY};
 use crate::{Res, meta};
 
-/// Where the input days come from: cached stores, a Python caller, later Earth Engine.
+/// Where the input days come from: cached stores, a Python caller, or Earth Engine (snowmappy-ee).
 pub trait Source: Sync {
     fn lat(&self) -> &[f64];
     fn lon(&self) -> &[f64];

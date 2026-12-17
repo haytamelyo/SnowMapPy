@@ -1,6 +1,6 @@
 """Check what a result is saved as for other programs (crates/snowmappy-jobs/src/results.rs).
 
-  .venv/Scripts/python bench/export_check.py [--fixtures synth256 synth_odd synth_small]
+  python bench/export_check.py [--fixtures synth256 synth_odd synth_small]
 
 For each fixture a result is made through the job runner (float16, and uint8 for the first
 one), saved through the command line, and the files are read back with rasterio (GDAL), the

@@ -1,6 +1,6 @@
 """Check runs kept up to date (`follow`) through the job runner's command line.
 
-  .venv/Scripts/python bench/follow_check.py [--fixture synth256_480]
+  python bench/follow_check.py [--fixture synth256_480]
 
 A copy of a cached fixture in a temporary folder is cut to its first days (the `shape` of its
 arrays with a time dimension; the chunks stay), a follow run is started on it, then the copy is
@@ -15,7 +15,7 @@ grown and `check` run, as when Earth Engine has new days. Checked:
      missing; put back, it is not tried again
      until the source has new days; resumed, it counts from the last complete result and clears
      the error of an earlier check;
-  5. grown to the whole fixture, the run passes both judges and keeps its id and creation date;
+  5. grown to the whole fixture, the run passes both output checks and keeps its id and creation date;
      a run with `until` stops on that day and reads finished; a result that does not match its
      run is left untouched;
   6. at every step, updates.jsonl and the `follow` summary of the status; and another run may

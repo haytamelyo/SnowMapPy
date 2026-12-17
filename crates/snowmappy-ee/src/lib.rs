@@ -14,5 +14,6 @@ use snowmappy_core::Res;
 
 /// A client for the signed-in account and its chosen project.
 pub fn connect() -> Res<rest::Client> {
+    auth::client()?; // a build without the sign-in says so before anything else
     rest::Client::new(&auth::project()?, Box::new(auth::Account::default()))
 }

@@ -1,13 +1,13 @@
 """Check a projected CRS (default EPSG:32629, UTM zone 29N) through the public Python functions.
 
-  .venv/Scripts/python bench/crs_check.py [fixture ...] [--crs EPSG:32629]
+  python bench/crs_check.py [fixture ...] [--crs EPSG:32629]
 
 The gap-filling never looks at the CRS, so the values must not change; what changes is how the
 grid is described. The fixture's grid is given coordinates in metres (500 m pixels), then the
 same call of `modis_time_series_cloud` is made with the reference (in its own venv) and with the
 new package, for three option combinations. It checks that
-  - the store of the new package holds the reference's arrays bit for bit (the values judge,
-    with lat/lon renamed to y/x) and passes the metadata judge;
+  - the store of the new package holds the reference's arrays bit for bit (the values check,
+    with lat/lon renamed to y/x) and passes the metadata check;
   - the returned dataset has the reference's dims (lat, lon, time) and coordinates, and the
     values of the reference's saved store;
   - the store has dims (time, y, x), y and x described as projection coordinates, bounds in

@@ -1,19 +1,19 @@
 """Check the MCP server (crates/snowmappy-mcp) by speaking to it as an AI assistant's host does.
 
-  .venv/Scripts/python bench/mcp_check.py [--short synth256] [--long synth256_1920] [--server COMMAND...]
+  python bench/mcp_check.py [--short synth256] [--long synth256_1920] [--server COMMAND...]
 
 The server (the program, or with --server another command, such as the Python package's
-`.venv/Scripts/snowmappy mcp`) is started
+`snowmappy mcp` of the development environment) is started
 on stdio with two allowed folders (the fixtures and a temporary one) and
 its own jobs folder. Checked, through the protocol only:
   1. the handshake, and that every tool has a description and an input schema;
-  2. a run is validated, started, followed to "done", and its output passes both judges;
+  2. a run is validated, started, followed to "done", and its output passes both output checks;
   3. paths outside the allowed folders are refused (inputs, output, result, `..`, relative),
-     and so is a result that already exists;
+     and so are a result that already exists and inputs saved in a projected system;
   4. `summarize_output` equals what xarray computes for the same months;
   5. `preview_image` is a PNG of the right size, `pixel_series` equals the stored values,
      `inspect_metadata` marks file content as such;
-  6. cancel and resume through the tools end in an output that passes both judges;
+  6. cancel and resume through the tools end in an output that passes both output checks;
   7. a job started through the server goes on after the server is closed;
   8. no answer is larger than the limit;
   9. `--help` prints the options, and an unknown option or one without its folder is refused.
@@ -45,7 +45,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--short", default="synth256")
 ap.add_argument("--long", default="synth256_1920", help="fixture slow enough on one thread to be cancelled mid-run; with more than 1,000 days the thinning of a long pixel series is checked too")
 ap.add_argument("--bin", default=str(BENCH.parent / "target/release/snowmappy-mcp"))
-ap.add_argument("--server", nargs=argparse.REMAINDER, help="the command that starts the server, when it is not --bin: `.venv/Scripts/snowmappy mcp` for the Python package's; everything after it belongs to the command, so give it last")
+ap.add_argument("--server", nargs=argparse.REMAINDER, help="the command that starts the server, when it is not --bin: `snowmappy mcp` (by its full path) for the Python package's; everything after it belongs to the command, so give it last")
 a = ap.parse_args()
 SERVER = [shutil.which(a.server[0]) or a.server[0], *a.server[1:]] if a.server else [str(Path(a.bin).resolve())]
 tmp = Path(tempfile.mkdtemp(prefix="snowmcp-"))
@@ -147,6 +147,15 @@ try:
     # 3. refusals
     store = str(out / "plain" / "out.zarr")
     outside = tempfile.mkdtemp(prefix="snowmcp-outside-")
+    # saved inputs on a grid in metres (a projected --crs): a run would label them in degrees
+    projected = out / "projected"
+    for part in ("MOD.zarr", "MOD_class.zarr", "DEM.zarr/spatial_ref"):
+        (projected / part).mkdir(parents=True)
+    (projected / "DEM.zarr/spatial_ref/zarr.json").write_text(json.dumps({
+        "zarr_format": 3, "node_type": "array", "shape": [], "data_type": "int64", "fill_value": 0,
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}}, "chunk_key_encoding": {"name": "default"},
+        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+        "attributes": {"crs_wkt": 'PROJCS["WGS 84 / UTM zone 29N",GEOGCS["WGS 84"],AUTHORITY["EPSG","32629"]]'}}))
     refusals = {
         "inputs outside": host.call("start_job", from_cached=outside, out_dir=str(out)),
         "region outside": host.call("start_job", shapefile=str(Path(outside) / "region.shp"), start="2020-01-01", end="2020-02-01", out_dir=str(out)),
@@ -161,12 +170,14 @@ try:
         "name with a folder in it": host.call("start_job", from_cached=short, out_dir=str(out), name="../elsewhere"),
         "a folder that is not a result": host.call("summarize_output", store=short),
         "unknown job": host.call("job_status", job_id="../../etc"),
+        "inputs saved in a projected system": host.call("validate_job", from_cached=str(projected), out_dir=str(out)),
     }
     accepted = [why for why, (worked, _, _) in refusals.items() if worked]
     vague = [why for why in ("inputs outside", "region outside", "output outside", "output through ..", "new output folder through ..", "result outside") if "may use" not in str(refusals[why][1])]
     worked, listed, _ = host.call("list_jobs")
     problems = [f"accepted: {accepted}"] * bool(accepted) + [f"no reason given: {vague}"] * bool(vague) + ([] if len(listed) == 1 else ["a refused job was started"])
     problems += [] if not os.listdir(outside) and not (tmp / "elsewhere").exists() else ["something was written outside"]
+    problems += [] if "projected" in str(refusals["inputs saved in a projected system"][1]) else [f"projected inputs: {refusals['inputs saved in a projected system'][1]}"]
     worked, plan, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), overwrite=True)
     problems += [] if worked else [f"overwrite, when asked for, is refused: {plan}"]
     # a job somebody else started outside the allowed folders: seen, but not stopped or continued

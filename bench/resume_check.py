@@ -7,7 +7,7 @@ For each fixture (default: synth256 and synth_odd), with the default options (ne
   B  a run that the core stops itself once --stop-after days are stored; the unfinished store
      must open in xarray, hold those days and NaN after them; then it is resumed
   C  a run killed from outside at random moments, --kills times, resumed each time
-A, B and C must pass both judges, and B and C must hold byte for byte the data files of A.
+A, B and C must pass both output checks, and B and C must hold byte for byte the data files of A.
 `--extra` is added to every command line of the core (layout, threads). Exit 0 only if all pass.
 """
 import argparse
@@ -56,7 +56,7 @@ def data_files(out):
 
 
 def judged(fixture, out):
-    """Problems found by the two judges, and a root still marked as unfinished."""
+    """Problems found by the two output checks, and a root still marked as unfinished."""
     found = compare(BENCH / "golden" / fixture / "nearest_old", out) + check_metadata.check(*check_metadata.read(out / "out.zarr"))
     attrs = json.loads((out / "out.zarr" / "zarr.json").read_text())["attributes"]
     return found + [k for k in ("snowmappy_status", "snowmappy_days_written") if k in attrs]

@@ -1,11 +1,11 @@
 """Check the opt-in uint8 output of the core (`--dtype uint8`, nearest only) against the golden outputs.
 
-  .venv/Scripts/python bench/uint8_check.py [fixture ...] [--lossy synth_edge]
+  python bench/uint8_check.py [fixture ...] [--lossy synth_edge]
 
 For each fixture (whole-number inputs) x 3 spatial corrections, with `nearest`:
   - opened with plain xarray, the uint8 store must give the golden's values: NaN in the same
     places (255 on disk, masked through `_FillValue`), every other value equal;
-  - the counters CSV must be the golden's, byte for byte, and the metadata judge must pass;
+  - the counters CSV must be the golden's, byte for byte, and the metadata check must pass;
   - the stored type must be uint8, with `valid_range` in integers, and the size is printed next
     to the float16 output's.
 It must refuse to run with `linear` or `cubic`, and on the `--lossy` fixture, whose values are

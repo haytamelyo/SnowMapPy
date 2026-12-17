@@ -30,7 +30,7 @@ use snowmappy_jobs::results::{SCALE, Store};
 /// No answer is longer than this many bytes of text.
 const ANSWER_LIMIT: usize = 100_000;
 /// Most values `summarize_output` decodes in one call: a limit on time, not on memory (the
-/// reader holds a block at a time). Measured at 170 million values a second on a 2023 laptop.
+/// reader holds a block at a time). Measured at 170 million values a second.
 const DECODE_LIMIT: usize = 2_000_000_000;
 /// Most days `pixel_series` returns, each with its date; of a longer series every n-th day.
 const SERIES_LIMIT: usize = 1_000;
@@ -45,17 +45,17 @@ struct Server {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Job {
-    /// Full path of the region: a .shp file (with its .shx, .dbf and .prj) in WGS 84 longitude and latitude. MODIS is downloaded from Earth Engine for it.
+    /// Full path of the region: a .shp file with its .shx, .dbf and .prj, in any coordinate system. MODIS is downloaded from Earth Engine for it, which needs SnowMapPy's own Earth Engine sign-in (see auth_status).
     shapefile: Option<String>,
     /// First day of the inputs, like 2019-09-01 (MODIS starts on 2000-02-24).
     start: Option<String>,
     /// Day after the last day of the inputs, like 2020-09-01 (left out). At least 6 days after `start`. Not with `follow`.
     end: Option<String>,
-    /// Keep the result up to date: no `end`; each resume_job on it adds the MODIS days that have arrived since (a program sharing the jobs folder may also add them). From Earth Engine, `start` must be at least 10 days before today.
+    /// Keep the result up to date: no `end`; each resume_job on it adds the MODIS days that have arrived since. From Earth Engine, `start` must be at least 10 days before today.
     follow: Option<bool>,
     /// With `follow`: the last day to add to the result, like 2027-06-30. Absent: the result keeps growing.
     until: Option<String>,
-    /// Instead of the region and dates: full path of a folder of saved inputs (MOD.zarr, MOD_class.zarr, DEM.zarr, and MYD.zarr, MYD_class.zarr for Aqua).
+    /// Instead of the region and dates: full path of a folder of inputs saved by the Python package (`snowmappy ... --save-original`, with the default --crs EPSG:4326): MOD.zarr, MOD_class.zarr, DEM.zarr, and MYD.zarr, MYD_class.zarr for Aqua. Needs no sign-in.
     from_cached: Option<String>,
     /// Full path of the folder to write the result into.
     out_dir: String,
@@ -148,6 +148,23 @@ fn with_follow(mut job: Value) -> Value {
     job
 }
 
+/// What auth_status says when this build has no Google sign-in client, as in the Python package.
+const NO_SIGN_IN: &str = "this installation of SnowMapPy cannot download from Earth Engine (the Python package has no sign-in for it): runs read inputs saved on disk instead (from_cached), which the person makes with the snowmappy command and --save-original";
+/// What auth_status says when no one is signed in or no project is chosen.
+const SIGN_IN: &str = "the person signs in to Earth Engine with SnowMapPy's own sign-in and chooses a Cloud project (not the earthengine authenticate sign-in); an assistant cannot sign in for them. Runs from saved inputs (from_cached) need no sign-in";
+
+/// Whether runs can download from Earth Engine here, and what the person does if not. Who is
+/// signed in and the project id stay on this computer: the assistant learns only whether it works.
+fn earth_engine() -> Res<Value> {
+    if !snowmappy_ee::auth::configured() {
+        return Ok(json!({"earth_engine": "not available", "how_to_fix": NO_SIGN_IN}));
+    }
+    let s = snowmappy_ee::auth::status()?;
+    let ready = s["signed_in"] == true && s["project"].is_string();
+    Ok(json!({"earth_engine": if ready { "ready" } else { "not ready" }, "signed_in": s["signed_in"], "project_chosen": s["project"].is_string(),
+        "how_to_fix": if ready { Value::Null } else { json!(SIGN_IN) }}))
+}
+
 impl Server {
     /// A path the assistant gave, if it lies inside the allowed folders. The part of it that
     /// exists is judged by its real path; what does not exist yet must be plain names.
@@ -178,6 +195,13 @@ impl Server {
         for (key, path) in [("shapefile", &job.shapefile), ("from_cached", &job.from_cached)] {
             if let Some(path) = path {
                 request[key] = json!(self.inside(path)?);
+            }
+        }
+        // a download that could only fail in its worker is refused now, with what to do instead
+        if job.shapefile.is_some() && job.from_cached.is_none() {
+            let ee = earth_engine()?;
+            if ee["earth_engine"] != "ready" {
+                return Err(format!("Earth Engine is {} here: {}", ee["earth_engine"].as_str().unwrap_or_default(), ee["how_to_fix"].as_str().unwrap_or_default()).into());
             }
         }
         for (key, value) in [("start", job.start), ("end", job.end), ("until", job.until), ("name", job.name), ("method", job.method), ("spatial", job.spatial), ("dtype", job.dtype)] {
@@ -225,30 +249,25 @@ impl Server {
     fn describe_options(&self) -> CallToolResult {
         answer(Ok(json!({
             "what_it_does": "Fills the cloud gaps of daily MODIS NDSI snow cover (Terra MOD10A1 merged with Aqua MYD10A1) with a 6-day moving window: a snow line correction in space, then interpolation over time. The result is one Zarr store.",
-            "inputs": "A region (shapefile, in WGS 84) and dates (start, end; the end is left out): MODIS Terra and Aqua and the SRTM elevation are downloaded from Earth Engine under the account signed in on this computer, while the run computes. Or from_cached, a folder of inputs saved by the SnowMapPy Python package.",
+            "inputs": "A region (a shapefile in any coordinate system, with its .prj) and dates (start, end; the end is left out): MODIS Terra and Aqua and the SRTM elevation are downloaded from Earth Engine while the run computes, which needs SnowMapPy's own Earth Engine sign-in (auth_status says whether this installation has it). Or from_cached: a folder of inputs saved by the SnowMapPy Python package (snowmappy ... --save-original, with the default --crs EPSG:4326), which needs no sign-in.",
             "method": {"nearest": "the closest clear day in the window (default; values stay whole numbers)", "linear": "a straight line between clear days", "cubic": "a curve through clear days"},
             "spatial": {"elevation_mean": "a cloudy pixel above the day's mean snow elevation becomes full snow (default)", "neighbor_based": "above the snow within two pixels of it", "none": "no snow line correction"},
             "dtype": {"float16": "default, the type of the published version", "uint8": "about a fifth smaller, same values; only with nearest"},
             "result_days": "the first 3 and the last 2 days of the inputs are window padding and are not in the result",
             "values": "NDSI snow cover from 0 to 100 (NDSI x 100, not a snow-covered fraction); no value outside the region and where no clear day was in the window; 0 below 1000 m",
             "allowed_folders": self.allowed.iter().map(|d| d.display().to_string().trim_start_matches(r"\\?\").to_owned()).collect::<Vec<_>>(),
-            "running": "start_job returns at once with a job_id; ask job_status until the state is done, failed or cancelled. One job computes at a time; others wait as queued.",
-            "follow": "follow: true keeps a result up to date: it ends 3 days before the newest MODIS day (2 days before the last Terra day of saved inputs), then grows by the days that have arrived each time resume_job is called on it (a program sharing the jobs folder may also add them), up to until if given. cancel_job switches its updates off; resume_job switches them back on.",
+            "running": "start_job returns at once with a job_id; ask job_status until the state is done, failed, cancelled or interrupted (resume_job continues the last three). One job computes at a time; others wait as queued.",
+            "follow": "follow: true keeps a result up to date: it ends 3 days before the newest MODIS day (2 days before the last Terra day of saved inputs), then grows by the days that have arrived each time resume_job is called on it, up to until if given. cancel_job switches its updates off; resume_job switches them back on.",
         })))
     }
 
-    /// Whether runs can download from Earth Engine: someone is signed in on this computer and a Cloud project is chosen.
+    /// Whether runs can download from Earth Engine here: this installation has SnowMapPy's own sign-in, someone is signed in on this computer and a Cloud project is chosen.
     #[tool(annotations(read_only_hint = true))]
     fn auth_status(&self) -> CallToolResult {
-        // who is signed in and the project id stay on this computer: the assistant learns only whether it works
-        answer(snowmappy_ee::auth::status().map(|s| {
-            let ready = s["signed_in"] == true && s["project"].is_string();
-            json!({"earth_engine": if ready { "ready" } else { "not ready" }, "signed_in": s["signed_in"], "project_chosen": s["project"].is_string(),
-                "how_to_fix": if ready { Value::Null } else { json!("the person signs in to Google and chooses a Cloud project for SnowMapPy's own downloads on this computer (not the earthengine authenticate sign-in; the Python package cannot create it); an assistant cannot sign in for them. Runs from saved inputs (from_cached) need no sign-in") }})
-        }))
+        answer(earth_engine())
     }
 
-    /// Check a run without starting it: problems found, or the days and grid it would cover.
+    /// Check a run without starting it: problems found, or the days it would cover (and the grid, for saved inputs).
     #[tool(annotations(read_only_hint = true))]
     fn validate_job(&self, Parameters(job): Parameters<Job>) -> CallToolResult {
         answer(self.request(job).and_then(|request| snowmappy_jobs::validate(&request)).map(|request| {
@@ -290,7 +309,7 @@ impl Server {
         answer(self.mine(&job_id).and_then(|_| snowmappy_jobs::resume(&self.jobs, &job_id, &self.worker)))
     }
 
-    /// The 50 most recent jobs, newest first, whoever started them (this server or another program sharing the jobs folder).
+    /// The 50 most recent jobs of the jobs folder, newest first.
     #[tool(annotations(read_only_hint = true))]
     fn list_jobs(&self, Parameters(Jobs { state }): Parameters<Jobs>) -> CallToolResult {
         answer(snowmappy_jobs::list(&self.jobs).map(|jobs| {
@@ -385,7 +404,7 @@ impl Server {
 
 #[tool_handler(
     name = "snowmappy",
-    instructions = "SnowMapPy gap-fills daily MODIS NDSI snow cover (Terra and Aqua, from Earth Engine) for a region and reads the results back. Use it whenever the person asks about snow cover maps, a SnowMapPy run or a .zarr result. Start with describe_options: it lists the settings, their defaults and the folders you may use. A run needs a shapefile and two dates; auth_status says whether Earth Engine is ready (the person signs in themselves, never through you). Check a request with validate_job, start it with start_job, which returns a job_id at once, and follow it with job_status: a run takes minutes, so report progress instead of waiting in silence. Results are read as monthly summaries (summarize_output), pictures of a day (preview_image) and the series of one pixel (pixel_series), never as arrays. Paths outside the allowed folders are refused."
+    instructions = "SnowMapPy gap-fills daily MODIS NDSI snow cover (Terra and Aqua, from Earth Engine) for a region and reads the results back. Use it whenever the person asks about snow cover maps, a SnowMapPy run or a .zarr result. Start with describe_options: it lists the settings, their defaults and the folders you may use. A run reads a region (shapefile) and two dates from Earth Engine, or inputs saved on disk (from_cached); auth_status says whether Earth Engine can be used here (the person signs in themselves, never through you; from the Python package it cannot, and runs read saved inputs). Check a request with validate_job, start it with start_job, which returns a job_id at once, and follow it with job_status: a run takes minutes, so report progress instead of waiting in silence. Results are read as monthly summaries (summarize_output), pictures of a day (preview_image) and the series of one pixel (pixel_series), never as arrays; only results on a latitude and longitude grid are read (those of these runs, and of the Python package with its default --crs). Paths outside the allowed folders are refused."
 )]
 impl ServerHandler for Server {}
 

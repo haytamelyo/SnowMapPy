@@ -43,7 +43,8 @@ source .venv/bin/activate   # Linux/macOS
 .venv\Scripts\activate      # Windows
 
 # Build the compiled core and install the package into this environment
-pip install maturin
+# (psutil and pillow are for the checks in bench/)
+pip install maturin psutil pillow
 maturin develop --release
 
 # Check
@@ -98,8 +99,8 @@ cargo test -p snowmappy-core -p snowmappy-ee -p snowmappy-jobs -p snowmappy-mcp
 
     ```bash
     python -m venv .venv-ref
-    .venv-ref/bin/pip install -c bench/reference-constraints.txt SnowMapPy==0.0.1
-    # Windows: .venv-ref\Scripts\pip install -c bench/reference-constraints.txt SnowMapPy==0.0.1
+    .venv-ref/bin/pip install -c bench/reference-constraints.txt SnowMapPy==0.0.1 psutil
+    # Windows: .venv-ref\Scripts\pip install -c bench/reference-constraints.txt SnowMapPy==0.0.1 psutil
     ```
 
     `bench/reference-constraints.txt` pins the dependency versions that 0.0.1 is checked with. Without it, a fresh install pulls xee 0.1, which 0.0.1's loader cannot use.
@@ -112,6 +113,17 @@ cargo test -p snowmappy-core -p snowmappy-ee -p snowmappy-jobs -p snowmappy-mcp
     ```
 
     The `synthetic` mode makes realistic MODIS-like inputs without Earth Engine. The inputs go to `bench/fixtures/NAME/`, and the golden outputs of the 9 option combinations go to `bench/golden/NAME/<method>_<spatial>/`. The `gee` mode (`--project`, `--shapefile`, `--start`, `--end`) downloads a real region instead, and needs an Earth Engine sign-in. Both folders are ignored by git.
+
+    The checks in `bench/` default to these fixtures (CI makes its own set, in `.github/workflows/ci.yml`):
+
+    ```bash
+    .venv-ref/bin/python bench/make_fixtures.py synthetic --name synth_small --size 17x23 --days 12 --seed 1
+    .venv-ref/bin/python bench/make_fixtures.py synthetic --name synth_terra --size 80x90 --days 40 --seed 5 --no-aqua
+    .venv-ref/bin/python bench/make_fixtures.py synthetic --name synth_edge --size 150x200 --days 60 --seed 3 --edge
+    .venv-ref/bin/python bench/make_fixtures.py synthetic --name synth_odd --size 300x413 --days 75 --seed 7
+    .venv-ref/bin/python bench/make_fixtures.py synthetic --name synth256
+    .venv-ref/bin/python bench/make_fixtures.py synthetic --name synth256_1920 --days 1920 --combos nearest_old
+    ```
 
 3. Check the new code against the golden outputs, in the development environment:
 

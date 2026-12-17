@@ -96,6 +96,14 @@ pub fn inspect(input: &Path) -> Res<Value> {
     if let Some(missing) = ["MOD.zarr", "MOD_class.zarr", "DEM.zarr"].iter().find(|n| !input.join(n).is_dir()) {
         return Err(format!("{missing} not found in {}", input.display()).into());
     }
+    // a run labels its grid EPSG:4326: inputs saved in a projected system (metres under the
+    // names lat and lon, with the `spatial_ref` rioxarray writes) would be labelled wrongly
+    let dem = std::sync::Arc::new(zarrs::filesystem::FilesystemStore::new(input.join("DEM.zarr"))?);
+    if let Ok(saved) = zarrs::array::Array::open(dem, "/spatial_ref")
+        && saved.attributes().get("crs_wkt").and_then(Value::as_str).is_some_and(|wkt| wkt.starts_with("PROJCS") || wkt.starts_with("PROJCRS"))
+    {
+        return Err(format!("{} was saved in a projected coordinate system: runs read inputs saved with the default --crs (EPSG:4326)", input.display()).into());
+    }
     let source = Cached::in_dir(input, None)?;
     let times = source.terra_times();
     let (first, last) = (*times.first().ok_or("no Terra image")?, times[times.len() - 1]);
@@ -107,12 +115,13 @@ pub fn inspect(input: &Path) -> Res<Value> {
 
 /// Check a request and fill in its defaults: what `job.json` holds (with `input`, what
 /// `inspect` found). Runs nothing.
-/// Inputs: `shapefile` (a region in WGS 84), `start` and `end` (YYYY-MM-DD), downloaded from
-/// Earth Engine under the signed-in account; or `from_cached` (a folder of raw stores).
+/// Inputs: `shapefile` (a region in any coordinate system, with its .prj), `start` and `end`
+/// (YYYY-MM-DD), downloaded from Earth Engine under the signed-in account; or `from_cached` (a
+/// folder of raw stores saved in EPSG:4326).
 /// Other keys: `out_dir`, `name` (default "out"), `method`
 /// (nearest, linear, cubic), `spatial` (elevation_mean, neighbor_based, none), `dtype`
 /// (float16, float32, float64, uint8), `threads` (compute threads; 0, the default: all cores),
-/// `crs` (EPSG:4326 only for now), `overwrite`, `follow` (keep the result up to date: no `end`;
+/// `crs` (EPSG:4326 only), `overwrite`, `follow` (keep the result up to date: no `end`;
 /// from Earth Engine, a `start` at least 10 days back) and with it `until` (the last output day
 /// to add).
 pub fn validate(request: &Value) -> Res<Value> {
@@ -141,14 +150,14 @@ pub fn validate(request: &Value) -> Res<Value> {
             let b = if follow {
                 // the first run then always has the 6 days a window needs
                 if a > today() - 10 {
-                    return Err(format!("A run kept up to date starts at least 10 days back: choose a From on or before {}", iso(today() - 10)).into());
+                    return Err(format!("A run kept up to date starts at least 10 days back: choose a start date on or before {}", iso(today() - 10)).into());
                 }
                 // Earth Engine is at times further behind (15 days on 2026-12-16): asked when it
                 // can be, so the run waits for no image; offline or signed out, the run says so
                 if let Ok(latest) = earth_latest()
                     && a > latest - 6
                 {
-                    return Err(format!("Earth Engine's newest MODIS day is {}, and a run needs 6 days from its From: choose a From on or before {}", iso(latest), iso(latest - 6)).into());
+                    return Err(format!("Earth Engine's newest MODIS day is {}, and a run needs 6 days from its start: choose a start date on or before {}", iso(latest), iso(latest - 6)).into());
                 }
                 follow_end(until) // the first run's, as far as can be known without asking Earth Engine
             } else {
@@ -209,7 +218,7 @@ pub fn validate(request: &Value) -> Res<Value> {
     };
     let crs = text(request, "crs", "EPSG:4326")?;
     if crs != "EPSG:4326" {
-        return Err(format!("crs {crs}: jobs run in EPSG:4326 only for now (the Python package handles other coordinate systems)").into());
+        return Err(format!("crs {crs}: jobs run in EPSG:4326 (the Python package handles other coordinate systems)").into());
     }
     let overwrite = request["overwrite"].as_bool().unwrap_or(false);
     let output = Path::new(out_dir).join(format!("{name}.zarr"));
@@ -242,8 +251,8 @@ fn output_of(request: &Value) -> PathBuf {
     Path::new(request["out_dir"].as_str().unwrap_or_default()).join(format!("{}.zarr", request["name"].as_str().unwrap_or_default()))
 }
 
-/// The name of the run kept up to date whose result is `<out_dir>/<name>.zarr`, however the
-/// folder is written (letter case, separators, links).
+/// The name and id of the run kept up to date whose result is `<out_dir>/<name>.zarr`,
+/// however the folder is written (letter case, separators, links).
 fn follower(jobs: &Path, out_dir: &str, name: &str) -> Option<String> {
     let output = |dir: &str, name: &str| fs::canonicalize(dir).ok().map(|d| d.join(format!("{name}.zarr")).to_string_lossy().to_lowercase());
     let wanted = output(out_dir, name)?;
@@ -251,7 +260,7 @@ fn follower(jobs: &Path, out_dir: &str, name: &str) -> Option<String> {
         let r = &job["request"];
         r["follow"] == true && output(r["out_dir"].as_str().unwrap_or_default(), r["name"].as_str().unwrap_or_default()).as_deref() == Some(wanted.as_str())
     })?;
-    Some(owner["request"]["name"].as_str().unwrap_or_default().to_owned())
+    Some(format!("{} ({})", owner["request"]["name"].as_str().unwrap_or_default(), owner["id"].as_str().unwrap_or_default()))
 }
 
 /// Replace a small file in one step. Another process may be reading it: Windows then refuses
@@ -316,7 +325,7 @@ fn spawn(worker: &[OsString], jobs: &Path, id: &str, resume: bool) -> Res<()> {
 pub fn start(jobs: &Path, request: &Value, worker: &[OsString]) -> Res<String> {
     // whatever `overwrite` says (and worded without " exists", which offers to replace it)
     if let Some(owner) = follower(jobs, text(request, "out_dir", "")?, text(request, "name", "out")?) {
-        return Err(format!("This result is kept up to date by the run {owner}. Choose another name, or delete that run first.").into());
+        return Err(format!("This result is kept up to date by the run {owner}: choose another name or folder.").into());
     }
     let request = validate(request)?;
     // the output folder, made if missing and written to once: a folder that cannot take the
@@ -798,7 +807,7 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
     let source = || -> Res<Box<dyn Source>> {
         // an update goes on from the result: it never downloads the whole series again
         if before["last_day"].is_string() && !output.exists() {
-            return Err(format!("The result is no longer at {}. Move it back, or delete this run.", output.display()).into());
+            return Err(format!("The result is no longer at {}: move it back, then resume this run.", output.display()).into());
         }
         if field("shapefile").is_empty() {
             return Ok(Box::new(Cached::in_dir(Path::new(field("from_cached")), end)?));

@@ -1,17 +1,17 @@
 """Check the public Python API of the new package against the reference's, on cached fixtures.
 
-  .venv/Scripts/python bench/api_check.py [fixture ...] [--ref-python .venv-ref/Scripts/python]
+  python bench/api_check.py [fixture ...] [--ref-python PYTHON]
 
 For each fixture (default: synth_small, synth_terra, synth_edge) x 9 option combinations, the same
 call of `modis_time_series_cloud` is made with the reference (in its own venv) and with the new
 package, on the same datasets. It checks that
-  - the store written by the new package passes both judges against the golden;
+  - the store written by the new package passes both output checks against the golden;
   - the returned dataset has the reference's dims, dtype (float64) and coordinates, and the
     values of the reference's saved store, bit for bit (NaN in the same places, same sign of
     zero); the reference itself returns the values from before the rounding to float16;
   - the returned counters dictionary is equal.
 Once per fixture, `process_modis_ndsi_cloud` runs with the Earth Engine loader replaced by the
-fixture, with and without `save_original_data`: both judges again, and the saved originals must
+fixture, with and without `save_original_data`: both output checks again, and the saved originals must
 hold the fixture's values; then the command line runs the same way. Before the fixtures, every name in `__all__` of the package and its
 two subpackages must exist with the reference's signature. Exit 0 only if everything passes.
 """
