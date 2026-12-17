@@ -10,7 +10,8 @@ its own jobs folder. Checked, through the protocol only:
   2. a run is validated, started, followed to "done", and its output passes both output checks;
   3. paths outside the allowed folders are refused (inputs, output, result, `..`, relative),
      and so are a result that already exists, inputs saved in a coordinate system other than
-     EPSG:4326, and, where Earth Engine is not ready, runs that download (started or resumed);
+     EPSG:4326, and, on a server without the Google sign-in client, runs that download (checked,
+     or resumed by a new worker: a finished one is told why it cannot be resumed);
   4. `summarize_output` equals what xarray computes for the same months;
   5. `preview_image` is a PNG of the right size, `pixel_series` equals the stored values,
      `inspect_metadata` marks file content as such;
@@ -58,9 +59,10 @@ failed, largest = [], 0
 class Host:
     """The assistant's side of the conversation: JSON-RPC, one message per line."""
 
-    def __init__(self):
+    def __init__(self, env: dict | None = None):
         command = [*SERVER, "--allow-dir", str(BENCH / "fixtures"), "--allow-dir", str(out), "--jobs", str(jobs)]
-        self.server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        self.server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                                       env=None if env is None else {**os.environ, **env})
         self.lines, self.sent = queue.Queue(), 0
         threading.Thread(target=lambda: [self.lines.put(line) for line in self.server.stdout], daemon=True).start()
         hello = self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "mcp_check", "version": "0"}})
@@ -184,20 +186,26 @@ try:
     problems += [f"{why}: {refusals[why][1]}" for why in ("inputs saved in metres", "inputs saved on another datum") if "other than EPSG:4326" not in str(refusals[why][1])]
     # a run that downloads, refused when it could only fail in its worker, with what to do instead
     worked, earth, _ = host.call("auth_status")
-    gate = 0
     if not worked or earth["earth_engine"] not in ("ready", "not ready", "not available") or (earth["earth_engine"] != "ready") != bool(earth["how_to_fix"]):
         problems.append(f"auth_status: {earth}")
-    elif earth["earth_engine"] != "ready":
-        worked, refusal, _ = host.call("validate_job", shapefile=str(out / "region.shp"), start="2020-01-01", end="2020-02-01", out_dir=str(out))
-        problems += [] if not worked and refusal.startswith(f"Earth Engine is {earth['earth_engine']} here") else [f"a download where Earth Engine is {earth['earth_engine']}: {refusal}"]
-        # a failed run that downloads, as another program sharing the jobs folder leaves it
-        (jobs / "downloaded-1").mkdir(parents=True, exist_ok=True)
-        (jobs / "downloaded-1" / "job.json").write_text(json.dumps({"shapefile": str(out / "region.shp"), "start": "2020-01-01", "end": "2020-02-01", "out_dir": str(out / "downloaded")}))
-        (jobs / "downloaded-1" / "status.json").write_text(json.dumps({"state": "failed", "heartbeat": 0}))
-        worked, refusal, _ = host.call("resume_job", job_id="downloaded-1")
-        problems += [] if not worked and refusal.startswith("Earth Engine is") else [f"resume of a download where Earth Engine is {earth['earth_engine']}: {refusal}"]
-        shutil.rmtree(jobs / "downloaded-1")
-        gate = 2
+    # a server whose sign-in client is emptied has no Earth Engine, whatever this computer has
+    bare = Host({"SNOWMAPPY_OAUTH_CLIENT_ID": "", "SNOWMAPPY_OAUTH_CLIENT_SECRET": ""})
+    try:
+        worked, none, _ = bare.call("auth_status")
+        problems += [] if worked and none["earth_engine"] == "not available" and none["how_to_fix"] else [f"auth_status without the sign-in client: {none}"]
+        worked, refusal, _ = bare.call("validate_job", shapefile=str(out / "region.shp"), start="2020-01-01", end="2020-02-01", out_dir=str(out))
+        problems += [] if not worked and refusal.startswith("Earth Engine is not available here") else [f"a download without Earth Engine: {refusal}"]
+        # runs that download, as another program sharing the jobs folder leaves them: a failed one
+        # would start a worker from here (refused), a done one is told why it cannot be resumed
+        for job, state, want in (("downloaded-1", "failed", "Earth Engine is not available here"), ("downloaded-2", "done", "only a cancelled, failed or interrupted job")):
+            (jobs / job).mkdir(parents=True)
+            (jobs / job / "job.json").write_text(json.dumps({"shapefile": str(out / "region.shp"), "start": "2020-01-01", "end": "2020-02-01", "out_dir": str(out / "downloaded")}))
+            (jobs / job / "status.json").write_text(json.dumps({"state": state, "heartbeat": 0}))
+            worked, refusal, _ = bare.call("resume_job", job_id=job)
+            problems += [] if not worked and want in refusal else [f"resume of a {state} download without Earth Engine: {refusal}"]
+            shutil.rmtree(jobs / job)
+    finally:
+        bare.close()
     worked, plan, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), overwrite=True)
     problems += [] if worked else [f"overwrite, when asked for, is refused: {plan}"]
     # a job somebody else started outside the allowed folders: seen, but not stopped or continued
@@ -209,7 +217,7 @@ try:
         worked, refusal, _ = host.call(tool, job_id=theirs)
         problems += [] if not worked and "may use" in refusal else [f"{tool} on a job outside the allowed folders: {refusal}"]
     problems += [] if seen and follow(host, theirs, ended)["state"] == "done" else ["a job started elsewhere is not seen, or was stopped"]
-    step("refusals", problems, f"{len(refusals) + 2 + gate} refused; Earth Engine {earth.get('earth_engine') if isinstance(earth, dict) else '?'}")
+    step("refusals", problems, f"{len(refusals) + 5} refused; Earth Engine here: {earth.get('earth_engine') if isinstance(earth, dict) else '?'}")
     shutil.rmtree(outside, ignore_errors=True)
 
     # 4. the summary against xarray

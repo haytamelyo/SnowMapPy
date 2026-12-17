@@ -222,12 +222,12 @@ impl Server {
     }
 
     /// A job this server may stop or continue: one that reads and writes inside the allowed
-    /// folders, whoever started it. Returns what it was asked for.
+    /// folders, whoever started it. Returns its status.
     fn mine(&self, job_id: &str) -> Res<Value> {
-        let mut status = snowmappy_jobs::status(&self.jobs, job_id)?;
+        let status = snowmappy_jobs::status(&self.jobs, job_id)?;
         let paths = ["shapefile", "from_cached", "out_dir"].map(|key| status["request"][key].as_str().unwrap_or(""));
         paths.iter().filter(|p| !p.is_empty()).try_for_each(|p| self.inside(p).map(|_| ()))?;
-        Ok(status["request"].take())
+        Ok(status)
     }
 
     fn store(&self, path: &str) -> Res<Store> {
@@ -258,7 +258,7 @@ impl Server {
             "what_it_does": "Fills the cloud gaps of daily MODIS NDSI snow cover (Terra MOD10A1 merged with Aqua MYD10A1) with a 6-day moving window: a snow line correction in space, then interpolation over time. The result is one Zarr store.",
             "inputs": "A region (a shapefile in any coordinate system, with its .prj) and dates (start, end; the end is left out): MODIS Terra and Aqua and the SRTM elevation are downloaded from Earth Engine while the run computes, which needs SnowMapPy's own Earth Engine sign-in (auth_status says whether this installation has it). Or from_cached: a folder of inputs saved by the SnowMapPy Python package (snowmappy ... --save-original, with the default --crs EPSG:4326), which needs no sign-in.",
             "method": {"nearest": "the latest clear day before it in the window, or the first clear day after it if there is none before (default; values stay whole numbers)", "linear": "a straight line between clear days", "cubic": "a curve through clear days"},
-            "spatial": {"elevation_mean": "a pixel without a clear view becomes full snow if it lies above the mean elevation of the day's full-snow pixels; skipped on a day when 60% or more of the pixels above 1000 m have no clear view, or 10 or fewer pixels show full snow (default)", "neighbor_based": "a pixel without a clear view at 1000 m or higher becomes full snow if it lies above the mean elevation of the full-snow pixels within two pixels of it", "none": "no snow line correction"},
+            "spatial": {"elevation_mean": "a pixel without a clear view becomes full snow if it lies above the mean elevation of the day's full-snow pixels; skipped on a day when no pixel lies above 1000 m, when 60% or more of those pixels have no clear view, or when 10 or fewer pixels show full snow (default)", "neighbor_based": "a pixel without a clear view at 1000 m or higher becomes full snow if it lies above the mean elevation of the full-snow pixels within two pixels of it", "none": "no snow line correction"},
             "dtype": {"float16": "default, the type of the published version", "uint8": "about a fifth smaller, same values; only with nearest"},
             "result_days": "the first 3 and the last 2 days of the inputs are window padding and are not in the result",
             "values": "NDSI snow cover from 0 to 100 (NDSI x 100, not a snow-covered fraction); no value outside the region and where no clear day was in the window; 0 below 1000 m",
@@ -313,7 +313,14 @@ impl Server {
     /// Continue a cancelled, failed or interrupted job after its last saved day. The result is the same as an uninterrupted run. For a run kept up to date, this switches its updates back on and looks for new days.
     #[tool]
     fn resume_job(&self, Parameters(JobId { job_id }): Parameters<JobId>) -> CallToolResult {
-        answer(self.mine(&job_id).and_then(|request| downloads(&request)).and_then(|_| snowmappy_jobs::resume(&self.jobs, &job_id, &self.worker)))
+        answer(self.mine(&job_id).and_then(|status| {
+            // only a run whose worker starts again from here downloads from here: switching the
+            // updates of a queued, computing or done run back on needs no Earth Engine
+            if ["cancelled", "failed", "interrupted"].contains(&status["state"].as_str().unwrap_or("")) {
+                downloads(&status["request"])?;
+            }
+            snowmappy_jobs::resume(&self.jobs, &job_id, &self.worker)
+        }))
     }
 
     /// The 50 most recent jobs of the jobs folder, newest first.
