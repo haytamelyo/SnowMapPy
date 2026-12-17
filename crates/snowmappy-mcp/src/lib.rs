@@ -315,7 +315,11 @@ impl Server {
     fn resume_job(&self, Parameters(JobId { job_id }): Parameters<JobId>) -> CallToolResult {
         answer(self.mine(&job_id).and_then(|_| {
             // a worker started again, or a look for new days, downloads from here
-            snowmappy_jobs::resume_if(&self.jobs, &job_id, &self.worker, &|status| downloads(&status["request"]))
+            let mut resumed = snowmappy_jobs::resume_if(&self.jobs, &job_id, &self.worker, &|status| downloads(&status["request"]))?;
+            if resumed["request"]["follow"] == true && resumed["state"] == "done" && downloads(&resumed["request"]).is_err() {
+                resumed["note"] = json!("its updates are on again, but this installation cannot download from Earth Engine (see auth_status), so it did not look for new days");
+            }
+            Ok(resumed)
         }))
     }
 

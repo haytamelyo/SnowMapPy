@@ -208,12 +208,14 @@ try:
             (jobs / job / "job.json").write_text(json.dumps(request))
             (jobs / job / "status.json").write_text(json.dumps({"state": state, "heartbeat": 0}))
             (jobs / job / "paused").touch()
+            folder = lambda: {f.name: f.read_bytes() for f in (jobs / job).iterdir()}
+            before = folder()
             worked, answer, _ = bare.call("resume_job", job_id=job)
-            if want:
-                problems += [] if not worked and want in answer and (jobs / job / "paused").exists() else [f"resume of a {state} download without Earth Engine: {answer}"]
-            else:
-                problems += [] if worked and answer["follow"]["on"] and not (jobs / job / "paused").exists() and not (jobs / job / "checked").exists() \
-                    else [f"updates of a done download kept up to date, switched on without Earth Engine: {answer}"]
+            if want:  # refused, and nothing in its folder changed: no worker was started
+                problems += [] if not worked and want in answer and folder() == before else [f"resume of a {state} download without Earth Engine: {answer}"]
+            else:  # only the switch of its updates changed, and the answer says no look was made
+                problems += [] if worked and answer["state"] == "done" and answer["follow"]["on"] and "did not look" in answer.get("note", "") \
+                    and folder() == {k: v for k, v in before.items() if k != "paused"} else [f"updates of a done download kept up to date, switched on without Earth Engine: {answer}"]
             shutil.rmtree(jobs / job)
     finally:
         bare.close()
