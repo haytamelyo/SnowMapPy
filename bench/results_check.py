@@ -1,4 +1,4 @@
-"""Check what the app's map reads back from a result (crates/snowmappy-jobs/src/results.rs).
+"""Check what the result reader reads back from a result (crates/snowmappy-jobs/src/results.rs).
 
   .venv/Scripts/python bench/results_check.py [--fixtures synth256 synth_odd synth_small]
 

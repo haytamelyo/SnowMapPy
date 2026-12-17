@@ -54,8 +54,9 @@ struct Api {
 }
 
 /// Where PROJ's libraries and data (proj.db and grids) are: `proj/bin` and `proj/share` next to
-/// the program, as the app ships them; or, for the Python package, the site-packages folder of
-/// a pyproj wheel (`pyproj.libs`, `pyproj/proj_dir/share/proj`), named by SNOWMAPPY_PROJ_DIR.
+/// the program, for a program that ships them; or, for the Python package, the site-packages
+/// folder of a pyproj wheel (`pyproj.libs`, `pyproj/proj_dir/share/proj`), named by
+/// SNOWMAPPY_PROJ_DIR.
 fn folder() -> Option<(PathBuf, PathBuf)> {
     let exe = std::env::current_exe().ok()?;
     let near = exe.ancestors().skip(1).take(3).map(|d| d.join("proj"));

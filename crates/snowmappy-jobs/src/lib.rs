@@ -1,5 +1,5 @@
-//! Jobs on disk: one folder per job under a jobs folder that the desktop
-//! app, the MCP server and the command line share. A job runs in its own worker process, so it
+//! Jobs on disk: one folder per job under a jobs folder that the MCP server, the command
+//! line and other programs share. A job runs in its own worker process, so it
 //! outlives whoever started it; everything known about a job is read from its folder:
 //!
 //!   job.json       the validated request, written once (no token, no project id)
@@ -12,7 +12,7 @@
 //! A run kept up to date (`follow`) grows as the source gets days; it also has:
 //!   paused         empty marker: its updates are off
 //!   updates.jsonl  one line per update that added days: {"at", "first", "last", "days"}
-//!   seen           how many of those lines the person has seen (the app writes it)
+//!   seen           how many of those lines the person has seen (set by the program showing them)
 //!   checked        the last look for new days: {"at", "latest", "error"?: {"kind", "message", "at"}}
 //!   fsc.json       stores of fractional snow cover that grow with it: [{"out", "snow"}] (`fsc`)
 //!
@@ -564,7 +564,7 @@ fn earth_latest() -> Result<i64, (&'static str, String)> {
     };
     match ask() {
         Ok(Some(day)) => Ok(day),
-        Ok(None) => Err(("signin", "not signed in to Earth Engine: sign in on the Earth Engine account page".into())),
+        Ok(None) => Err(("signin", "not signed in to Earth Engine".into())),
         Err(e) => {
             let e = e.to_string();
             let kind = if e.contains(snowmappy_ee::auth::SIGN_IN_ENDED) {

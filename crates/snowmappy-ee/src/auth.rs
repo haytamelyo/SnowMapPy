@@ -1,5 +1,5 @@
 //! Google sign-in for Earth Engine, as an installed app (RFC 8252): the person signs in on
-//! Google's page in their own browser; the app gets a code back on a one-time local address,
+//! Google's page in their own browser; the program gets a code back on a one-time local address,
 //! proven with PKCE, and exchanges it for tokens.
 //!
 //! What is kept, and where: the refresh token and the chosen Cloud project, in the system's
@@ -76,10 +76,10 @@ pub fn set_project(project: &str) -> Res<()> {
 
 pub fn project() -> Res<String> {
     let account: Value = stored("account")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
-    account["project"].as_str().map(str::to_owned).ok_or_else(|| "no Earth Engine project is chosen: choose one on the Earth Engine account page".into())
+    account["project"].as_str().map(str::to_owned).ok_or_else(|| "no Cloud project is chosen for the Earth Engine downloads".into())
 }
 
-/// Sign in: opens Google's page through `open` (the app passes the system browser), waits for
+/// Sign in: opens Google's page through `open` (the caller passes the system browser), waits for
 /// the answer on a one-time local address, and stores the refresh token. `cancel` stops the wait.
 pub fn sign_in(open: impl Fn(&str) -> Res<()>, cancel: &AtomicBool) -> Res<Value> {
     let (id, secret) = client()?;
@@ -163,7 +163,7 @@ pub trait Tokens: Send + Sync {
 
 /// What a refused refresh says: Google ends a sign-in when it is withdrawn, and after 7 days for
 /// a client still in testing. The stored token stays (a new sign-in replaces it).
-pub const SIGN_IN_ENDED: &str = "the Earth Engine sign-in has ended: sign in again on the Earth Engine account page, then resume the run";
+pub const SIGN_IN_ENDED: &str = "the Earth Engine sign-in has ended: sign in again, then resume the run";
 
 #[derive(Default)]
 pub struct Account(Mutex<Option<(String, Instant)>>);
@@ -177,7 +177,7 @@ impl Tokens for Account {
             return Ok(token.clone());
         }
         let (id, secret) = client()?;
-        let refresh = stored("refresh")?.ok_or("not signed in to Earth Engine: sign in on the Earth Engine account page")?;
+        let refresh = stored("refresh")?.ok_or("not signed in to Earth Engine")?;
         let answer = post_form(TOKEN, &[("refresh_token", &refresh), ("client_id", &id), ("client_secret", &secret), ("grant_type", "refresh_token")])
             .map_err(|e| if e.to_string().contains("invalid_grant") { SIGN_IN_ENDED.into() } else { e })?;
         let token = answer["access_token"].as_str().ok_or("Google gave no access token")?.to_owned();

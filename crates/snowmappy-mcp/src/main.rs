@@ -1,4 +1,4 @@
-//! The MCP server as a program of its own, installed next to the desktop app (see `lib.rs`).
+//! The MCP server as a program of its own (see `lib.rs`).
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

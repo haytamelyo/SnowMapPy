@@ -1,6 +1,6 @@
-//! Development tool: runs a command (the reference, to compare its downloads with ours) under the account
-//! signed in to SnowMapPy. The command gets a fresh access token and the project in its
-//! environment (SNOWMAPPY_EE_TOKEN, SNOWMAPPY_EE_PROJECT); its output goes to LOG with both
+//! Development tool: runs a command (the reference, to compare its downloads with ours) under
+//! the account signed in to SnowMapPy. The command gets a fresh access token and the project in
+//! its environment (SNOWMAPPY_EE_TOKEN, SNOWMAPPY_EE_PROJECT); its output goes to LOG with both
 //! taken out. Nothing is written anywhere else.
 //! `cargo run --example with_ee -- LOG COMMAND ARGS...`
 use std::process::Command;

@@ -185,7 +185,7 @@ fn explain(code: u16, said: &str) -> String {
     } else if code == 403 && (s.contains("has not been used") || s.contains("disabled")) {
         "the Earth Engine API is off in this Cloud project: turn it on at https://console.cloud.google.com/apis/library/earthengine.googleapis.com, wait a minute, then start again"
     } else if code == 403 {
-        "this Google account may not use this Cloud project with Earth Engine: choose one of your own projects on the Earth Engine account page"
+        "this Google account may not use this Cloud project with Earth Engine: choose one of your own projects"
     } else if code == 429 {
         BUSY
     } else if code >= 500 {

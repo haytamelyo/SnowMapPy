@@ -82,7 +82,8 @@ from compare_outputs import compare, same_bits
 ap = argparse.ArgumentParser()
 ap.add_argument("fixtures", nargs="*", default=["synth_small", "synth_terra"])
 ap.add_argument("--crs", default="EPSG:32629")
-ap.add_argument("--ref-python", default=str(BENCH.parent / ".venv-ref/Scripts/python"))
+ref_python = BENCH.parent / ".venv-ref" / ("Scripts" if sys.platform == "win32" else "bin") / "python"
+ap.add_argument("--ref-python", default=str(ref_python))
 a = ap.parse_args()
 
 

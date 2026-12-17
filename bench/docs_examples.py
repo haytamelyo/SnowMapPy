@@ -1,7 +1,7 @@
 """Static look at the Python examples in docs/ and README.md: do their calls fit the public signatures?
 
-Run with the reference's interpreter, so the signatures are the reference's:
-  .venv-ref/Scripts/python -I bench/docs_examples.py
+It imports SnowMapPy: run it in the development environment.
+  python bench/docs_examples.py
 """
 import ast
 import importlib

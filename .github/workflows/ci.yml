@@ -1,6 +1,6 @@
 # Build the core, the Python package, the job runner and the MCP server on Windows, Linux and
 # macOS, and hold them to SnowMapPy 0.0.1 (haytamelyo/SnowMapPy @ 5e13e83): output values bit
-# for bit, metadata as bench/check_metadata.py requires. Wheels for release are built by release.yml.
+# for bit, metadata as bench/check_metadata.py requires. release.yml builds the release wheels.
 
 name: CI
 

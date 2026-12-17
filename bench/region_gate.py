@@ -14,7 +14,8 @@ import numpy as np, geopandas as gpd, shapely
 
 ap = argparse.ArgumentParser()
 ap.add_argument("folder")
-ap.add_argument("--tool", default=str(Path(__file__).resolve().parents[1] / "target/release/examples/reproject.exe"))
+exe = "reproject.exe" if sys.platform == "win32" else "reproject"
+ap.add_argument("--tool", default=str(Path(__file__).resolve().parents[1] / "target/release/examples" / exe))
 a = ap.parse_args()
 
 samples = {}

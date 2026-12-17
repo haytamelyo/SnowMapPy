@@ -1,4 +1,4 @@
-//! Reading a result back, for the app's map and for agents: what a store holds, one day as a
+//! Reading a result back, for maps and for agents: what a store holds, one day as a
 //! picture, one pixel as a series, the region day by day; and saving days as a GeoTIFF or a
 //! NetCDF file, the region's series or a pixel as a CSV file, the fractional snow cover as a
 //! Zarr store of its own. Nothing here defines or changes a stored value: fractional snow cover

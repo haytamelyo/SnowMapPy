@@ -1,6 +1,6 @@
-"""Puts PROJ next to the programs: the PROJ 9.5.1 libraries and data shipped in the pyproj
-3.7.2 wheel, the very build the reference's geopandas uses, so that a region file in another
-coordinate system is converted to the same bits.
+"""Puts PROJ next to the programs, on Windows x64: the PROJ 9.5.1 libraries and data shipped in
+the pyproj 3.7.2 wheel, the very build the reference's geopandas uses, so that a region file in
+another coordinate system is converted to the same bits.
 
     python crates/snowmappy-ee/fetch_proj.py [OUT]      (default: target/proj)
 

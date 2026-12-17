@@ -1,5 +1,5 @@
 //! Command line of the job manager; also the worker process (`job-run`, started by `start`
-//! and `resume`). The desktop app and the MCP server call the same library.
+//! and `resume`). The MCP server calls the same library.
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -219,7 +219,8 @@ def print_error(message):
 def _redact(text, project_name=None):
     """The text with the Cloud project id taken out, and the project number that Google's
     messages sometimes give ("project 123456789012", "projects/123456789012",
-    "project_number:123456789012"), as the desktop app does before showing an error."""
+    "project_number:123456789012"), as the Earth Engine client of the MCP server's runs does
+    (crates/snowmappy-ee/src/rest.rs)."""
     text = str(text)
     if project_name:
         text = text.replace(str(project_name), '<project>')

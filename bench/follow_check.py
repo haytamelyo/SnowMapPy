@@ -4,7 +4,7 @@
 
 A copy of a cached fixture in a temporary folder is cut to its first days (the `shape` of its
 arrays with a time dimension; the chunks stay), a follow run is started on it, then the copy is
-grown and `check` run, as the desktop app does when Earth Engine has new days. Checked:
+grown and `check` run, as when Earth Engine has new days. Checked:
   1. the first run, then updates across a 32-day block, from a length that is a multiple of 32,
      of one day, and of none (no update, no line); each result holds, byte for byte (data files
      and counters CSV), what a fresh follow run of the same days holds;

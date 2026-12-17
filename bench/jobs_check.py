@@ -3,7 +3,7 @@
   .venv/Scripts/python bench/jobs_check.py [--long synth256_1920] [--long-threads 0] [--short synth256]
 
 A job is a folder on disk run by its own worker process. Checked here, through the command line
-only (what the desktop app and the MCP server will call):
+only (what the MCP server calls):
   1. a job runs to "done" after the command that started it has returned, and its output
      passes both judges;
   2. a cancelled job stops with a readable part, reads "cancelled", and after `resume` ends
