@@ -106,8 +106,8 @@ for seed in range(6):
     for method in ["nearest","linear","cubic"]:
         for spatial in ["old","new","none"]:
             (a,ca),(b,cb)=run_ref(*data,method,spatial),run_fast(*data,method,spatial)
-            a16,b16=a.astype(np.float16),b.astype(np.float16)
-            same=np.array_equal(a.view(np.uint64),b.view(np.uint64)) or np.array_equal(np.nan_to_num(a,nan=-9),np.nan_to_num(b,nan=-9))
+            # the same bits (so -0.0 is not 0.0), NaN in the same places
+            same=a.shape==b.shape and bool(np.all((a.view(np.uint64)==b.view(np.uint64))|(np.isnan(a)&np.isnan(b))))
             c_ok=all(ca[k]==cb[k] for k in cb)
             if not(same and c_ok): bad+=1; print("MISMATCH",seed,method,spatial,same,c_ok)
 print("combos tested:",6*9,"mismatches:",bad)

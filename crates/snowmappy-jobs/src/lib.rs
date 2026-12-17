@@ -451,20 +451,24 @@ pub fn cancel(jobs: &Path, id: &str) -> Res<Value> {
     status(jobs, id)
 }
 
-/// Switch the updates of a run kept up to date back on: a cancelled, failed or interrupted run
-/// is resumed, a done one is checked for new days at once, and a queued or computing one goes on
-/// (a stop asked a moment ago is taken back).
-fn unpause(jobs: &Path, id: &str, worker: &[OsString]) -> Res<Value> {
-    let current = status(jobs, id)?;
+/// Switch the updates of a run kept up to date (`current`: its status) back on: a cancelled,
+/// failed or interrupted run is resumed, a done one is checked for new days at once, and a queued
+/// or computing one goes on (a stop asked a moment ago is taken back). A done run that `may_start`
+/// refuses is switched back on without that check.
+fn unpause(jobs: &Path, id: &str, worker: &[OsString], current: &Value, may_start: &dyn Fn(&Value) -> Res<()>) -> Res<Value> {
+    let state = current["state"].as_str().unwrap_or("");
+    let restart = ["cancelled", "failed", "interrupted"].contains(&state);
+    if restart {
+        may_start(current)?;
+    }
+    let look = state == "done" && may_start(current).is_ok();
     let dir = folder(jobs, id)?;
     let _ = fs::remove_file(dir.join("paused"));
     let _ = fs::remove_file(dir.join("cancel"));
-    match current["state"].as_str().unwrap_or("") {
-        "cancelled" | "failed" | "interrupted" => requeue(jobs, id, worker, &current)?,
-        "done" => {
-            check(jobs, worker, Some(id))?;
-        }
-        _ => {}
+    if restart {
+        requeue(jobs, id, worker, current)?;
+    } else if look {
+        check(jobs, worker, Some(id))?;
     }
     status(jobs, id)
 }
@@ -472,14 +476,22 @@ fn unpause(jobs: &Path, id: &str, worker: &[OsString]) -> Res<Value> {
 /// Go on with a cancelled, failed or interrupted job from what its output already holds. A run
 /// kept up to date is unpaused (`unpause`).
 pub fn resume(jobs: &Path, id: &str, worker: &[OsString]) -> Res<Value> {
+    resume_if(jobs, id, worker, &|_| Ok(()))
+}
+
+/// `resume`, where `may_start` is asked, with the status acted on, before the run's worker is
+/// started again or Earth Engine asked for new days; what it refuses is not done. For a program
+/// that cannot download, as the Python package's MCP server: its error is the answer.
+pub fn resume_if(jobs: &Path, id: &str, worker: &[OsString], may_start: &dyn Fn(&Value) -> Res<()>) -> Res<Value> {
     let current = status(jobs, id)?;
     if current["request"]["follow"] == true {
-        return unpause(jobs, id, worker);
+        return unpause(jobs, id, worker, &current, may_start);
     }
     let state = current["state"].as_str().unwrap_or("");
     if !["cancelled", "failed", "interrupted"].contains(&state) {
         return Err(format!("job {id} is {state}: only a cancelled, failed or interrupted job can be resumed").into());
     }
+    may_start(&current)?;
     requeue(jobs, id, worker, &current)?;
     status(jobs, id)
 }

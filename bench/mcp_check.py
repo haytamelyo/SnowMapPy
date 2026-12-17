@@ -11,7 +11,8 @@ its own jobs folder. Checked, through the protocol only:
   3. paths outside the allowed folders are refused (inputs, output, result, `..`, relative),
      and so are a result that already exists, inputs saved in a coordinate system other than
      EPSG:4326, and, on a server without the Google sign-in client, runs that download (checked,
-     or resumed by a new worker: a finished one is told why it cannot be resumed);
+     or resumed by a new worker); a finished one kept up to date has its updates switched back on
+     there, without a look for new days (no error left in its folder);
   4. `summarize_output` equals what xarray computes for the same months;
   5. `preview_image` is a PNG of the right size, `pixel_series` equals the stored values,
      `inspect_metadata` marks file content as such;
@@ -196,13 +197,23 @@ try:
         worked, refusal, _ = bare.call("validate_job", shapefile=str(out / "region.shp"), start="2020-01-01", end="2020-02-01", out_dir=str(out))
         problems += [] if not worked and refusal.startswith("Earth Engine is not available here") else [f"a download without Earth Engine: {refusal}"]
         # runs that download, as another program sharing the jobs folder leaves them: a failed one
-        # would start a worker from here (refused), a done one is told why it cannot be resumed
-        for job, state, want in (("downloaded-1", "failed", "Earth Engine is not available here"), ("downloaded-2", "done", "only a cancelled, failed or interrupted job")):
+        # would start a worker from here (refused, its updates left off), a done one is told why it
+        # cannot be resumed, and a done one kept up to date is switched back on without a look
+        region = {"shapefile": str(out / "region.shp"), "start": "2020-01-01", "out_dir": str(out / "downloaded")}
+        for job, request, state, want in (("downloaded-1", {**region, "end": "2020-02-01"}, "failed", "Earth Engine is not available here"),
+                                          ("downloaded-2", {**region, "end": "2020-02-01"}, "done", "only a cancelled, failed or interrupted job"),
+                                          ("downloaded-3", {**region, "follow": True}, "failed", "Earth Engine is not available here"),
+                                          ("downloaded-4", {**region, "follow": True}, "done", None)):
             (jobs / job).mkdir(parents=True)
-            (jobs / job / "job.json").write_text(json.dumps({"shapefile": str(out / "region.shp"), "start": "2020-01-01", "end": "2020-02-01", "out_dir": str(out / "downloaded")}))
+            (jobs / job / "job.json").write_text(json.dumps(request))
             (jobs / job / "status.json").write_text(json.dumps({"state": state, "heartbeat": 0}))
-            worked, refusal, _ = bare.call("resume_job", job_id=job)
-            problems += [] if not worked and want in refusal else [f"resume of a {state} download without Earth Engine: {refusal}"]
+            (jobs / job / "paused").touch()
+            worked, answer, _ = bare.call("resume_job", job_id=job)
+            if want:
+                problems += [] if not worked and want in answer and (jobs / job / "paused").exists() else [f"resume of a {state} download without Earth Engine: {answer}"]
+            else:
+                problems += [] if worked and answer["follow"]["on"] and not (jobs / job / "paused").exists() and not (jobs / job / "checked").exists() \
+                    else [f"updates of a done download kept up to date, switched on without Earth Engine: {answer}"]
             shutil.rmtree(jobs / job)
     finally:
         bare.close()
@@ -217,7 +228,7 @@ try:
         worked, refusal, _ = host.call(tool, job_id=theirs)
         problems += [] if not worked and "may use" in refusal else [f"{tool} on a job outside the allowed folders: {refusal}"]
     problems += [] if seen and follow(host, theirs, ended)["state"] == "done" else ["a job started elsewhere is not seen, or was stopped"]
-    step("refusals", problems, f"{len(refusals) + 5} refused; Earth Engine here: {earth.get('earth_engine') if isinstance(earth, dict) else '?'}")
+    step("refusals", problems, f"{len(refusals) + 6} refused; Earth Engine here: {earth.get('earth_engine') if isinstance(earth, dict) else '?'}")
     shutil.rmtree(outside, ignore_errors=True)
 
     # 4. the summary against xarray

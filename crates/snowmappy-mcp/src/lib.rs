@@ -310,16 +310,12 @@ impl Server {
         answer(self.mine(&job_id).and_then(|_| snowmappy_jobs::cancel(&self.jobs, &job_id)))
     }
 
-    /// Continue a cancelled, failed or interrupted job after its last saved day. The result is the same as an uninterrupted run. For a run kept up to date, this switches its updates back on and looks for new days.
+    /// Continue a cancelled, failed or interrupted job after its last saved day. The result is the same as an uninterrupted run. For a run kept up to date, this switches its updates back on and looks for new days, where this installation can download them.
     #[tool]
     fn resume_job(&self, Parameters(JobId { job_id }): Parameters<JobId>) -> CallToolResult {
-        answer(self.mine(&job_id).and_then(|status| {
-            // only a run whose worker starts again from here downloads from here: switching the
-            // updates of a queued, computing or done run back on needs no Earth Engine
-            if ["cancelled", "failed", "interrupted"].contains(&status["state"].as_str().unwrap_or("")) {
-                downloads(&status["request"])?;
-            }
-            snowmappy_jobs::resume(&self.jobs, &job_id, &self.worker)
+        answer(self.mine(&job_id).and_then(|_| {
+            // a worker started again, or a look for new days, downloads from here
+            snowmappy_jobs::resume_if(&self.jobs, &job_id, &self.worker, &|status| downloads(&status["request"]))
         }))
     }
 
