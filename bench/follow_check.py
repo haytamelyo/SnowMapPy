@@ -33,7 +33,8 @@ grown and `check` run, as when Earth Engine has new days. Checked:
  11. an input day changed after it was used (an image Earth Engine adds late) is taken in by the
      next update (its last stored days are computed again): the result equals a fresh run;
  12. a run started with relative paths grows when `check` runs from another folder; a store of
-     fractional snow cover on a drive that is not there stays in fsc.json, said not reachable.
+     fractional snow cover on a drive that is not there stays in fsc.json, said not reachable;
+ 13. an update started while a store of fractional snow cover is saved waits for it, then runs.
 Exit 0 only if everything passes.
 """
 import argparse
@@ -275,6 +276,17 @@ try:
     p += updated(wait(jobs, M), 201) + checked(201) + same_as_fresh(201)
     step("update cancelled before its first block", p, f"{kept} days kept, then {size(held)}")
 
+    # 13. a store of fractional snow cover is being saved from the result: the update waits for it
+    grow(210)
+    lock = hold(jobs / M / "saving")
+    answer = ok(jobs, "check")
+    time.sleep(3)  # longer than a worker waits for its own lock
+    s = ok(jobs, "status", M)
+    p = [] if answer["started"] == [M] and s["state"] == "queued" else [f"while the store is saved: {answer} {s['state']} {s.get('error')}"]
+    release(lock)
+    p += updated(wait(jobs, M), 210) + checked(210) + same_as_fresh(210)
+    step("an update waits for a store being saved", p)
+
     # 4. paused, then resumed
     s = ok(jobs, "cancel", M)
     p = [] if s["state"] == "done" and not s["follow"]["on"] and not s["follow"]["active"] else [f"pause: {s['state']} {s['follow']}"]
@@ -417,4 +429,4 @@ try:
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
-sys.exit(0 if all(results) and len(results) == 20 else 1)
+sys.exit(0 if all(results) and len(results) == 21 else 1)

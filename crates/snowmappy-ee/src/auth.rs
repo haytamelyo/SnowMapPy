@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use snowmappy_core::Res;
 
 const SERVICE: &str = "SnowMapPy Earth Engine";
-const SCOPES: &str = "openid email https://www.googleapis.com/auth/earthengine.readonly";
+const EARTH_ENGINE: &str = "https://www.googleapis.com/auth/earthengine.readonly";
 const AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const REVOKE: &str = "https://oauth2.googleapis.com/revoke";
@@ -133,7 +133,7 @@ pub fn sign_in(open: impl Fn(&str) -> Res<()>, cancel: &AtomicBool) -> Res<Value
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
     let url = format!(
         "{AUTH}?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={challenge}&code_challenge_method=S256&state={state}&access_type=offline&prompt=consent",
-        enc(&id), enc(&redirect), enc(SCOPES)
+        enc(&id), enc(&redirect), enc(&format!("openid email {EARTH_ENGINE}"))
     );
     open(&url)?;
 
@@ -171,15 +171,33 @@ pub fn sign_in(open: impl Fn(&str) -> Res<()>, cancel: &AtomicBool) -> Res<Value
     if param(&query, "state").as_deref() != Some(state.as_str()) {
         return Err("the answer to the sign-in did not come from this request; nothing was stored".into());
     }
-    let code = param(&query, "code").ok_or_else(|| format!("Google refused the sign-in: {}", param(&query, "error").unwrap_or_default()))?;
+    let code = param(&query, "code").ok_or_else(|| refusal(&param(&query, "error").unwrap_or_default()))?;
     let answer = post_form(TOKEN, &[("code", &code), ("client_id", &id), ("client_secret", &secret), ("redirect_uri", &redirect), ("grant_type", "authorization_code"), ("code_verifier", &verifier)])?;
     let refresh = answer["refresh_token"].as_str().ok_or("Google gave no refresh token")?;
+    if !granted(&answer) {
+        return Err("SnowMapPy was not given access to Earth Engine, so you are not signed in: try again, and tick the Earth Engine box on Google's page".into());
+    }
     let email = answer["id_token"].as_str().and_then(|t| t.split('.').nth(1)).and_then(|p| B64.decode(p.trim_end_matches('=')).ok()).and_then(|j| serde_json::from_slice::<Value>(&j).ok()).map(|c| c["email"].clone()).unwrap_or(Value::Null);
     entry("refresh")?.set_password(refresh)?;
     let mut account: Value = stored("account")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
     account["email"] = email;
     entry("account")?.set_password(&account.to_string())?;
     status()
+}
+
+/// Whether the person gave access to Earth Engine: Google's page can show a box for it, which may
+/// be left empty. An answer that lists no scopes gives all that were asked for.
+fn granted(answer: &Value) -> bool {
+    answer["scope"].as_str().is_none_or(|given| given.split(' ').any(|scope| scope == EARTH_ENGINE))
+}
+
+/// Why Google's page sent the person back without a code, in words.
+fn refusal(error: &str) -> String {
+    match error {
+        "access_denied" => "the sign-in was cancelled on Google's page".into(),
+        "admin_policy_enforced" => "the administrator of this Google account does not allow SnowMapPy: ask them, or sign in with another account".into(),
+        error => format!("Google refused the sign-in: {error}"),
+    }
 }
 
 /// Sign out: Google forgets the grant, and this computer forgets the token. The project choice stays.
@@ -275,4 +293,18 @@ fn dec(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sign_in_without_earth_engine_is_not_kept() {
+        let all = "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/earthengine.readonly";
+        assert!(granted(&json!({"scope": all})));
+        assert!(granted(&json!({})), "no list: all that were asked for");
+        assert!(!granted(&json!({"scope": "openid https://www.googleapis.com/auth/userinfo.email"})), "the box was left empty");
+        assert!(!granted(&json!({"scope": ""})));
+    }
 }

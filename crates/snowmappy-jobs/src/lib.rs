@@ -15,6 +15,7 @@
 //!   seen           how many of those lines the person has seen (set by the program showing them)
 //!   checked        the last look for new days: {"at", "latest", "error"?: {"kind", "message", "at"}}
 //!   fsc.json       stores of fractional snow cover that grow with it: [{"out", "snow"}] (`fsc`)
+//!   saving         held while such a store is saved, and by the worker while it computes
 //!
 //! States: queued, computing, done, failed, cancelled, and interrupted (the worker is gone and
 //! the job is not finished). Cancelled, failed and interrupted jobs can be resumed; a done run
@@ -512,8 +513,9 @@ fn requeue(jobs: &Path, id: &str, worker: &[OsString], before: &Value) -> Res<()
 /// from Earth Engine, 3 days before its newest image (one request for all runs) and, from saved
 /// inputs, 2 days before their last Terra day; never after `until`. A done run, and a failed one
 /// whose result still holds its last day or is gone, are not run again until their source has a
-/// newer day, unless the failure may pass by itself (Earth Engine busy, no connection); an
-/// interrupted one whose result holds more than its status says is resumed.
+/// newer day, unless the failure may pass by itself (Earth Engine busy, no connection) or was a
+/// sign-in that ended, as there is one again; an interrupted one whose result holds more than its
+/// status says is resumed.
 /// Each run looked at gets `checked`: a success sets `at` and `latest` (the source's newest day)
 /// and clears `error`; a failure, of the check or of starting the run, keeps the last success
 /// and sets `error`. Returns the runs started, and the kind of the first failure: `offline`,
@@ -541,7 +543,8 @@ pub fn check(jobs: &Path, worker: &[OsString], only: Option<&str>) -> Res<Value>
                 // itself, is tried again at once; one whose result is gone waits for a newer day,
                 // like a done run
                 let held_day = held.map(iso);
-                let stuck = state == "failed" && !snowmappy_ee::rest::passing(run["error"].as_str().unwrap_or_default()) && (held.is_none() || held_day.as_deref() == run["last_day"].as_str());
+                let error = run["error"].as_str().unwrap_or_default();
+                let stuck = state == "failed" && !snowmappy_ee::rest::passing(error) && kind(error) != "signin" && (held.is_none() || held_day.as_deref() == run["last_day"].as_str());
                 let tried = checked["latest"] == iso(latest) && (state == "done" || stuck);
                 // an interrupted run whose result went further than its status says is finished by a resume
                 let behind = state == "interrupted" && held_day.as_deref() != run["last_day"].as_str();
@@ -549,7 +552,8 @@ pub fn check(jobs: &Path, worker: &[OsString], only: Option<&str>) -> Res<Value>
                 checked["at"] = json!(time::now());
                 checked["latest"] = json!(iso(latest));
                 checked.as_object_mut().map(|c| c.remove("error"));
-                if (held.is_none_or(|held| held < newest) || behind) && !tried {
+                // `paused` is looked at again: a run may be switched off or deleted while Earth Engine answers
+                if (held.is_none_or(|held| held < newest) || behind) && !tried && !dir.join("paused").exists() {
                     match requeue(jobs, id, worker, &run) {
                         Ok(()) => started.push(id.to_owned()),
                         Err(e) => {
@@ -588,17 +592,18 @@ fn earth_latest() -> Result<i64, (&'static str, String)> {
     match ask() {
         Ok(Some(day)) => Ok(day),
         Ok(None) => Err(("signin", "not signed in to Earth Engine".into())),
-        Err(e) => {
-            let e = e.to_string();
-            let kind = if e.contains(snowmappy_ee::auth::SIGN_IN_ENDED) {
-                "signin"
-            } else if e.contains("cannot reach") {
-                "offline"
-            } else {
-                "other"
-            };
-            Err((kind, e))
-        }
+        Err(e) => Err((kind(&e.to_string()), e.to_string())),
+    }
+}
+
+/// The kind of an Earth Engine failure: `signin` (Google ended the sign-in), `offline` or `other`.
+fn kind(error: &str) -> &'static str {
+    if error.contains(snowmappy_ee::auth::SIGN_IN_ENDED) {
+        "signin"
+    } else if error.contains("cannot reach") {
+        "offline"
+    } else {
+        "other"
     }
 }
 
@@ -640,12 +645,12 @@ pub mod fsc {
     /// Save the fractional snow cover of the result of the run `id`, read with `snow`, as a
     /// Zarr store at `out` (`results::Store::fsc_zarr`, whose answer this is, with
     /// `grows_with_run`): a run kept up to date grows it at each update (an entry of the same
-    /// store is replaced). Refused while the run adds days; the run's lock is held meanwhile,
-    /// so that its worker never writes the store at the same time.
+    /// store is replaced). Refused while the run adds days; an update that starts meanwhile
+    /// waits for the end of it (`saving`), so the two never write the store at the same time.
     pub fn save(jobs: &Path, id: &str, snow: &Value, out: &Path) -> Res<Value> {
         let (current, dir) = (status(jobs, id)?, folder(jobs, id)?);
-        let lock = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("lock"))?;
-        if ["queued", "computing"].contains(&current["state"].as_str().unwrap_or("")) || lock.try_lock().is_err() {
+        let saving = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("saving"))?;
+        if ["queued", "computing"].contains(&current["state"].as_str().unwrap_or("")) || saving.try_lock().is_err() {
             return Err("the run is adding days: save once it has added them".into());
         }
         let job = &current["request"];
@@ -730,6 +735,9 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // a store being saved from the result (`fsc::save`) is finished first
+    let saving = open(dir.join("saving"))?;
+    saving.lock()?;
     // the status before this run: its days and counts stay until this run has new ones
     let before = read_json(&dir.join("status.json"));
     while queue.try_lock().is_err() {
@@ -878,6 +886,12 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
         }
         Err(e) => {
             let e = plain(&e.to_string());
+            // a sign-in that ended during an update is told as one that a check finds ended
+            if follow && kind(&e) == "signin" {
+                let mut checked = read_json(&dir.join("checked"));
+                checked["error"] = json!({"kind": "signin", "message": e, "at": time::now()});
+                let _ = replace(&dir.join("checked"), &checked.to_string());
+            }
             write("failed", last, Some(&e));
             log(&dir, &format!("failed: {e}"));
         }
@@ -1051,6 +1065,13 @@ mod tests {
         assert!(!dir.exists());
         assert!(remove(&jobs, "../x").is_err());
         fs::remove_dir_all(&jobs).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_that_ended_is_told_apart() {
+        assert_eq!(kind(&format!("{} (Google said invalid_grant)", snowmappy_ee::auth::SIGN_IN_ENDED)), "signin");
+        assert_eq!(kind("cannot reach Earth Engine (Dns): check the internet connection, then resume the run"), "offline");
+        assert_eq!(kind("Earth Engine refused a request (400: no)"), "other");
     }
 
     #[test]

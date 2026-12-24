@@ -264,11 +264,12 @@ for i, fixture in enumerate(a.fixtures):
 
 # rows from south to north: the same days, written with xarray in that order
 ds = xr.open_zarr(first, consolidated=True)
-south_first = ds.isel(lat=slice(None, None, -1))
+n = ds.sizes["time"]
+south_first = ds.isel(lat=slice(None, None, -1)).load()
 for variable in south_first.variables.values():
     variable.encoding = {key: variable.encoding[key] for key in ("dtype", "units", "calendar") if key in variable.encoding}
 south_first.to_zarr(tmp / "south_first.zarr", zarr_format=3, consolidated=True)
-step("rows from south to north", geotiff(tmp / "south_first.zarr", 0, 9, ds, ds["NDSI_Snow_Cover"].values), "the file is north-first, as from its twin")
+step("rows from south to north", geotiff(tmp / "south_first.zarr", 0, min(9, n - 1), ds, ds["NDSI_Snow_Cover"].values), "the file is north-first, as from its twin")
 
 # an FSC store saved again: continued for a result that grows and the same reading, else replaced
 line, curve = {"threshold": 0.4, "intercept": -0.01, "slope": 1.45}, {"threshold": 0.2, "intercept": 0.12, "slope": 0.25, "rate": 1.73}
@@ -284,7 +285,6 @@ p += q + ([] if again["id"] != before else ["the store of a result that does not
 step("FSC saved again", p, "continued (same id, one more history line), replaced for another reading, and for a result that does not grow")
 
 # refusals
-n = ds.sizes["time"]
 float64 = make(a.fixtures[-1], "float64")
 plain = tmp / "plain"
 plain.mkdir()
