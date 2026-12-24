@@ -74,6 +74,7 @@ The package name, `import SnowMapPy`, the `snowmappy` command, the parameters an
 - **Google Earth Engine**: an account and a Google Cloud project registered for Earth Engine
 - **Internet**: required for Google Earth Engine data access
 - **Memory**: does not grow with the number of days; it grows with the size of the study area grid
+- **Study area**: between 56° S and 60° N, the latitudes the SRTM elevation model covers
 
 ### Install from PyPI
 
@@ -299,7 +300,7 @@ In order:
     1. spatial correction of the current day (1000 m elevation threshold);
     2. values above 100 are set to missing in all 6 days of the window;
     3. temporal interpolation of the current day from each pixel's 6 values;
-    4. values are clipped to 0..100, and pixels below 1000 m are set to 0;
+    4. values are clipped to 0..100, and every pixel below 1000 m is set to 0 (snow-free), whatever the satellites saw: the method was made for mountains;
     5. the day is written in the output type (float16 by default).
 
 ### Quality Control

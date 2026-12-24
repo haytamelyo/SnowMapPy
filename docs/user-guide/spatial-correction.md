@@ -148,6 +148,7 @@ SnowMapPy uses the **SRTM Digital Elevation Model** from Google Earth Engine:
 | Band | `elevation` (metres) |
 | Grid | Delivered by Earth Engine on the grid and CRS of the MODIS data of the run |
 | Extent | Clipped to the study area |
+| Coverage | The land between 56° S and 60° N; a pixel beyond has no elevation, and no value in the output |
 
 The DEM has three roles:
 

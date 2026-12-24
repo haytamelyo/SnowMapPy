@@ -163,7 +163,7 @@ snowmappy mcp [--allow-dir FOLDER]... [--jobs FOLDER]
 | `--allow-dir FOLDER` | `SnowMapPy` in your home folder (created if missing) | A folder whose files the assistant may read and write. Repeat the option to allow more folders. Shapefiles, saved inputs and results must be inside one of them |
 | `--jobs FOLDER` | `SNOWMAPPY_JOBS` if set; otherwise `%LOCALAPPDATA%\SnowMapPy\jobs` on Windows and `~/.local/share/SnowMapPy/jobs` elsewhere | The folder where runs are kept |
 
-`snowmappy mcp --help` prints these options. `python -P -m SnowMapPy.mcp` takes the same options and starts a little faster, because it skips the imports of the command line (`-P` keeps Python from loading modules out of the folder the server is started in). The server exits with an error for an unknown option or an `--allow-dir` folder that does not exist.
+`snowmappy mcp --help` prints these options. `python -P -m SnowMapPy.mcp` takes the same options and starts a little faster, because it skips the imports of the command line (`-P` keeps Python from loading modules out of the folder the server is started in). An `--allow-dir` folder that is not there (a drive that is not connected) is left out, with a line on standard error; the server ends with an error for an unknown option, or when none of its folders is there.
 
 #### Host Configuration
 
@@ -188,15 +188,15 @@ If SnowMapPy is installed in a virtual environment, set `command` to the full pa
 |------|--------------|
 | `describe_options` | Lists the settings a run accepts, their defaults and the allowed folders |
 | `auth_status` | Says whether runs can download from Earth Engine. Does not reveal the account or the project |
-| `validate_job` | Checks a run without starting it, and reports the days it would cover (and the grid, for saved inputs) |
+| `validate_job` | Checks a run without starting it, and reports the days it would read, the first and last day of its result (and the grid, for saved inputs) |
 | `start_job` | Starts a run in its own process and returns a job id at once |
 | `job_status` | State and progress of a run, with the error if it failed |
 | `cancel_job` | Stops a run, also one that is still connecting to Earth Engine. The days already saved stay on disk |
 | `resume_job` | Continues a cancelled, failed or interrupted run from its last saved day, with the same result as an uninterrupted run |
-| `list_jobs` | The 50 most recent runs |
-| `summarize_output` | A result in numbers: grid, days, size on disk and monthly statistics |
+| `list_jobs` | The 50 most recent runs whose result is in the allowed folders, or those in one state |
+| `summarize_output` | A result in numbers: grid, days, size on disk and, month by month, the mean NDSI snow cover, the share of the area under snow, the snowiest day and how many gaps were filled |
 | `preview_image` | One day of a result as a PNG picture |
-| `pixel_series` | The values of one pixel, given by longitude and latitude, day by day |
+| `pixel_series` | The values of one pixel, given by longitude and latitude, day by day, with the number of days that have a value and of days under snow |
 | `inspect_metadata` | The attributes written in a result |
 
 #### Limits
@@ -205,7 +205,9 @@ If SnowMapPy is installed in a virtual environment, set `command` to the full pa
 - An existing result is replaced only when the assistant explicitly asks to overwrite it.
 - Each run computes in its own process and is kept in the jobs folder, so it keeps going if the host closes. A host that ends every program it started ends the run too: it is then `interrupted`, and `resume_job` continues it from its last saved day. One run computes at a time, and the others wait in a queue.
 - A result belongs to the run that makes it: a second run into the same store is refused until the first has ended.
+- Runs whose result lies outside the allowed folders, such as your own runs kept elsewhere, are not shown to the assistant.
 - Answers are summaries and small pictures, never raw arrays.
+- `summarize_output` and `pixel_series` count snow from an NDSI snow cover of 40 up, the usual threshold. The assistant can use another one: 20 is recommended for Morocco.
 - The tools that read results (`summarize_output`, `preview_image`, `pixel_series`, `inspect_metadata`) read a result on a latitude and longitude grid, stored as `(time, lat, lon)`: one of the server's runs, or one of `snowmappy` with the default `--crs`. A result written with a projected `--crs`, or by SnowMapPy 0.0.1, is refused.
 
 #### Earth Engine Sign-In
@@ -313,4 +315,4 @@ Each year gets its own store (`snow_cover_2015.zarr`, `snow_cover_2016.zarr` and
 | 1 | Error: a required option is missing, the shapefile was not found, a date is not in `YYYY-MM-DD` format, processing failed (the message is printed), the wizard was cancelled with ++ctrl+c++, or the wizard's start date was not before its end date |
 | 2 | Invalid command line: an unknown option, an option without its value, or a value that is not one of the choices |
 
-`snowmappy mcp` exits with 1 and a message for an unknown option, an option without its folder, or a missing `--allow-dir` folder.
+`snowmappy mcp` exits with 1 and a message for an unknown option, an option without its folder, or when none of its `--allow-dir` folders is there.

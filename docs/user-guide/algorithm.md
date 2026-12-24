@@ -125,7 +125,7 @@ A pixel with no valid value in the whole window stays missing. The pixels filled
 ### Step 6: Final Rules
 
 - Values are clipped to $[0, 100]$.
-- Every pixel below 1000 m is set to 0 (no snow), whatever its value, including a missing one.
+- Every pixel below 1000 m is set to 0 (no snow), whatever its value, including a missing one. The method was made for mountains: a 0 below 1000 m does not mean that no snow was seen.
 - Pixels outside the study area stay missing (NaN).
 - The day is converted to the output type (float16 by default) only when it is written.
 

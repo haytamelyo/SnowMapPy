@@ -192,7 +192,7 @@ SnowMapPy implements algorithms validated in peer-reviewed research for snow cov
     
     [:material-link: Read the paper](https://doi.org/10.1016/j.jag.2024.103851)
 
-The method is not tied to one region: it can be applied to any study area covered by the MODIS snow products and the SRTM elevation model.
+The method is not tied to one region: it can be applied to any study area covered by the MODIS snow products and the SRTM elevation model, which means between 56° S and 60° N. It was made for mountains: every pixel below 1000 m is written as 0, snow-free, whatever the satellites saw.
 
 ---
 

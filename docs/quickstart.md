@@ -85,7 +85,7 @@ Attributes:
     ...
 ```
 
-Values are NDSI snow cover from 0 to 100. Pixels below 1000 m elevation are set to 0; pixels outside the study area, and pixels that could not be filled, are NaN. With a projected `crs`, `lat` and `lon` hold the projected y and x coordinates, as in 0.0.1.
+Values are NDSI snow cover from 0 to 100. Every pixel below 1000 m is written as 0, snow-free, whatever the satellites saw: the published method was made for mountains, so a 0 there does not mean that no snow was seen. Pixels outside the study area, and pixels that could not be filled, are NaN. With a projected `crs`, `lat` and `lon` hold the projected y and x coordinates, as in 0.0.1.
 
 `counters` is a dictionary with the keys `date`, `original_nan_count`, `spatial_filled_count` and `temporal_filled_count`. Its lists are filled when you pass `save_pixel_counters=True`, and are empty otherwise.
 

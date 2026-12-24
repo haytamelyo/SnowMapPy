@@ -148,8 +148,8 @@ print(snow.shape, snow.dtype, snow.chunks, snow.shards)
 
 What a value means:
 
-- **NaN outside the study area**: the pixel is outside the shapefile (or has no DEM value).
-- **0 below 1000 m**: every pixel below 1000 m is set to 0, whatever was observed.
+- **NaN outside the study area**: the pixel is outside the shapefile (or has no DEM value: SRTM covers the land between 56° S and 60° N).
+- **0 below 1000 m**: every pixel below 1000 m is set to 0, whatever was observed. A 0 there does not mean that no snow was seen.
 - **0 to 100 elsewhere**: the observed or gap-filled NDSI snow cover.
 - **NaN above 1000 m inside the study area**: no valid value in the 6-day window and no spatial fill.
 
