@@ -19,8 +19,8 @@ from pathlib import Path
 
 from . import _core
 
-# PROJ for region files in other coordinate systems: pyproj's own copy (its wheel's
-# site-packages layout), passed on to the runs this server starts
+# PROJ for region files in other coordinate systems: the copy pyproj uses, its wheel's own or the
+# conda environment's, found from its site-packages folder; passed on to the runs this server starts
 if "SNOWMAPPY_PROJ_DIR" not in os.environ and (spec := importlib.util.find_spec("pyproj")) and spec.origin:
     os.environ["SNOWMAPPY_PROJ_DIR"] = str(Path(spec.origin).parents[1])
 

@@ -8,8 +8,8 @@ Run with the reference's Python, after building the tool
     python bench/region_gate.py FOLDER [--tool PATH]
 
 The tool finds PROJ in target/proj (put there by crates/snowmappy-ee/fetch_proj.py, on Windows),
-or elsewhere in the folder named by SNOWMAPPY_PROJ_DIR: the site-packages folder of a pyproj
-3.7.2 wheel, the reference's.
+or elsewhere from the folder named by SNOWMAPPY_PROJ_DIR: the site-packages folder of the
+reference's venv (pyproj 3.7.2).
 
 PASS when every file gives the same 64-bit numbers for every vertex.
 """

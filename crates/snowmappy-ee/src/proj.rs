@@ -54,16 +54,41 @@ struct Api {
 }
 
 /// Where PROJ's libraries and data (proj.db and grids) are: `proj/bin` and `proj/share` next to
-/// the program, for a program that ships them; or, for the Python package, the site-packages
-/// folder of a pyproj wheel (`pyproj.libs`, `pyproj/proj_dir/share/proj`), named by
-/// SNOWMAPPY_PROJ_DIR.
-fn folder() -> Option<(PathBuf, PathBuf)> {
+/// the program, for a program that ships them; or, for the Python package, those its pyproj uses,
+/// found from the site-packages folder SNOWMAPPY_PROJ_DIR `named`: a wheel's own (`pyproj.libs`,
+/// `pyproj/proj_dir/share/proj`), or the conda environment's.
+fn folder(named: Option<PathBuf>) -> Option<(PathBuf, PathBuf)> {
     let exe = std::env::current_exe().ok()?;
-    let near = exe.ancestors().skip(1).take(3).map(|d| d.join("proj"));
-    let dirs = std::env::var_os("SNOWMAPPY_PROJ_DIR").map(PathBuf::from).into_iter().chain(near);
-    let wheel = |d: &Path, libs: PathBuf| (libs, d.join("pyproj").join("proj_dir").join("share").join("proj"));
-    dirs.flat_map(|d| [(d.join("bin"), d.join("share")), wheel(&d, d.join("pyproj.libs")), wheel(&d, d.join("pyproj").join(".dylibs"))])
-        .find(|(libs, share)| libs.is_dir() && share.join("proj.db").is_file())
+    let own = |d: &Path| (d.join("bin"), d.join("share"));
+    let named = named.iter().flat_map(|d| {
+        let wheel = d.join("pyproj").join("proj_dir").join("share").join("proj");
+        // conda: ENV/Lib/site-packages on Windows, ENV/lib/python3.x/site-packages elsewhere
+        let up = |n| d.ancestors().nth(n).unwrap_or(d);
+        let library = up(2).join("Library");
+        [
+            own(d),
+            (d.join("pyproj.libs"), wheel.clone()),
+            (d.join("pyproj").join(".dylibs"), wheel),
+            (library.join("bin"), library.join("share").join("proj")),
+            (up(2).to_path_buf(), up(3).join("share").join("proj")),
+        ]
+    });
+    named.chain(exe.ancestors().skip(1).take(3).map(|d| own(&d.join("proj")))).find(|(libs, share)| libs.is_dir() && share.join("proj.db").is_file())
+}
+
+/// pyproj's Linux wheel does not say that the libraries PROJ needs sit next to it. One that is
+/// loaded already is found by its name: load them first, each once those it needs are.
+#[cfg(target_os = "linux")]
+fn neighbours(bin: &Path, proj: &Path) -> Vec<Library> {
+    let mut left: Vec<PathBuf> = std::fs::read_dir(bin).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p != proj).collect();
+    let mut loaded = Vec::new();
+    loop {
+        let before = left.len();
+        left.retain(|p| unsafe { Library::new(p) }.map(|lib| loaded.push(lib)).is_err());
+        if left.len() == before {
+            return loaded;
+        }
+    }
 }
 
 fn load(bin: &Path) -> Res<Api> {
@@ -72,10 +97,12 @@ fn load(bin: &Path) -> Res<Api> {
         .map(|e| e.path())
         .find(|p| {
             let n = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            (n.starts_with("proj_9") && n.ends_with(".dll")) || (n.starts_with("libproj") && (n.contains(".so") || n.ends_with(".dylib")))
+            (n.starts_with("proj_9") && n.ends_with(".dll")) || ((n.starts_with("libproj.") || n.starts_with("libproj-")) && (n.contains(".so") || n.ends_with(".dylib")))
         })
         .ok_or("the PROJ library is missing from the program's folder")?;
     // its own dependencies sit next to it
+    #[cfg(target_os = "linux")]
+    let _needed = if bin.ends_with("pyproj.libs") { neighbours(bin, &dll) } else { Vec::new() };
     #[cfg(windows)]
     let lib: Library = unsafe { libloading::os::windows::Library::load_with_flags(&dll, libloading::os::windows::LOAD_WITH_ALTERED_SEARCH_PATH)?.into() };
     #[cfg(not(windows))]
@@ -208,7 +235,7 @@ pub fn to_lon_lat(prj: &str, x: &mut [f64], y: &mut [f64], z: Option<&mut [f64]>
     }
     static API: std::sync::OnceLock<Result<(Api, PathBuf), String>> = std::sync::OnceLock::new();
     let loaded = API.get_or_init(|| {
-        let (bin, share) = folder().ok_or("PROJ (proj.db) was found neither next to the program nor in SNOWMAPPY_PROJ_DIR: reinstall SnowMapPy (the Python package takes PROJ from pyproj installed with pip)")?;
+        let (bin, share) = folder(std::env::var_os("SNOWMAPPY_PROJ_DIR").map(PathBuf::from)).ok_or("PROJ (proj.db) was found neither next to the program nor in SNOWMAPPY_PROJ_DIR: reinstall SnowMapPy (the Python package takes PROJ from pyproj, installed with pip or conda)")?;
         load(&bin).map(|api| (api, share)).map_err(|e| format!("PROJ cannot be loaded: {e}"))
     });
     let (api, share) = loaded.as_ref().map_err(|e| e.clone())?;
@@ -245,4 +272,29 @@ pub fn to_lon_lat(prj: &str, x: &mut [f64], y: &mut [f64], z: Option<&mut [f64]>
         return Err("some points of the region file cannot be placed on the globe: check that its .prj file matches its coordinates".into());
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// From its site-packages folder, however pyproj was installed.
+    #[test]
+    fn finds_the_proj_of_pyproj() {
+        let top = std::env::temp_dir().join(format!("snowproj-{}", std::process::id()));
+        for (how, site, libs, share) in [
+            ("wheel", "Lib/site-packages", "Lib/site-packages/pyproj.libs", "Lib/site-packages/pyproj/proj_dir/share/proj"),
+            ("wheel-mac", "lib/python3.12/site-packages", "lib/python3.12/site-packages/pyproj/.dylibs", "lib/python3.12/site-packages/pyproj/proj_dir/share/proj"),
+            ("conda-windows", "Lib/site-packages", "Library/bin", "Library/share/proj"),
+            ("conda", "lib/python3.12/site-packages", "lib", "share/proj"),
+        ] {
+            let env = top.join(how);
+            for d in [site, libs, share] {
+                std::fs::create_dir_all(env.join(d)).unwrap();
+            }
+            std::fs::write(env.join(share).join("proj.db"), "").unwrap();
+            assert_eq!(folder(Some(env.join(site))), Some((env.join(libs), env.join(share))), "{how}");
+        }
+        std::fs::remove_dir_all(top).unwrap();
+    }
 }
