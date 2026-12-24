@@ -9,6 +9,7 @@ Authors: Haytam Elyoussfi, Hatim Bechri
 """
 
 import ee
+from google.auth.exceptions import TransportError
 
 from ..core.console import _redact
 
@@ -55,7 +56,7 @@ def initialize_earth_engine(project_name, force_auth=False):
     except ee.EEException:
         # Not initialized or wrong project, continue to authentication
         pass
-    except OSError as e:
+    except (OSError, TransportError) as e:
         # no answer or no connection (signing in again would not help)
         print_error(f"Could not reach Earth Engine: {_redact(e, project_name)}")
         return False

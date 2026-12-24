@@ -1,6 +1,7 @@
 """`snowmappy mcp [--allow-dir DIR]... [--jobs DIR]`: the MCP server, for an AI assistant.
 
-Also `python -m SnowMapPy.mcp`, which starts sooner: it skips the imports of the command line.
+Also `python -P -m SnowMapPy.mcp`, which starts sooner: it skips the imports of the command line
+(`-P` leaves the folder it is started in out of the places Python looks for modules).
 The server lets an assistant start gap-filling runs, follow them and look at results, inside
 the folders given with `--allow-dir` (default `~/SnowMapPy`). A run reads a region and dates
 from Earth Engine, with the usual sign-in (`earthengine authenticate`) and its Cloud project
@@ -30,11 +31,24 @@ def _sign_in():
     import ee
     from google.auth.exceptions import RefreshError, TransportError
     from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
 
     try:
         credentials = ee.data.get_persistent_credentials()
-    except ee.EEException:
-        return None
+    except (ee.EEException, TransportError):
+        # it tries the sign-in at once, and gives up on it also when Google does not answer just now
+        try:
+            kept = ee.oauth.get_credentials_arguments()
+            kept["quota_project_id"] = kept["quota_project_id"] or ee.oauth.get_appdefault_project()
+            credentials = Credentials(None, **kept)
+            credentials.refresh(Request())
+        except TransportError:
+            pass
+        except RefreshError as e:
+            if not getattr(e, "retryable", False):
+                return None
+        except OSError:
+            return None
     lock = threading.Lock()
 
     def token(refused):
@@ -60,7 +74,8 @@ def _sign_in():
 def main(args=None):
     signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl-C ends it, as it ends a program that is not Python
     try:
-        _core.mcp(sys.argv[1:] if args is None else args, [sys.executable, "-m", "SnowMapPy.mcp"], _sign_in)
+        # -P: a run never loads a module of the folder this server was started in
+        _core.mcp(sys.argv[1:] if args is None else args, [sys.executable, "-P", "-m", "SnowMapPy.mcp"], _sign_in)
     except RuntimeError as e:
         print(f"snowmappy mcp: {e}", file=sys.stderr)
         return 1

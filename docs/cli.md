@@ -163,7 +163,7 @@ snowmappy mcp [--allow-dir FOLDER]... [--jobs FOLDER]
 | `--allow-dir FOLDER` | `SnowMapPy` in your home folder (created if missing) | A folder whose files the assistant may read and write. Repeat the option to allow more folders. Shapefiles, saved inputs and results must be inside one of them |
 | `--jobs FOLDER` | `SNOWMAPPY_JOBS` if set; otherwise `%LOCALAPPDATA%\SnowMapPy\jobs` on Windows and `~/.local/share/SnowMapPy/jobs` elsewhere | The folder where runs are kept |
 
-`snowmappy mcp --help` prints these options. `python -m SnowMapPy.mcp` takes the same options and starts a little faster, because it skips the imports of the command line. The server exits with an error for an unknown option or an `--allow-dir` folder that does not exist.
+`snowmappy mcp --help` prints these options. `python -P -m SnowMapPy.mcp` takes the same options and starts a little faster, because it skips the imports of the command line (`-P` keeps Python from loading modules out of the folder the server is started in). The server exits with an error for an unknown option or an `--allow-dir` folder that does not exist.
 
 #### Host Configuration
 
@@ -191,7 +191,7 @@ If SnowMapPy is installed in a virtual environment, set `command` to the full pa
 | `validate_job` | Checks a run without starting it, and reports the days it would cover (and the grid, for saved inputs) |
 | `start_job` | Starts a run in its own process and returns a job id at once |
 | `job_status` | State and progress of a run, with the error if it failed |
-| `cancel_job` | Stops a run. The days already saved stay on disk |
+| `cancel_job` | Stops a run, also one that is still connecting to Earth Engine. The days already saved stay on disk |
 | `resume_job` | Continues a cancelled, failed or interrupted run from its last saved day, with the same result as an uninterrupted run |
 | `list_jobs` | The 50 most recent runs |
 | `summarize_output` | A result in numbers: grid, days, size on disk and monthly statistics |
@@ -203,7 +203,8 @@ If SnowMapPy is installed in a virtual environment, set `command` to the full pa
 
 - The assistant can only use paths inside the allowed folders. Paths are checked on their real location, so `..` and links cannot lead out of these folders.
 - An existing result is replaced only when the assistant explicitly asks to overwrite it.
-- Each run computes in its own process and is kept in the jobs folder, so it keeps going if the host closes. One run computes at a time, and the others wait in a queue.
+- Each run computes in its own process and is kept in the jobs folder, so it keeps going if the host closes. A host that ends every program it started ends the run too: it is then `interrupted`, and `resume_job` continues it from its last saved day. One run computes at a time, and the others wait in a queue.
+- A result belongs to the run that makes it: a second run into the same store is refused until the first has ended.
 - Answers are summaries and small pictures, never raw arrays.
 - The tools that read results (`summarize_output`, `preview_image`, `pixel_series`, `inspect_metadata`) read a result on a latitude and longitude grid, stored as `(time, lat, lon)`: one of the server's runs, or one of `snowmappy` with the default `--crs`. A result written with a projected `--crs`, or by SnowMapPy 0.0.1, is refused.
 
@@ -217,6 +218,8 @@ earthengine set_project your-gee-project
 ```
 
 The `auth_status` tool says whether both are done, without giving the assistant your account or your project. An assistant can never sign in for you.
+
+The server reaches Google through the proxy named in `HTTPS_PROXY`, or on Windows through the one set in the system's network settings, and accepts the certificates your computer trusts, as some institutions' networks need. A proxy given only as a setup script (PAC file) is not read: set `HTTPS_PROXY` then.
 
 !!! note "Runs from saved inputs"
     A run can also read inputs saved earlier with `--save-original` and the default `--crs` (EPSG:4326): the folder that holds `MOD.zarr`, `MOD_class.zarr` and `DEM.zarr`, plus `MYD.zarr` and `MYD_class.zarr` when Aqua data exist. Such a run needs no sign-in. Inputs saved with another `--crs` are refused.

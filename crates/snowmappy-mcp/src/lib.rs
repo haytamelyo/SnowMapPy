@@ -16,7 +16,7 @@
 //!     server's own words.
 
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use base64::Engine;
 use rmcp::handler::server::wrapper::Parameters;
@@ -43,7 +43,9 @@ struct Server {
     worker: Vec<OsString>,
 }
 
+// `deny_unknown_fields` everywhere: a setting this server does not have is said, never dropped
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Job {
     /// Full path of the region: a .shp file with its .shx, .dbf and .prj, in any coordinate system. MODIS is downloaded from Earth Engine for it, which needs an Earth Engine sign-in (see auth_status).
     shapefile: Option<String>,
@@ -74,24 +76,28 @@ struct Job {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct JobId {
     /// The id `start_job` returned.
     job_id: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Jobs {
     /// Only jobs in this state: queued, computing, done, failed, cancelled or interrupted.
     state: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Output {
     /// Full path of a result: the folder whose name ends in `.zarr`.
     store: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Summary {
     /// Full path of a result: the folder whose name ends in `.zarr`.
     store: String,
@@ -104,6 +110,7 @@ struct Summary {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Preview {
     /// Full path of a result: the folder whose name ends in `.zarr`.
     store: String,
@@ -114,6 +121,7 @@ struct Preview {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Series {
     /// Full path of a result: the folder whose name ends in `.zarr`.
     store: String,
@@ -179,12 +187,45 @@ fn downloads(request: &Value) -> Res<()> {
     Ok(())
 }
 
+/// What the values of a result are: a run's, or those of a store of fractional snow cover.
+fn values_are(store: &Store) -> &'static str {
+    if store.is_fsc() { "fractional snow cover, 0 to 100 percent" } else { "NDSI snow cover, 0 to 100" }
+}
+
+/// A real path as a person writes it, without the prefix Windows gives it.
+fn shown(dir: &Path) -> String {
+    let text = dir.display().to_string();
+    match text.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => text.trim_start_matches(r"\\?\").to_owned(),
+    }
+}
+
+/// The other computer and its share that a path starts with, in small letters; None for a drive.
+fn share(path: &Path) -> Option<[String; 2]> {
+    match path.components().next()? {
+        Component::Prefix(p) => match p.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Some([server, share].map(|s| s.to_string_lossy().to_lowercase())),
+            _ => Some([String::new(), String::new()]), // a device: no folder is there
+        },
+        _ => None,
+    }
+}
+
 impl Server {
+    /// The folders this server may use, as a person writes them.
+    fn folders(&self) -> Vec<String> {
+        self.allowed.iter().map(|dir| shown(dir)).collect()
+    }
+
     /// A path the assistant gave, if it lies inside the allowed folders. The part of it that
-    /// exists is judged by its real path; what does not exist yet must be plain names.
+    /// exists is judged by its real path; what does not exist yet must be plain names. Another
+    /// computer is not even asked whether the path exists, unless an allowed folder is there.
     fn inside(&self, path: &str) -> Res<PathBuf> {
         let given = Path::new(path);
-        let real = given.ancestors().find(|part| part.exists()).and_then(|found| {
+        let near = share(given).is_none_or(|there| self.allowed.iter().any(|dir| share(dir).as_ref() == Some(&there)));
+        let real = given.ancestors().find(|part| near && part.exists()).and_then(|found| {
             let rest = given.strip_prefix(found).ok()?;
             let plain = rest.components().all(|c| matches!(c, Component::Normal(_)));
             Some(found.canonicalize().ok().filter(|_| plain)?.join(rest))
@@ -193,7 +234,7 @@ impl Server {
             Some(real) if given.is_absolute() && self.allowed.iter().any(|dir| real.starts_with(dir)) => Ok(given.to_path_buf()),
             _ => Err(format!(
                 "{path} is not a full path inside the folders this server may use: {}. Another folder is allowed by starting the server with --allow-dir.",
-                self.allowed.iter().map(|d| d.display().to_string().trim_start_matches(r"\\?\").to_owned()).collect::<Vec<_>>().join(", ")
+                self.folders().join(", ")
             )
             .into()),
         }
@@ -264,8 +305,8 @@ impl Server {
             "dtype": {"float16": "default, the type of the published version", "uint8": "about a fifth smaller, same values; only with nearest"},
             "result_days": "the first 3 and the last 2 days of the inputs are window padding and are not in the result",
             "values": "NDSI snow cover from 0 to 100 (NDSI x 100, not a snow-covered fraction); no value outside the region and where no clear day was in the window; 0 below 1000 m",
-            "allowed_folders": self.allowed.iter().map(|d| d.display().to_string().trim_start_matches(r"\\?\").to_owned()).collect::<Vec<_>>(),
-            "running": "start_job returns at once with a job_id; ask job_status until the state is done, failed, cancelled or interrupted (resume_job continues the last three). One job computes at a time; others wait as queued.",
+            "allowed_folders": self.folders(),
+            "running": "start_job returns at once with a job_id; ask job_status until the state is done, failed, cancelled or interrupted (resume_job continues the last three). A job goes on when the assistant is closed; a host that ends everything it started leaves it interrupted. One job computes at a time; others wait as queued.",
             "follow": "follow: true keeps a result up to date: it ends 3 days before the newest MODIS day (2 days before the last Terra day of saved inputs), then grows by the days that have arrived each time resume_job is called on it (for saved inputs: the days saved into their folder since), up to until if given. cancel_job switches its updates off; resume_job switches them back on.",
         })))
     }
@@ -366,7 +407,7 @@ impl Server {
             summary["megabytes_on_disk"] = json!((bytes as f64 / 1e4).round() / 100.0);
             summary["files_on_disk"] = json!(files);
             summary["summarised"] = json!({"from": store.date(steps.start), "to": store.date(steps.end - 1), "threshold": ask.threshold.unwrap_or(0.0)});
-            summary["what_the_numbers_are"] = json!("mean: mean NDSI snow cover (0 to 100) of the values of the month. share_above_threshold: share of those values above the threshold (not a snow-covered area). missing_initial, filled_spatial, filled_temporal: pixel-days without a clear view before filling, filled by the snow line correction, and filled from the days around, summed over the month. left_without_value: pixel-days of the region that still have no value in the result. missing_initial is counted before values above 100 (leftover MODIS codes) are set aside, so the two fills can add up to more than it.");
+            summary["what_the_numbers_are"] = json!(format!("mean: mean {} of the values of the month. ", values_are(&store)) + "share_above_threshold: share of those values above the threshold (not a snow-covered area). missing_initial, filled_spatial, filled_temporal: pixel-days without a clear view before filling, filled by the snow line correction, and filled from the days around, summed over the month. left_without_value: pixel-days of the region that still have no value in the result. missing_initial is counted before values above 100 (leftover MODIS codes) are set aside, so the two fills can add up to more than it.");
             summary["months"] = json!(store.monthly(steps, ask.threshold.unwrap_or(0.0))?);
             Ok(summary)
         }))
@@ -385,6 +426,7 @@ impl Server {
             let about = json!({
                 "date": ask.date, "width": picture.width, "height": picture.height, "west_south_east_north": picture.bounds,
                 "colours_of_0_25_50_75_100": scale, "no_value": "clear",
+                "values": values_are(&store),
                 "note": "Rows are spaced as on a web map (Mercator), so the picture is for looking at; read values with pixel_series.",
             });
             Ok((base64::engine::general_purpose::STANDARD.encode(picture.png()?), about.to_string()))
@@ -408,7 +450,7 @@ impl Server {
             pixel.as_object_mut().map(|o| o.remove("values"));
             pixel["values_by_day"] = json!(by_day);
             pixel["days_between_values"] = json!(every);
-            pixel["note"] = json!("NDSI snow cover, 0 to 100; null where the pixel has no value. lat and lon are the centre of the pixel.");
+            pixel["note"] = json!(format!("{}; null where the pixel has no value. lat and lon are the centre of the pixel.", values_are(&store)));
             Ok(pixel)
         }))
     }
@@ -473,3 +515,18 @@ The MCP server for an AI assistant, on stdin and stdout: the assistant's host st
                       default: SnowMapPy in your home folder
   --jobs FOLDER       the folder of runs; default: SNOWMAPPY_JOBS if set, else SnowMapPy\\jobs
                       in %LOCALAPPDATA% on Windows, ~/.local/share/SnowMapPy/jobs elsewhere";
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_of_another_computer() {
+        assert_eq!(shown(Path::new(r"\\?\C:\data")), r"C:\data");
+        assert_eq!(shown(Path::new(r"\\?\UNC\server\snow\data")), r"\\server\snow\data");
+        assert_eq!(share(Path::new(r"C:\data")), None);
+        assert_eq!(share(Path::new(r"\\Server\Snow\x")), share(Path::new(r"\\?\UNC\server\snow")));
+        assert_ne!(share(Path::new(r"\\server\snow\x")), share(Path::new(r"\\server\ice\x")));
+        assert!(share(Path::new(r"\\.\pipe\x")).is_some());
+    }
+}

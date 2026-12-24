@@ -414,7 +414,7 @@ Examples:
   snowmappy -p ee-myproject -s ./roi.shp --start 2020-01-01 --end 2020-12-31 -o ./output
 
 For an AI assistant (MCP server on stdin and stdout; it may use the folders given,
-by default ~/SnowMapPy, and runs from inputs saved with --save-original):
+by default ~/SnowMapPy, and downloads with the sign-in of `earthengine authenticate`):
   snowmappy mcp [--allow-dir FOLDER]... [--jobs FOLDER]
         """
     )
