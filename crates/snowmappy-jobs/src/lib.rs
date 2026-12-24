@@ -305,14 +305,15 @@ fn output_of(request: &Value) -> PathBuf {
 
 /// Refuses a run (`id`; empty when it is not made yet) whose result `<out_dir>/<name>.zarr`, however
 /// the folder is written (letter case, separators, links), is another run's that still needs it: that
-/// one is kept up to date, or waits or computes.
+/// one waits or computes, or is kept up to date (with its updates off, once it has saved days there).
 fn free(jobs: &Path, id: &str, out_dir: &str, name: &str) -> Res<()> {
     let output = |dir: &str, name: &str| fs::canonicalize(dir).ok().map(|d| d.join(format!("{name}.zarr")).to_string_lossy().to_lowercase());
     let Some(wanted) = output(out_dir, name) else { return Ok(()) };
     let needs = |job: &Value| {
         let r = &job["request"];
+        let kept_up = || r["follow"] == true && (job["follow"]["on"] == true || begun(job, &job["result_id"], &output_of(r)));
         job["id"] != id
-            && (r["follow"] == true || ["queued", "computing"].contains(&job["state"].as_str().unwrap_or_default()))
+            && (["queued", "computing"].contains(&job["state"].as_str().unwrap_or_default()) || kept_up())
             && output(r["out_dir"].as_str().unwrap_or_default(), r["name"].as_str().unwrap_or_default()).as_ref() == Some(&wanted)
     };
     let Some(run) = list(jobs).ok().and_then(|runs| runs.into_iter().find(needs)) else { return Ok(()) };
@@ -594,9 +595,6 @@ pub fn cancel(jobs: &Path, id: &str) -> Res<Value> {
 fn unpause(jobs: &Path, id: &str, worker: &[OsString], current: &Value, may_start: &dyn Fn(&Value) -> Res<()>) -> Res<Value> {
     let state = current["state"].as_str().unwrap_or("");
     let restart = ["cancelled", "failed", "interrupted"].contains(&state);
-    if restart {
-        may_start(current)?;
-    }
     let look = state == "done" && may_start(current).is_ok();
     let dir = folder(jobs, id)?;
     let _ = fs::remove_file(dir.join("paused"));
@@ -620,17 +618,18 @@ pub fn resume(jobs: &Path, id: &str, worker: &[OsString]) -> Res<Value> {
 /// that cannot download, as the Python package's MCP server: its error is the answer.
 pub fn resume_if(jobs: &Path, id: &str, worker: &[OsString], may_start: &dyn Fn(&Value) -> Res<()>) -> Res<Value> {
     let current = status(jobs, id)?;
-    if current["request"]["follow"] == true {
-        return unpause(jobs, id, worker, &current, may_start);
-    }
-    let state = current["state"].as_str().unwrap_or("");
-    if !["cancelled", "failed", "interrupted"].contains(&state) {
+    let (state, follow) = (current["state"].as_str().unwrap_or(""), current["request"]["follow"] == true);
+    if ["cancelled", "failed", "interrupted"].contains(&state) {
+        // a run asked for since then waits to replace this result: it would replace the whole one as well
+        let place = |key: &str| current["request"][key].as_str().unwrap_or_default();
+        free(jobs, id, place("out_dir"), place("name"))?;
+        may_start(&current)?;
+    } else if !follow {
         return Err(format!("job {id} is {state}: only a cancelled, failed or interrupted job can be resumed").into());
     }
-    // a run asked for since then waits to replace this result: it would replace the whole one as well
-    let place = |key: &str| current["request"][key].as_str().unwrap_or_default();
-    free(jobs, id, place("out_dir"), place("name"))?;
-    may_start(&current)?;
+    if follow {
+        return unpause(jobs, id, worker, &current, may_start);
+    }
     requeue(jobs, id, worker, &current)?;
     status(jobs, id)
 }
@@ -651,8 +650,8 @@ fn requeue(jobs: &Path, id: &str, worker: &[OsString], before: &Value) -> Res<()
 /// from Earth Engine, 3 days before its newest image (one request for all runs) and, from saved
 /// inputs, 2 days before their last Terra day; never after `until`. A done run, and a failed one
 /// whose result still holds its last day or is gone, are not run again until their source has a
-/// newer day, unless the failure may pass by itself (Earth Engine busy, no connection) or was a
-/// sign-in that ended, as there is one again; an interrupted one whose result holds more than its
+/// newer day, unless the failure may pass by itself (Earth Engine busy, no connection, a file in
+/// use) or was a sign-in that ended, as there is one again; an interrupted one whose result holds more than its
 /// status says is resumed.
 /// Each run looked at gets `checked`: a success sets `at` and `latest` (the source's newest day)
 /// and clears `error`; a failure, of the check or of starting the run, keeps the last success
@@ -685,7 +684,8 @@ pub fn check(jobs: &Path, worker: &[OsString], only: Option<&str>) -> Res<Value>
                 // like a done run
                 let held_day = held.map(iso);
                 let error = run["error"].as_str().unwrap_or_default();
-                let stuck = state == "failed" && !snowmappy_ee::rest::passing(error) && kind(error) != "signin" && (held.is_none() || held_day.as_deref() == run["last_day"].as_str());
+                let passing = snowmappy_ee::rest::passing(error) || error.contains(IN_USE);
+                let stuck = state == "failed" && !passing && kind(error) != "signin" && (held.is_none() || held_day.as_deref() == run["last_day"].as_str());
                 let tried = checked["latest"] == iso(latest) && (state == "done" || stuck);
                 // an interrupted run whose result went further than its status says is finished by a resume
                 let behind = state == "interrupted" && held_day.as_deref() != run["last_day"].as_str();
@@ -795,8 +795,12 @@ pub mod fsc {
         if ["queued", "computing"].contains(&current["state"].as_str().unwrap_or("")) || saving.try_lock().is_err() {
             return Err("the run is adding days: save once it has added them".into());
         }
-        let job = &current["request"];
-        let mut saved = results::Store::open(&output_of(job))?.fsc_zarr(results::Snow::from_json(snow)?, out)?;
+        let (job, output) = (&current["request"], output_of(&current["request"]));
+        let there = &store::identity(&output)[0];
+        if there.is_string() && current["result_id"].is_string() && *there != current["result_id"] {
+            return Err(format!("{} is no longer the result of this run: another one has been saved there since", output.display()).into());
+        }
+        let mut saved = results::Store::open(&output)?.fsc_zarr(results::Snow::from_json(snow)?, out)?;
         let grows = job["follow"] == true;
         if grows {
             let out = std::path::absolute(out)?.to_string_lossy().into_owned();
@@ -1105,6 +1109,9 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
     Ok(())
 }
 
+/// Said when a file of the result is open elsewhere (`plain`): `check` tries again, as that passes.
+const IN_USE: &str = "another program is using the result's files";
+
 /// The system's words for the failures a person can fix, said with what to do.
 fn plain(e: &str) -> String {
     let full = ["os error 112", "os error 39", "No space left", "not enough space"].iter().any(|s| e.contains(s));
@@ -1113,7 +1120,7 @@ fn plain(e: &str) -> String {
     if full {
         format!("the disk is full: free some space, then resume the run ({e})")
     } else if busy {
-        format!("another program is using the result's files: close it, then resume the run ({e})")
+        format!("{IN_USE}: close it, then resume the run ({e})")
     } else if denied {
         format!("SnowMapPy can no longer write in the result's folder: check that you may write there, then resume the run ({e})")
     } else {

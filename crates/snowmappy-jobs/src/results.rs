@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use snowmappy_core::store::{Layout, Writer, grows};
+use snowmappy_core::store::{self, Layout, Writer, grows};
 use snowmappy_core::{Res, meta, time};
 use zarrs::array::{Array, ArraySubset};
 use zarrs::filesystem::FilesystemStore;
@@ -479,9 +479,25 @@ impl Store {
         self.lat.len() * self.lon.len()
     }
 
-    /// Stored values of a block as f32, NaN where there is none. Time, rows, columns.
+    /// Stored values of a block as f32, NaN where there is none. Time, rows, columns. Refused when a run
+    /// has gone on with the result since it was opened, or it was moved or replaced: the days cut back
+    /// for that, or gone, read as days without any value. The root tells of it before a day is cut.
     fn values(&self, ranges: [Range<usize>; 3]) -> Res<Vec<f32>> {
-        self.read(ranges).map_err(|e| unreadable(&self.path, e).into())
+        let read = self.read(ranges);
+        let there = store::identity(&self.path);
+        if there == store::who(&self.root["attributes"]) || there[0].is_null() && read.is_err() {
+            return read.map_err(|e| unreadable(&self.path, e).into());
+        }
+        Err(format!("{} changed while it was read: a run is adding days to it, or it was moved or replaced. Try again in a moment", self.path.display()).into())
+    }
+
+    /// Refuses a time step the result does not hold, or not yet: also a day that an update computes again.
+    fn holds(&self, t: usize) -> Res<()> {
+        match self.days.get(t) {
+            None => Err(format!("day {t}: the result has {} days", self.days.len()).into()),
+            Some(_) if t >= self.written => Err(format!("{} is not saved in this result yet", self.date(t)).into()),
+            Some(_) => Ok(()),
+        }
     }
 
     fn read(&self, ranges: [Range<usize>; 3]) -> Res<Vec<f32>> {
@@ -503,9 +519,7 @@ impl Store {
     /// latitude falls in (nearest neighbour): for looking at, never for reading values from.
     /// With `snow`, the picture shows the snow fraction of each pixel instead of its value.
     pub fn picture(&self, t: usize, max_px: usize, snow: Option<Snow>) -> Res<Picture> {
-        if t >= self.days.len() {
-            return Err(format!("day {t}: the result has {} days", self.days.len()).into());
-        }
+        self.holds(t)?;
         let mut grid = self.values([t..t + 1, 0..self.lat.len(), 0..self.lon.len()])?;
         if let Some(snow) = snow {
             self.refuse_fsc()?;
@@ -656,9 +670,10 @@ impl Store {
         if snow.is_some() {
             self.refuse_fsc()?;
         }
-        if steps.is_empty() || steps.end > self.written {
-            return Err(format!("nothing to save: the result has {} saved days", self.written).into());
+        if steps.is_empty() {
+            return Err("nothing to save: the first day comes after the last".into());
         }
+        self.holds(steps.end - 1)?;
         let written = whole(out, |part| write(self, steps.clone(), part, snow))?;
         Ok(json!({
             "file": out, "days": steps.len(), "first_day": self.date(steps.start), "last_day": self.date(steps.end - 1),
@@ -1051,5 +1066,64 @@ impl Picture {
         writer.write_image_data(&self.index)?;
         writer.finish()?;
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Map;
+
+    /// A result that a run goes on with after it was opened is not read any more: the days that are cut
+    /// back for that would be shown and saved as days without any value.
+    #[test]
+    fn a_result_that_changes_is_not_read_on() {
+        let dir = std::env::temp_dir().join(format!("snowread-{}", std::process::id()));
+        let path = dir.join("r.zarr");
+        let run = |made: &str| {
+            let times: Vec<i64> = (0..8).map(|d| d * time::DAY).collect();
+            let layout = Layout { chunk: [4, 2, 3], zstd_level: 3, time_last: false, grow: true };
+            let attrs = json!({"id": "r", "date_created": made, "snowmappy_version": "1", "snowmappy_config": "{}"});
+            let attrs = (Map::new(), std::array::from_fn(|_| Map::new()), attrs.as_object().unwrap().clone());
+            let (writer, _) = Writer::create::<f32>((&path, "snow", ["lat", "lon"], (&[1.0, 0.0], &[0.0, 1.0, 2.0]), &times, layout, attrs, true)).unwrap();
+            writer
+        };
+        let writer = run("2026-01-01");
+        for t in [0, 4] {
+            writer.write_days(t, &[50f32; 24]).unwrap();
+        }
+        writer.checkpoint(None).unwrap();
+        let snow = Snow::from_json(&json!({"threshold": 0.4})).unwrap();
+        let out = |name: &str| dir.join(name);
+        let read = |store: &Store| {
+            [
+                store.region(snow).map(|_| ()),
+                store.monthly(0..8, snow).map(|_| ()),
+                store.picture(7, 64, None).map(|_| ()),
+                store.pixel_csv(1.0, 1.0, None, false, &out("a.csv")).map(|_| ()),
+                store.geotiff(0..8, &out("a.tif"), None).map(|_| ()),
+                store.netcdf(0..8, &out("a.nc"), None).map(|_| ()),
+                store.fsc_zarr(snow, &out("fsc.zarr")).map(|_| ()),
+            ]
+        };
+        let files = || ["a.csv", "a.tif", "a.nc"].iter().filter(|name| out(name).exists()).count();
+        let refused = |done: [Res<()>; 7], words: &str| done.into_iter().all(|one| one.is_err_and(|e| e.to_string().contains(words)));
+
+        let store = Store::open(&path).unwrap();
+        assert!(read(&store).iter().all(Res::is_ok) && files() == 3);
+        for name in ["a.csv", "a.tif", "a.nc"] {
+            std::fs::remove_file(out(name)).unwrap();
+        }
+        // moved away: its files that are gone would read as days without values too
+        std::fs::rename(&path, out("elsewhere")).unwrap();
+        assert!(refused(read(&store), "") && files() == 0);
+        std::fs::rename(out("elsewhere"), &path).unwrap();
+        run("2026-01-02"); // goes on with it: its last days are cut back
+        assert!(refused(read(&store), "changed while it was read") && files() == 0);
+        // the days cut back are not there, and are not drawn or saved as empty ones
+        let store = Store::open(&path).unwrap();
+        assert!(store.days() == (8, 0));
+        assert!([store.picture(7, 64, None).map(|_| ()), store.geotiff(0..8, &out("a.tif"), None).map(|_| ())].into_iter().all(|one| one.is_err_and(|e| e.to_string().contains("1970-01-08 is not saved in this result yet"))));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

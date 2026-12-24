@@ -21,6 +21,8 @@ const PJ_FWD: c_int = 1;
 const PJ_WKT2_2019: c_int = 2;
 const PJ_WKT1_GDAL: c_int = 4;
 const PJ_COMP_EQUIVALENT: c_int = 1;
+/// Said of a region file whose system PROJ has no way out of: pyproj refuses it as well.
+const NO_WAY: &str = "the region file's coordinate system cannot be converted to longitude and latitude, as a local one without a place on Earth: in QGIS, set the CRS of the layer and export it again";
 /// pyproj's `radians(1.)` and `degrees(1.)` (base.pxi).
 const DG2RAD: f64 = std::f64::consts::PI / 180.0;
 const RAD2DG: f64 = 180.0 / std::f64::consts::PI;
@@ -164,8 +166,10 @@ impl<'a> Session<'a> {
     }
     fn keep(&mut self, pj: Pj, what: &str) -> Res<Pj> {
         if pj.is_null() {
-            let why = unsafe { CStr::from_ptr((self.api.errno_string)(self.ctx, (self.api.context_errno)(self.ctx))) };
-            return Err(format!("{what}: {}", why.to_string_lossy()).into());
+            // null when PROJ gives no reason, as for a local system
+            let why = unsafe { (self.api.errno_string)(self.ctx, (self.api.context_errno)(self.ctx)) };
+            let why = (!why.is_null()).then(|| unsafe { CStr::from_ptr(why) }.to_string_lossy());
+            return Err(why.map_or(what.to_owned(), |why| format!("{what} ({why})")).into());
         }
         self.made.push(pj);
         Ok(pj)
@@ -185,7 +189,7 @@ impl<'a> Session<'a> {
     /// it, keeps the one match of 90 % or more (or the one EPSG match of 90 % or more), and
     /// pyogrio answers `EPSG:code`, or else the WKT 1 (WKT 2 when WKT 1 cannot hold it).
     fn as_gdal_reads(&mut self, prj: &str) -> Res<String> {
-        let crs = self.create(prj.trim()).map_err(|e| format!("the coordinate system of the region file cannot be read, its .prj file is empty or damaged: in QGIS, set the CRS of the layer and export it again ({e})"))?;
+        let crs = self.create(prj.trim()).map_err(|e| format!("the coordinate system of the region file cannot be read, its .prj file is empty or damaged: in QGIS, set the CRS of the layer and export it again. {e}"))?;
         let mut matches = Vec::new(); // (authority, code, confidence)
         unsafe {
             let mut confidence: *mut c_int = null_mut();
@@ -253,9 +257,9 @@ pub fn to_lon_lat(prj: &str, x: &mut [f64], y: &mut [f64], z: Option<&mut [f64]>
     }
     let empty: [*const c_char; 6] = [null(); 6];
     let op = unsafe { (api.crs_to_crs)(s.ctx, source, target, null_mut(), empty.as_ptr()) };
-    let op = s.keep(op, "no conversion from the region file's coordinate system to longitude and latitude")?;
+    let op = s.keep(op, NO_WAY)?;
     let op = unsafe { (api.normalize)(s.ctx, op) };
-    let op = s.keep(op, "no conversion from the region file's coordinate system to longitude and latitude")?;
+    let op = s.keep(op, NO_WAY)?;
     let n = x.len();
     let (zp, zn) = match z {
         Some(z) => (z.as_mut_ptr(), n),

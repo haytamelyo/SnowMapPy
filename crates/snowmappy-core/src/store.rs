@@ -611,15 +611,25 @@ fn damaged(path: &Path) -> String {
     format!("{} is missing or damaged, so the run cannot go on with this result: start it again as a new run", path.display())
 }
 
+/// Said of a file of a result that cannot be read: what the system says of one that is there (another
+/// program has it open, it may not be written), else that it is missing or damaged.
+fn unreadable(path: &Path, e: std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(_) if e.kind() != std::io::ErrorKind::NotFound => format!("{}: {e}", path.display()),
+        _ => damaged(path),
+    }
+}
+
 /// Said of a result that another program saved at the place of a run.
 pub fn another(place: &Path) -> String {
     format!("Another result was saved at {} after this run was asked for, and it was left as it is: start this run again under another name.", place.display())
 }
 
-/// What tells a result from any other: the `id` of its root, and when it was made, as version 0.0.1
-/// gives every result of one name the same `id`. Null for what there is none of.
-fn who(attrs: &Value) -> Value {
-    json!([attrs["id"], attrs["date_created"]])
+/// What tells a result from any other: the `id` of its root; when it was made, as version 0.0.1 gives
+/// every result of one name the same `id`; and when a run last went on with it, as it holds other days
+/// since. Null for what there is none of.
+pub fn who(attrs: &Value) -> Value {
+    json!([attrs["id"], attrs["date_created"], attrs["date_modified"]])
 }
 
 /// The identity (`who`) of the store at a place.
@@ -663,10 +673,16 @@ pub fn restore(place: &Path) -> Res<()> {
         if !place.exists() {
             put_back(&aside, place)?;
         } else if place.join("zarr.json").is_file() {
-            let _ = std::fs::remove_dir_all(aside);
+            give_up(&aside, &beside(place, "new"));
         }
     }
     Ok(())
+}
+
+/// Delete a result that has given way, under the name `going` of what is never put back: a process
+/// killed half way has left no whole result then.
+fn give_up(aside: &Path, going: &Path) {
+    let _ = rename(aside, going).and_then(|()| std::fs::remove_dir_all(going));
 }
 
 /// A run that ends before its first days are safe leaves nothing beside the result it was to replace.
@@ -771,16 +787,18 @@ impl Writer {
                 false => shape[0],
             };
             // the root says what is kept before anything is cut, so that a stop at any moment
-            // leaves a store that says what it holds
+            // leaves a store that says what it holds; both wait until every file can be written
+            let files = w.shards(kept)?;
             w.checkpoint(Some(kept))?;
-            w.rewind(kept)?;
+            w.rewind(kept, files)?;
             replace(&path.join(var).join("zarr.json"), serde_json::to_string_pretty(&array)?.as_bytes())?;
             put_time(&w)?;
             return Ok((w, kept));
         }
-        std::fs::create_dir_all(w.root.join(var))?;
         // a root from the first moment: a run stopped right here leaves a store, not an unknown folder
+        std::fs::create_dir_all(&w.root)?;
         std::fs::write(w.root.join("zarr.json"), r#"{"zarr_format": 3, "node_type": "group"}"#)?;
+        std::fs::create_dir_all(w.root.join(var))?;
         std::fs::write(w.root.join(var).join("zarr.json"), serde_json::to_string_pretty(&array)?)?;
         w.put(yx[0], &[yx[0]], lat.to_vec(), data_type::float64(), f64::NAN, y_attrs)?;
         w.put(yx[1], &[yx[1]], lon.to_vec(), data_type::float64(), f64::NAN, x_attrs)?;
@@ -816,8 +834,7 @@ impl Writer {
             }
             return Err(held(&self.place, e).into());
         }
-        // under the other name: `restore` never puts back what a killed process had begun to delete
-        let _ = rename(&aside, &self.root).and_then(|()| std::fs::remove_dir_all(&self.root));
+        give_up(&aside, &self.root);
         // the table of counters beside a run's result told of its days
         if self.place.extension().is_some_and(|e| e == "zarr") {
             let mut table = self.place.with_extension("").into_os_string();
@@ -836,8 +853,9 @@ impl Writer {
         if !self.root.join("zarr.json").is_file() {
             return Err(format!("{} is no longer there: it was moved or deleted while the run worked, or its drive was disconnected. Put it back and resume the run, or start a new one", self.root.display()).into());
         }
-        // a store just begun has no identity yet
-        if ![&self.own, &json!([null, null])].contains(&&identity(&self.root)) {
+        // a store just begun has no identity yet, one gone on with the date of before until its first checkpoint
+        let there = identity(&self.root);
+        if there != json!([null, null, null]) && (0..2).any(|i| there[i] != self.own[i]) {
             return Err(another(&self.root).into());
         }
         Ok(())
@@ -857,24 +875,36 @@ impl Writer {
         self.shape[1].div_ceil(self.chunk[1]) * self.shape[2].div_ceil(self.chunk[2]) * 16
     }
 
-    /// Forget everything after the first `days` days (whole blocks): the index entries and the
-    /// bytes a stopped run left behind, so that the next block lands where it would have in one go.
-    fn rewind(&self, days: usize) -> Res<()> {
+    /// The shard files, open for writing, none where a file only later days need is not there: an error
+    /// when one of the first `days` days is missing, or another program lets nobody write in one.
+    fn shards(&self, days: usize) -> Res<Vec<Option<std::fs::File>>> {
+        let per_shard = self.chunk[0] * self.shard_blocks;
+        let open = |shard: usize| {
+            let path = self.shard_path(shard);
+            match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && shard * per_shard >= days => Ok(None),
+                file => file.map(Some).map_err(|e| unreadable(&path, e).into()),
+            }
+        };
+        (0..self.shape[0].div_ceil(per_shard)).map(open).collect()
+    }
+
+    /// Forget everything after the first `days` days (whole blocks) in the `shards`: the index entries and
+    /// the bytes a stopped run left behind, so that the next block lands where it would have in one go.
+    fn rewind(&self, days: usize, shards: Vec<Option<std::fs::File>>) -> Res<()> {
         use std::io::{Read, Seek, SeekFrom, Write};
-        let (per_block, blocks) = (self.block_index(), self.shape[0].div_ceil(self.chunk[0]));
-        for shard in 0..blocks.div_ceil(self.shard_blocks) {
+        let per_block = self.block_index();
+        for (shard, file) in shards.into_iter().enumerate() {
+            let Some(mut file) = file else { continue };
             let path = self.shard_path(shard);
             let kept = days.div_ceil(self.chunk[0]).saturating_sub(shard * self.shard_blocks).min(self.shard_blocks);
             if kept == 0 {
-                if path.exists() {
-                    std::fs::remove_file(&path)?;
-                }
+                drop(file);
+                std::fs::remove_file(&path)?;
                 continue;
             }
-            let damaged = || damaged(&path);
-            let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path).map_err(|_| damaged())?;
             let mut index = vec![0u8; self.shard_blocks * per_block];
-            file.read_exact(&mut index).map_err(|_| damaged())?;
+            file.read_exact(&mut index).map_err(|e| unreadable(&path, e))?;
             index[kept * per_block..].fill(0xFF);
             let head = index.len() as u64 + 4;
             let mut end = head;
@@ -882,7 +912,7 @@ impl Writer {
                 let (at, len) = (u64::from_le_bytes(entry[..8].try_into()?), u64::from_le_bytes(entry[8..].try_into()?));
                 end = end.max(at.saturating_add(len));
                 if at < head || end > file.metadata()?.len() {
-                    return Err(damaged().into());
+                    return Err(damaged(&path).into());
                 }
             }
             file.set_len(end)?;
@@ -1008,7 +1038,7 @@ impl Writer {
     /// has left another length in the metadata.
     pub fn get_i32(&self, name: &str) -> Res<Vec<i32>> {
         let bytes = std::fs::read(self.root.join(name).join("c").join("0")).and_then(|chunk| zstd::decode_all(&chunk[..]));
-        let bytes = bytes.map_err(|_| damaged(&self.root.join(name)))?;
+        let bytes = bytes.map_err(|e| unreadable(&self.root.join(name), e))?;
         Ok(bytes.as_chunks().0.iter().map(|v| i32::from_le_bytes(*v)).collect())
     }
 
@@ -1198,6 +1228,27 @@ mod tests {
         assert!(stored().is_none() && writer.get_i32("n").unwrap() == [1, 2, 3]);
         std::fs::remove_file(&chunk).unwrap();
         assert!(writer.get_i32("n").unwrap_err().to_string().contains("missing or damaged"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A result that another program has open is not called damaged: the run goes on once it is closed.
+    #[test]
+    #[cfg(windows)]
+    fn a_result_in_use_is_not_damaged() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("snowinuse-{}", std::process::id()));
+        let path = dir.join("open.zarr");
+        let writer = begin(&path, 8, "open").unwrap();
+        writer.write_days(0, &[1f32; 24]).unwrap();
+        writer.checkpoint(Some(4)).unwrap();
+        let file = writer.shard_path(0);
+        let said = || create(&path, 8, "later", true).err().map(|e| e.to_string());
+        let reader = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap(); // lets others read only
+        assert!(said().unwrap().contains("(os error 32)"));
+        drop(reader);
+        assert_eq!(said(), None);
+        std::fs::remove_file(&file).unwrap();
+        assert!(said().unwrap().contains("missing or damaged"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

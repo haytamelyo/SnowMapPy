@@ -240,6 +240,11 @@ fn shown(dir: &Path) -> String {
     }
 }
 
+/// Whether a path is written as one in the folder `dir`; neither is asked whether it is there.
+fn written_in(path: &str, dir: &str) -> bool {
+    Path::new(&path.to_lowercase()).starts_with(dir.to_lowercase())
+}
+
 /// The other computer and its share that a path starts with, in small letters; None for a drive.
 fn share(path: &Path) -> Option<[String; 2]> {
     match path.components().next()? {
@@ -275,10 +280,9 @@ impl Server {
     /// Said of a path in an allowed folder that is not there now.
     fn gone(&self, path: &str) -> Option<String> {
         let (here, away) = self.folders();
-        let within = |dir: &&str| Path::new(&path.to_lowercase()).starts_with(dir.to_lowercase());
         let folder = match here.is_empty() {
             true => format!("none of the folders this server may use is there now ({})", away.join(", ")),
-            false => format!("{} is not there now", away.into_iter().find(within)?),
+            false => format!("{} is not there now", away.into_iter().find(|dir| written_in(path, dir))?),
         };
         Some(format!("{folder}: the person connects their drive, or chooses folders on the page Connect an AI assistant of the SnowMapPy app, and restarts this assistant"))
     }
@@ -349,7 +353,8 @@ impl Server {
             job["follow"]["checked"] = json!("never checked");
         }
         let read = ["shapefile", "from_cached"].map(|key| job["request"][key].as_str().unwrap_or_default().to_owned());
-        for path in read.iter().filter(|path| !path.is_empty() && self.inside(path).is_err() && self.gone(path).is_none()) {
+        let (_, away) = self.folders();
+        for path in read.iter().filter(|path| !path.is_empty() && self.inside(path).is_err() && !away.iter().any(|dir| written_in(path, dir))) {
             unnamed(&mut job, path);
         }
         // the stores of fractional snow cover the person saved may be anywhere
@@ -546,12 +551,8 @@ impl Server {
     #[tool(annotations(read_only_hint = true))]
     fn preview_image(&self, Parameters(ask): Parameters<Preview>) -> CallToolResult {
         let drawn = attempt(|| self.store(&ask.store).and_then(|store| {
-            let step = store.step_of(&ask.date)?;
-            if step >= store.days().1 {
-                return Err(format!("{} is not saved in this result yet", ask.date).into());
-            }
             let most = ask.max_size.unwrap_or(1024).clamp(16, 1024);
-            let picture = store.picture(step, most, None)?;
+            let picture = store.picture(store.step_of(&ask.date)?, most, None)?;
             let times = most.min(PICTURE_SIDE) / picture.width.max(picture.height);
             let picture = if times > 1 { picture.enlarged(times) } else { picture };
             let scale: Vec<String> = SCALE.iter().map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect();

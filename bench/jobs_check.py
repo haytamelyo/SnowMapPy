@@ -12,13 +12,15 @@ only (on the same library the MCP server calls):
      record does not tell yet of the days it had saved;
   4. two jobs started together never compute at the same time, and both end "done";
   5. bad requests are refused with a message, and nothing is started, also when the result would
-     replace one of the inputs; several programs starting runs at the same moment all succeed;
+     replace one of the inputs, or the region file has a local coordinate system; several programs starting runs at the same moment all succeed;
   6. a result belongs to one run at a time: a second run for it is refused while the first waits or
      computes, and so is a stopped one that would go on; an older run resumed onto the result of
      another, or a run at whose place another result is saved before its turn, before its first days
      or after them, fails and changes nothing, also when both are results of version 0.0.1, which
      share one id; a run that replaces a result, stopped before its turn, leaves it as it was, and
-     replaces it once resumed (its record damaged or not), but not the result of a later run;
+     replaces it once resumed (its record damaged or not), but not the result of a later run, nor
+     a part that its own run has gone on with since; a run kept up to date that was stopped before
+     its first day holds no place; no fractional snow cover is saved from another run's result;
   7. a result moved or deleted while its run works ends that run as failed, and half a result moved
      away, or with a part missing, is not begun again: back in its place, the run goes on, also when
      its own record was damaged; a record without a request is no job; a result that is open in
@@ -39,6 +41,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+import geopandas
+from shapely.geometry import box
 
 import check_metadata
 import compare_outputs
@@ -143,6 +148,12 @@ try:
     s = wait(job, ended)
     part, taken, least = s.get("written", 0), s["elapsed_s"], []
     problems = [] if s["state"] == "cancelled" and 0 < part < s["days_out"] else [f"after cancel: {s['state']}, {part} of {s.get('days_out')} days"]
+    # a run asked for meanwhile to replace that part, and stopped before its turn: it waits for 6.
+    lock = hold(jobs / "queue.lock")
+    asked = start(a.short, "cancel", "--overwrite")
+    call("cancel", asked)
+    wait(asked, ended)
+    release(lock)
     code, answer = call("resume", job)
     problems += [] if code == 0 else [f"resume refused: {answer}"]
     s = wait(job, lambda s: least.append(s.get("elapsed_s", 0)) or s["state"] == "done" or (ended(s) and s["state"] != "cancelled"))
@@ -211,6 +222,11 @@ try:
     ]:
         code, answer = call("start", *args)
         problems += [] if code != 0 and answer else [f"{why}: accepted"]
+    # a system without a place on Earth, as MapInfo or a drawing gives it: said in words, also where PROJ is not there
+    geopandas.GeoDataFrame(geometry=[box(0, 0, 900, 900)], crs="EPSG:32629").to_file(tmp / "local.shp")
+    (tmp / "local.prj").write_text('LOCAL_CS["Nonearth",UNIT["Meter",1.0]]')
+    code, answer = call("start", "--shapefile", str(tmp / "local.shp"), "--start", "2020-02-01", "--end", "2020-01-01", "--out", str(tmp / "bad"))
+    problems += [] if code == 1 and ("without a place on Earth" in answer or "PROJ" in answer) else [f"a region with a local coordinate system: {code} {answer}"]
     problems += [] if len(json.loads(call("list")[1])) == before else ["a refused request left a job behind"]
     code, answer = call("resume", job)
     problems += [] if code != 0 and "done" in answer else ["a finished job was resumed"]
@@ -231,8 +247,14 @@ try:
     for more in ([], ["--overwrite"]):
         code, answer = call("start", "--from-cached", fixture, "--out", str(tmp / "shared"), *more)
         problems += [] if code != 0 and "still making this result" in answer and first in answer else [f"a second run for the same result {more}: {answer}"]
-    # a result saved there while this one waits, as by another program
+    # a run kept up to date, stopped before its first day, leaves its place to others
+    unbegun = start(a.short, "late", "--follow")
+    call("cancel", unbegun)
+    wait(unbegun, ended)
     late = start(a.short, "late")
+    code, answer = call("resume", unbegun)
+    problems += [] if code != 0 and "still making this result" in answer and late in answer else [f"a run kept up to date, resumed while another makes its result: {answer}"]
+    # a result saved there while this one waits, as by another program
     shutil.copytree(tmp / "plain" / "out.zarr", tmp / "late" / "out.zarr")
     kept = {out: tree(out) for out in ("late", "plain")}
     replace = start(a.short, "plain", "--overwrite")
@@ -261,6 +283,11 @@ try:
     call("resume", stale)
     s = wait(stale, lambda s: s["state"] in ("done", "failed"))
     problems += [] if s["state"] == "failed" and "Another result was saved" in s["error"] and tree("plain") == kept else [f"a run resumed onto a later result: {s['state']} {s.get('error')}, that result {'kept' if tree('plain') == kept else 'changed'}"]
+    # one asked to replace a part, resumed after the run of that part has completed it (2.)
+    kept = tree("cancel")
+    call("resume", asked)
+    s = wait(asked, lambda s: s["state"] in ("done", "failed"))
+    problems += [] if s["state"] == "failed" and "Another result was saved" in s["error"] and tree("cancel") == kept else [f"a run resumed onto a part completed since: {s['state']} {s.get('error')}, that result {'kept' if tree('cancel') == kept else 'changed'}"]
     # an older run, stopped, resumed after another run has replaced its result
     older = start(a.long, "taken", *slow)
     wait(older, lambda s: s.get("written", 0) > 0 or ended(s))
@@ -276,6 +303,8 @@ try:
     call("resume", older)
     s = wait(older, lambda s: s["state"] in ("done", "failed"))
     problems += [] if s["state"] == "failed" and "Another result was saved" in s["error"] and tree("taken") == kept else [f"the older run, resumed: {s['state']} {s.get('error')}, the newer result {'kept' if tree('taken') == kept else 'changed'}"]
+    code, answer = call("fsc", '{"threshold": 0.4}', str(tmp / "fsc.zarr"), "--job", older)
+    problems += [] if code != 0 and "no longer the result of this run" in answer and not (tmp / "fsc.zarr").exists() else [f"fractional snow cover saved for a run whose result was replaced: {answer}"]
     # another program saves its result there: before the turn of a run that replaces one of version
     # 0.0.1, before the first days of a run, and after them
     others = {"nearest": BENCH / "golden" / a.short / "nearest_old", "linear": BENCH / "golden" / a.short / "linear_old", "own": tmp / "taken"}
@@ -375,9 +404,9 @@ try:
     # 8. the list
     listed = json.loads(call("list")[1])
     ids = [j["id"] for j in listed]
-    failed = {late, stale, older, gone, broken, others["waits"], others["begins"], others["works"]} | ({held} if held else set())
-    problems = [] if len(ids) == 24 + len(failed) and ids == sorted(ids, reverse=True) else [f"list: {ids}"]
-    problems += [] if all(j["state"] == ("failed" if j["id"] in failed else "done") and j["request"]["out_dir"] for j in listed) else ["a listed job has another state than it ended with, or no request"]
+    others = dict.fromkeys([late, stale, asked, older, gone, broken, others["waits"], others["begins"], others["works"]] + [held] * bool(held), "failed") | {unbegun: "cancelled"}
+    problems = [] if len(ids) == 24 + len(others) and ids == sorted(ids, reverse=True) else [f"list: {ids}"]
+    problems += [] if all(j["state"] == others.get(j["id"], "done") and j["request"]["out_dir"] for j in listed) else ["a listed job has another state than it ended with, or no request"]
     step("list", problems, f"{len(ids)} jobs")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

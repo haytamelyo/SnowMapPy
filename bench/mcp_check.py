@@ -293,6 +293,16 @@ def usual_sign_in(host: Host) -> list:
         shutil.rmtree(jobs / answer["job_id"])
     problems += [] if not EarthEngine.grids else [f"a region file made the program ask for {EarthEngine.grids}: {answer}"]
 
+    # one drawn in a local system, without a place on Earth
+    for part in ("shp", "shx", "dbf"):
+        shutil.copy(out / f"square.{part}", out / f"local.{part}")
+    (out / "local.prj").write_text('LOCAL_CS["Nonearth",UNIT["Meter",1.0]]')
+    try:
+        worked, refusal, _ = host.call("validate_job", **{**region, "shapefile": str(out / "local.shp")}, out_dir=str(out / "local"))
+    except (queue.Empty, OSError):
+        return [*problems, "a region file in a local coordinate system ends the server"]
+    problems += [] if not worked and "without a place on Earth" in refusal and "in QGIS" in refusal else [f"a region file in a local coordinate system: {refusal}"]
+
     # the first token is refused as expired, then a new one is asked for
     for name, google in (("download", "up"), ("download-connection-lost", "away")):
         EarthEngine.google = google
@@ -658,6 +668,7 @@ try:
     end = time.monotonic() + 60
     while not all(ended(job_program("status", run)) for run in runs) and time.monotonic() < end:
         time.sleep(0.2)
+    early = Host(folders=(gone,))  # started while its only folder is there
     shutil.rmtree(gone)
     try:
         some = Host(folders=(gone, "", BENCH / "fixtures", unplugged, out, out / "later"))
@@ -682,6 +693,9 @@ try:
     finally:
         if some:
             some.close()
+    worked, said, _ = early.call("job_status", job_id=in_it)
+    problems += [] if worked and Path(short).name not in str(said) else [f"with no folder left, a run names inputs that lie elsewhere: {said}"]
+    early.close()
     alone = Host(folders=(gone,))
     for tool, ask in (("summarize_output", {"store": store}), ("start_job", {"from_cached": short, "out_dir": str(out)}), ("list_jobs", {})):
         worked, said, _ = alone.call(tool, **ask)

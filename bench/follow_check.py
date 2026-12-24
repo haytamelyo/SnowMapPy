@@ -15,7 +15,9 @@ grown and `check` run, as when Earth Engine has new days. Checked:
      missing; put back, it is not tried again
      until the source has new days; resumed, it counts from the last complete result and clears
      the error of an earlier check; an update goes on from what one killed while it gave the
-     counters their new length has left;
+     counters their new length has left; one that cannot write a data file leaves the whole result
+     as it was, and is made once resumed (on Windows, once a program that was reading the file has
+     closed it, at the next check);
   5. grown to the whole fixture, the run passes both output checks and keeps its id and creation date;
      a run with `until` stops on that day and reads finished; a result that does not match its
      run is left untouched;
@@ -43,6 +45,7 @@ grown and `check` run, as when Earth Engine has new days. Checked:
 Exit 0 only if everything passes.
 """
 import argparse
+import ctypes
 import datetime
 import hashlib
 import json
@@ -277,6 +280,29 @@ try:
     p += updated(wait(jobs, M), 230) + checked(230) + same_as_fresh(230)
     step("paused, then resumed", p)
 
+    # 4b. a data file that may not be written, or that another program reads, as while Explorer copies it
+    file = result / "NDSI_Snow_Cover" / "c" / "0" / "0" / "0"
+
+    def refused(n: int, words: str) -> list:
+        """Grow the input to the days before day n and check: the update fails and changes nothing."""
+        grow(n)
+        untouched = tree(out / "M")
+        answer, s = ok(jobs, "check"), wait(jobs, M)
+        fine = answer["started"] == [M] and s["state"] == "failed" and words in (s.get("error") or "") and s["last_day"] == day(held)
+        return ([] if fine else [f"a file that cannot be written: {answer} {s['state']} {s.get('error')}"]) + ([] if tree(out / "M") == untouched else ["the result was changed"])
+
+    file.chmod(0o444)
+    p = refused(240, "may write there")
+    file.chmod(0o644)
+    ok(jobs, "resume", M)
+    p += updated(wait(jobs, M), 240) + checked(240) + same_as_fresh(240)
+    if os.name == "nt":
+        reader = ctypes.WinDLL("kernel32").CreateFileW(str(file), 0x80000000, 1, None, 3, 0, None)  # others may read it only
+        p += refused(250, "another program is using")
+        ctypes.WinDLL("kernel32").CloseHandle(reader)
+        p += grown(250)
+    step("an update that cannot write a file", p, f"untouched, then {size(held)} days")
+
     # 5. the result moved away: the update fails, and is not tried again until a new day
     (out / "M" / "out.zarr").rename(out / "M" / "away.zarr")
     grow(260)
@@ -468,4 +494,4 @@ try:
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
-sys.exit(0 if all(results) and len(results) == 24 else 1)
+sys.exit(0 if all(results) and len(results) == 25 else 1)
