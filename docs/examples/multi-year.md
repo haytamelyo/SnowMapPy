@@ -48,8 +48,8 @@ The dates above ask for a week more on each side, so that the output covers all 
 ### One run per year
 
 Most of the time of a long run is the Earth Engine download. Splitting it by year keeps each part short:
-every year is a complete store on its own, an interrupted download costs one year, and later years can be
-added without processing the earlier ones again. Ask each year for a week more on each side, as above;
+every year is a complete store on its own, an interrupted download costs one year (and leaves no store for
+it), and later years can be added without processing the earlier ones again. Ask each year for a week more on each side, as above;
 the overlapping days are dropped when the years are combined.
 
 ```python

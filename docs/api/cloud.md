@@ -107,7 +107,8 @@ and `lat` runs from north to south. The datasets are clipped to the first geomet
 Gap-fill MODIS datasets you already hold (from `load_modis_cloud_data`, from stores saved with
 `save_original_data=True`, or built yourself) and write the result as a Zarr store. The inputs are
 read one batch of days at a time (a stored time chunk, at most 64 days), lazily if they are dask-backed or opened from disk, and the output is
-written while the computation runs, so memory does not grow with the length of the time series. The
+written while the computation runs, so memory does not grow with the length of the time series. It
+takes its place once it is complete: a run that fails leaves an earlier output of its name as it was. The
 parameters, defaults and return type are those of 0.0.1.
 
 ### Signature
@@ -143,7 +144,7 @@ def modis_time_series_cloud(
 | `myd_class_ds` | `xarray.Dataset` or `None` | *required* | Aqua quality classes, or `None` |
 | `dem_ds` | `xarray.Dataset` | *required* | Elevation in metres in the variable `elevation`, dims `lat` and `lon` (a single time step is accepted) |
 | `output_zarr` | `str` | *required* | Folder of the output store |
-| `file_name` | `str` | *required* | Name of the output store, without `.zarr`; a plain name, not a path |
+| `file_name` | `str` | *required* | Name of the output store, without `.zarr`; it may hold folders inside `output_zarr`, such as `"2020/basin"` |
 | `var_name` | `str` | `"NDSI_Snow_Cover"` | Name of the snow cover variable, in the inputs and in the output |
 | `source` | `str` | `"cloud"` | Kept for compatibility; the dimensions are found by name |
 | `oparams_file` | `str` or `None` | `None` | Deprecated, ignored |
@@ -154,7 +155,8 @@ def modis_time_series_cloud(
 | `output_dtype` | `str` | `"float16"` | Stored type: `"float16"`, `"float32"` or `"float64"`; `"uint8"` with `"nearest"` only (see [Output Types](core.md#output-types)) |
 | `target_crs` | `str` | `None` | CRS of the grid, written in the metadata; `None` means EPSG:4326. With a projected CRS the store names its dimensions `y` and `x` |
 
-Days are matched by calendar date, and a day with no image counts as all missing. The daily series
+Days are matched by calendar date, so the classes may cover other days than the values, and a day
+with no image counts as all missing. The daily series
 runs from the first to the last Terra date; its first 3 and last 2 days serve only as window padding,
 so the output starts 3 days after the first Terra date and ends 2 days before the last one.
 
@@ -163,14 +165,16 @@ so the output starts 3 days after the first Terra date and ends 2 days before th
 The same as [`process_modis_ndsi_cloud`](core.md#returns): `(ds, counters)`, where `ds` is the saved
 store `<output_zarr>/<file_name>.zarr` opened lazily, one variable `var_name` with dims
 `(lat, lon, time)` presented as float64, and `counters` the pixel counters dictionary (empty lists
-unless `save_pixel_counters=True`).
+unless `save_pixel_counters=True`). `ds` reads its values from the store when they are used: give
+each run its own `file_name`, and call `ds.load()` before you change values in place or save `ds`
+over its own store.
 
 ### Raises
 
 | Exception | Condition |
 |-----------|-----------|
-| `ValueError` | An option is not accepted (as for `process_modis_ndsi_cloud`), a dataset lacks `var_name`, Terra and Aqua grids differ in size, or `target_crs` cannot describe the grid |
-| `RuntimeError` | The compiled core stops the run, for example fewer than 6 days of input, a `file_name` that is a path, a DEM on another grid than the snow cover, or a `"uint8"` result with a value that is not a whole number |
+| `ValueError` | An option is not accepted (as for `process_modis_ndsi_cloud`), a dataset lacks `var_name`, Terra and Aqua grids differ in size, the output would replace a store its inputs are read from, or `target_crs` cannot describe the grid |
+| `RuntimeError` | The compiled core stops the run, for example fewer than 6 days of input, a DEM on another grid than the snow cover, or a `"uint8"` result with a value that is not a whole number |
 
 ### Example
 

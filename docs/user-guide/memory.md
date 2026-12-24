@@ -46,7 +46,7 @@ The inputs are opened lazily (Dask), and the gap-filling reads them a batch of d
 
 1. A batch of days is downloaded; each day is masked and merged into one map as soon as it arrives.
 2. The merged days pass through a short queue that holds the 6 days an output day needs, plus the days being computed in parallel (one per processor core).
-3. Output days are computed while the next days download, and written to the store in blocks of 32 days.
+3. Output days are computed while the next days download, and written to the store in blocks of 32 days. Until the last one, the store is in a folder of its own beside its place (`<file_name>.part-` and eight characters), so a run that fails leaves an earlier result of the same name as it was.
 4. At the end, the functions return the store opened lazily: reading it costs memory only for what you select.
 
 !!! tip "Impact"

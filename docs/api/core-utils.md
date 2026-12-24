@@ -58,7 +58,7 @@ from SnowMapPy.core import load_zarr_dataset
 ds = load_zarr_dataset("./output/study_area_NDSI.zarr")
 snow = ds["NDSI_Snow_Cover"]        # dims (time, lat, lon), or (time, y, x) for a projected CRS
 missing = ds["n_missing_initial"]   # missing pixels per day before gap-filling
-print(snow.sel(time="2020-03-15").mean().item())
+print(float(snow.sel(time="2020-03-15").astype("float32").mean()))
 ```
 
 ---

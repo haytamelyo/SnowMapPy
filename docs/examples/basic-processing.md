@@ -268,7 +268,7 @@ plt.show()
 
 ## Step 6: Save Results
 
-The data is saved to Zarr automatically while the run goes on. Reload it later:
+The data is saved to Zarr by the run itself. Reload it later:
 
 ```python
 import xarray as xr

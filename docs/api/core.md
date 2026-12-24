@@ -71,7 +71,11 @@ A tuple `(ds, counters)`:
    one variable `NDSI_Snow_Cover` of dims `(lat, lon, time)`, the coordinates `lat`, `lon` and
    `time`, the grid mapping `spatial_ref`, and the attributes of the store. For a projected CRS,
    `lat` and `lon` hold the y and x coordinates in the units of the CRS, as in 0.0.1. What you
-   analyse in memory is exactly what is on disk.
+   analyse in memory is exactly what is on disk. The values are read when you use them, so the store
+   must stay in place until then: give each run its own `file_name`. If another run has replaced the
+   store, or it was written again, reading `ds` raises `RuntimeError`. `ds.load()` gives a dataset of
+   its own, in memory as in 0.0.1: call it before you change values in place or save `ds` over its
+   own store.
 2. **`counters`** (`dict`): the keys `date`, `original_nan_count`, `spatial_filled_count` and
    `temporal_filled_count`, each a list with one entry per output day; the lists are empty unless
    `save_pixel_counters=True`. See [Counters Dictionary](index.md#counters-dictionary).

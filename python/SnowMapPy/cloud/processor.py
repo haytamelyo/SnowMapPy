@@ -13,13 +13,17 @@ signatures of the published version and run on the compiled core (`SnowMapPy._co
     - Temporal interpolation
 
 Each input day is read, masked and merged once; memory holds one batch of input days (at most
-64) and a few merged days around the current one, and the output is written while the computation runs. Values are identical, bit for
-bit, to those of the published version (haytamelyo/SnowMapPy @ 5e13e83).
+64) and a few merged days around the current one, and the output is written while the computation
+runs. Values are identical, bit for bit, to those of the published version (haytamelyo/SnowMapPy @ 5e13e83).
 
 Authors: Haytam Elyoussfi, Hatim Bechri
 """
 
+import json
 import os
+import shutil
+import time
+import uuid
 from typing import Literal, Optional, Tuple
 
 import numpy as np
@@ -120,6 +124,27 @@ def _validate_methods(interpolation_method: str, spatial_correction_method: str)
     return interpolation_method.lower(), spatial_correction_method.lower()
 
 
+def _place(folder, file_name: str) -> Tuple[str, str]:
+    """The folder and the plain name of the output store: `file_name` may hold folders of its own
+    ("2020/basin"), as in the published version. Only another Zarr store is ever replaced."""
+    folder, name = os.path.split(os.path.join(str(folder), file_name))
+    if name in ('', '.', '..'):
+        raise ValueError(f"Invalid file_name '{file_name}': give the name of the output, without .zarr.")
+    path = os.path.join(folder, f"{name}.zarr")
+    if os.path.exists(path) and not any(os.path.isfile(os.path.join(path, f)) for f in ('zarr.json', '.zgroup')):
+        raise RuntimeError(f"{path} exists and is not a Zarr store; not overwriting it")
+    return folder, name
+
+
+def _refuse_own_input(folder: str, name: str, inputs) -> None:
+    """An output in the place of one of its inputs would destroy it."""
+    def key(path):
+        return os.path.normcase(os.path.abspath(path))
+    path = os.path.join(folder, f"{name}.zarr")
+    if key(path) in {key(p) for p in inputs if p}:
+        raise ValueError(f"{path} is one of the inputs of this run: choose another file_name.")
+
+
 def _load(*arrays):
     """Values of lazy arrays as C-contiguous float32 or float64, dask-backed ones loaded together."""
     data = [a.data for a in arrays]
@@ -128,6 +153,20 @@ def _load(*arrays):
         data = dask.compute(*data)
     # native float32 stays float32 (widened exactly by the core); everything else becomes float64
     return [np.ascontiguousarray(d, dtype=np.float32 if d.dtype == np.float32 else np.float64) for d in data]
+
+
+def _by_day(values, classes):
+    """One sensor as (days since 1970-01-01, values, classes), dims (time, lat, lon), in the order of
+    its days. The classes are those of the same calendar days (NaN for a day without any), as in the
+    published version: the two datasets may cover different days."""
+    def days(a):
+        return a['time'].values.astype('datetime64[D]').astype(np.int64)
+    values, classes = (a.transpose('time', 'lat', 'lon') for a in (values, classes))
+    if (np.diff(days(values)) < 0).any():
+        values = values.isel(time=np.argsort(days(values), kind='stable'))
+    if not np.array_equal(days(classes), days(values)):
+        classes = classes.assign_coords(time=days(classes)).reindex(time=days(values))
+    return days(values), values, classes
 
 
 def _feed(sensors):
@@ -142,10 +181,7 @@ def _feed(sensors):
     loaded whole blocks at a time, and the blocks of a request are kept for the next one, so each
     block is read (for Earth Engine data: downloaded) once. Other inputs are read as asked.
     """
-    sensors = [
-        (v['time'].values.astype('datetime64[D]').astype(np.int64), v.transpose('time', 'lat', 'lon'), c.transpose('time', 'lat', 'lon'))
-        for v, c in sensors
-    ]
+    sensors = [_by_day(v, c) for v, c in sensors]
     # start of each block along time, and the end (None: read as asked)
     blocks = [v.chunksizes.get('time') for _, v, _ in sensors]
     edges = [np.concatenate([[0], np.cumsum(b)]) if b and max(b) <= 64 else None for b in blocks]
@@ -195,7 +231,6 @@ def _grid(target_crs, lat, lon):
     crs = str(target_crs) if target_crs else "EPSG:4326"
     if crs.upper() == "EPSG:4326":
         return "EPSG:4326", None
-    import json
     from pyproj import CRS, Transformer
     target = CRS.from_user_input(crs)
     axes = {a.get("axis"): a for a in target.cs_to_cf()}
@@ -214,12 +249,65 @@ def _grid(target_crs, lat, lon):
     return target.to_string(), json.dumps({"grid_mapping": target.to_cf(), "y": axes["Y"], "x": axes["X"], "bounds": list(bounds)})
 
 
+def _move(source, target):
+    """Rename a file or a store. On Windows an antivirus that reads a file just written is in the way
+    for a moment, so it is tried again."""
+    for left in range(40, -1, -1):
+        try:
+            return os.replace(source, target)
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.25)
+
+
+def _put_in_place(part, folder, name):
+    """Move the finished output, "result" in the folder `part`, to its place beside it; what was
+    there goes only now. Nothing is lost if a file there is open in another program."""
+    path = os.path.join(folder, f"{name}.zarr")
+    try:
+        if os.path.exists(path):
+            _move(path, os.path.join(part, "replaced"))
+        for kind in (".zarr", "_pixel_counters.csv"):
+            if os.path.exists(os.path.join(part, f"result{kind}")):
+                _move(os.path.join(part, f"result{kind}"), os.path.join(folder, f"{name}{kind}"))
+    except OSError as e:
+        raise RuntimeError(f"The result is complete in {part}, but could not take its place: a file there may be open in another program ({e}).") from e
+    shutil.rmtree(part, ignore_errors=True)
+
+
+def _stamp(path, var_name):
+    """What changes when the values of a store are written again: its id, by another run; the
+    metadata file of the array, by xarray."""
+    with open(os.path.join(path, "zarr.json"), encoding="utf-8") as root, open(os.path.join(path, var_name, "zarr.json"), encoding="utf-8") as array:
+        return json.load(root)["attributes"]["id"], array.read()
+
+
+def _of_run(block, path, var_name, stamp):
+    """A block of a returned dataset, read from the store only now: the store must still be as its
+    run left it, or the block would hold other values."""
+    try:
+        same = _stamp(path, var_name) == stamp
+    except (OSError, ValueError, KeyError):
+        same = False
+    if not same:
+        raise RuntimeError(
+            f"{path} no longer holds this result: another run has replaced it, or it was written again, moved or deleted. "
+            f"The returned dataset reads its values from that store. Give each run its own file_name, "
+            f"or call .load() on the result before its store changes."
+        )
+    return block
+
+
 def _gap_fill(start, output_zarr, file_name, *, roi_name, var_name, interpolation_method,
               spatial_correction_method, verbose, save_pixel_counters, output_dtype, target_crs, grid):
     """Run the core and return what the public functions return.
 
-    `start(options)` runs it on a data source whose `grid` is (lat, lon), the coordinates of
-    the rows and columns in the units of `target_crs`. The returned dataset holds the values of the
+    `start(folder, options)` runs it on a data source whose `grid` is (lat, lon), the coordinates
+    of the rows and columns in the units of `target_crs`, and writes `result.zarr` in `folder` (a
+    short name: Windows limits the length of a path). The output takes its place once it is
+    complete, so a run that fails leaves an earlier result of its name as it was, as in the
+    published version. The returned dataset holds the values of the
     saved file, read lazily (dask) and presented as float64 with dims (lat, lon, time): what
     is analysed in memory is what is on disk. The published version returned the float64
     values from before the rounding to the stored type; for 'linear' and 'cubic' stored as
@@ -243,13 +331,18 @@ def _gap_fill(start, output_zarr, file_name, *, roi_name, var_name, interpolatio
         roi_name=roi_name, var_name=var_name, counters_csv=bool(save_pixel_counters),
         resume=False, progress=progress if verbose else None,
     )
+    part = os.path.join(output_zarr, f"{file_name}.part-{uuid.uuid4().hex[:8]}")
     try:
-        start(options)
+        start(part, options)
+    except BaseException:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
     finally:
         if bar is not None:
             bar.close()
+    _put_in_place(part, output_zarr, file_name)
 
-    path = os.path.join(output_zarr, f"{file_name}.zarr")
+    path = os.path.abspath(os.path.join(output_zarr, f"{file_name}.zarr"))
     counters = {'date': [], 'original_nan_count': [], 'spatial_filled_count': [], 'temporal_filled_count': []}
     if save_pixel_counters:
         with xr.open_dataset(path, engine="zarr", chunks=None) as written:
@@ -264,6 +357,8 @@ def _gap_fill(start, output_zarr, file_name, *, roi_name, var_name, interpolatio
 
     # one dask chunk per stored block of days, so a selection reads only the blocks it needs
     ds_out = xr.open_dataset(path, engine="zarr", chunks={'time': options['chunk'][0]})[[var_name]]
+    stored = ds_out[var_name]
+    ds_out[var_name] = stored.copy(data=stored.data.map_blocks(_of_run, path, var_name, _stamp(path, var_name), dtype=stored.dtype))
     if 'y' in ds_out.dims:  # a projected CRS is stored as y/x; the functions return lat/lon as before
         ds_out = ds_out.rename({'y': 'lat', 'x': 'lon'})
     ds_out = ds_out.astype(np.float64).transpose('lat', 'lon', 'time')
@@ -352,7 +447,8 @@ def modis_time_series_cloud(
     -------
     Tuple[xr.Dataset, dict]
         Processed NDSI dataset, dims (lat, lon, time): the values of the saved file as
-        float64, read lazily from disk; and
+        float64, read lazily from disk, so the file must stay in place until they are used;
+        `.load()` gives a dataset of its own, to change in place or to save over that file; and
         the counters dictionary (empty lists unless save_pixel_counters).
     """
     # Validate output dtype (rejects integer types), interpolation and spatial correction methods
@@ -360,7 +456,7 @@ def modis_time_series_cloud(
     interpolation_method, spatial_correction_method = _validate_methods(interpolation_method, spatial_correction_method)
     _validate_uint8(output_dtype, interpolation_method)
     return _from_datasets(
-        mod_ds, myd_ds, mod_class_ds, myd_class_ds, dem_ds, output_zarr, file_name, roi_name=file_name,
+        mod_ds, myd_ds, mod_class_ds, myd_class_ds, dem_ds, output_zarr, file_name, roi_name=os.path.basename(file_name),
         var_name=var_name, interpolation_method=interpolation_method,
         spatial_correction_method=spatial_correction_method, verbose=verbose,
         save_pixel_counters=save_pixel_counters, output_dtype=output_dtype, target_crs=target_crs,
@@ -371,6 +467,10 @@ def _from_datasets(mod_ds, myd_ds, mod_class_ds, myd_class_ds, dem_ds, output_za
                    roi_name, var_name, verbose, **options):
     """Gap-fill datasets held by xarray (`modis_time_series_cloud`, options already validated).
     `roi_name` is the name of the study area written in the metadata."""
+    output_zarr, file_name = _place(output_zarr, file_name)
+    _refuse_own_input(output_zarr, file_name, [
+        d.encoding.get('source') for d in (mod_ds, myd_ds, mod_class_ds, myd_class_ds, dem_ds) if d is not None
+    ])
     if var_name not in mod_ds:
         raise ValueError(f"Terra dataset does not contain variable '{var_name}'.")
     sensors = [(mod_ds[var_name], mod_class_ds[CLASS_VAR])]
@@ -395,15 +495,19 @@ def _from_datasets(mod_ds, myd_ds, mod_class_ds, myd_class_ds, dem_ds, output_za
         dem = dem.isel(time=0)
     dem = np.ascontiguousarray(dem.transpose('lat', 'lon').values, dtype=np.float64)
     lat, lon = (np.ascontiguousarray(mod_ds[c].values, dtype=np.float64) for c in ('lat', 'lon'))
-    terra_times = mod_ds['time'].values.astype('datetime64[s]').astype(np.int64).tolist()
+    # the series runs from the first Terra date given to the last one given
+    terra_times = mod_ds['time'].values.astype('datetime64[s]').astype(np.int64)
+    terra_times = np.sort(terra_times[(terra_times >= terra_times[0]) & (terra_times <= terra_times[-1])]).tolist()
+    if not terra_times:
+        raise ValueError("The first Terra date comes after the last one: give the days in the order of their dates.")
 
     if verbose:
         print_info("Applying spatio-temporal gap-filling algorithm...")
 
-    def start(options):
+    def start(folder, options):
         return _core.run_feed(
             _feed(sensors), lat, lon, dem, terra_times, len(sensors) == 2,
-            _window(sensors[0][0], len(sensors)), str(output_zarr), file_name, options,
+            _window(sensors[0][0], len(sensors)), folder, "result", options,
         )
 
     return _gap_fill(start, output_zarr, file_name, roi_name=roi_name, var_name=var_name, verbose=verbose, grid=(lat, lon), **options)
@@ -495,7 +599,9 @@ def process_modis_ndsi_cloud(
     Returns
     -------
     Tuple[xr.Dataset, dict]
-        Processed NDSI time series dataset and pixel counters.
+        Processed NDSI time series dataset, read lazily from the saved file (it must stay in
+        place until the values are used; `.load()` gives a dataset of its own, to change in place
+        or to save over that file), and pixel counters.
 
     Examples
     --------
@@ -525,6 +631,10 @@ def process_modis_ndsi_cloud(
     roi_name = os.path.splitext(os.path.basename(shapefile_path))[0]
     if file_name is None:
         file_name = f"{roi_name}_NDSI"
+    folder, name = _place(output_path, file_name)
+    originals = [terra_file_name, f"{terra_file_name}_class", aqua_file_name, f"{aqua_file_name}_class", dem_file_name]
+    if save_original_data:
+        _refuse_own_input(folder, name, [os.path.join(output_path, f"{n}.zarr") for n in originals])
 
     if verbose:
         _banner_once()
@@ -612,14 +722,14 @@ def process_modis_ndsi_cloud(
 
         aqua = None if ds_aqua_value_clipped is None else (store(aqua_file_name), store(f"{aqua_file_name}_class"))
 
-        def start(options):
+        def start(folder, options):
             return _core.run_stores(
                 store(terra_file_name), store(f"{terra_file_name}_class"), aqua,
-                store(dem_file_name), str(output_path), file_name, options,
+                store(dem_file_name), folder, "result", options,
             )
 
         grid = (ds_terra_value_clipped['lat'].values, ds_terra_value_clipped['lon'].values)
-        time_series, counters = _gap_fill(start, output_path, file_name, roi_name=roi_name, var_name='NDSI_Snow_Cover', grid=grid, **common)
+        time_series, counters = _gap_fill(start, folder, name, roi_name=roi_name, var_name='NDSI_Snow_Cover', grid=grid, **common)
 
     if verbose:
         print_complete("Processing complete!")

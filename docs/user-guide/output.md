@@ -83,7 +83,7 @@ print(ndsi.dims)  # ('time', 'lat', 'lon'), or ('time', 'y', 'x') for a projecte
 
 ### Returned Dataset
 
-`process_modis_ndsi_cloud` and `modis_time_series_cloud` return the saved store, opened lazily (Dask) and presented as in 0.0.1: dimensions `(lat, lon, time)` with the names `lat` and `lon` (also for a projected CRS), values as float64. What you analyse in memory is exactly what is on disk.
+`process_modis_ndsi_cloud` and `modis_time_series_cloud` return the saved store, opened lazily (Dask) and presented as in 0.0.1: dimensions `(lat, lon, time)` with the names `lat` and `lon` (also for a projected CRS), values as float64. What you analyse in memory is exactly what is on disk. Call `.load()` before you change values in place or save the dataset over its own store: it then has a copy of its own in memory, as in 0.0.1.
 
 ```python
 from SnowMapPy import process_modis_ndsi_cloud

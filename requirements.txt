@@ -28,7 +28,7 @@ zarr>=3.0.8,<4.0.0
 numcodecs>=0.14.0,<1.0.0
 
 # Google Earth Engine
-earthengine-api>=0.1.382
+earthengine-api>=0.1.400
 # cryptography (through google-auth) has no Intel Mac wheels from 49 on
 cryptography<49; platform_system == 'Darwin' and platform_machine == 'x86_64'
 geemap>=0.32.0
