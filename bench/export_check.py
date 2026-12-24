@@ -7,12 +7,14 @@ one), saved through the command line, and the files are read back with rasterio 
 way QGIS reads them, and compared with what xarray reads from the store:
   geotiff    every day as one file, a few days, and one day: the size, the type, the
              coordinate system, the value for "none", the position of every pixel centre, the
-             date on every band, and every value, bit for bit (0.0 and -0.0 kept apart).
+             date on every band, what the file says it holds (quantity, unit, equation, source),
+             and every value, bit for bit (0.0 and -0.0 kept apart).
              The one-day file is also opened with Pillow, which is not GDAL.
   netcdf     a few days, read with xarray's scipy reader (not the writer's code): dimensions,
-             coordinates, dates, CF attributes, and every value bit for bit; also as snow
-             fraction from a straight line and from an exponential, against numpy.
-  pixel-csv  the series of a few pixels, line for line.
+             coordinates, dates, CF attributes, where the values come from, and every value bit
+             for bit; also as snow fraction from a straight line and from an exponential, against
+             numpy.
+  pixel-csv  the series of a few pixels, line for line, also with their snow fraction.
   region     the region's series as CSV: the default columns against the same series as JSON,
              every column against numpy (areas and shares as whole pixels, FSC from a line),
              a few columns in their fixed order, and unknown or no columns refused.
@@ -20,11 +22,11 @@ way QGIS reads them, and compared with what xarray reads from the store:
              bit for bit, every value against numpy and against the NetCDF of the same
              reading, its attributes. Saved again from that store, the values keep their name
              and unit, and a second equation is refused.
-Then: a file takes the place of another only once it is whole, and nothing else is left beside it; a store whose rows run from south to north (written here with xarray) gives the same
+Then: a file takes the place of another only once it is whole, whatever else is saved there at the same time, and nothing else is left beside it; a store whose rows run from south to north (written here with xarray) gives the same
 file as its north-first twin; an FSC store of a result that grows is continued for the same
 reading and replaced for another, and replaced for a result that does not grow; days that are
 not there, a float64 store and a place outside the grid are refused, and a refused GeoTIFF
-leaves no file behind; an FSC store into the result, inside it, over a folder that is not one,
+leaves no file behind; an FSC store into the result, inside it or another, over a folder that is not one,
 or over the FSC store of another result is refused, and nothing is changed.
 Exit 0 only if everything passes.
 """
@@ -99,7 +101,10 @@ def geotiff(store: Path, first: int, last: int, ds: xr.Dataset, north_first: np.
     with rasterio.open(out) as tif:
         cols, rows = np.meshgrid(np.arange(tif.width), np.arange(tif.height))
         x, y = rasterio.transform.xy(tif.transform, rows.ravel(), cols.ravel())  # pixel centres
+        about, percent = tif.tags(), snow is not None or store.stem.endswith("_FSC")
         checks = {
+            "what it holds": ("Fractional" in about["long_name"], about["units"], about["software"]) == (percent, "percent" if percent else "1", "SnowMapPy")
+                and about["source"] == meta(store)["attributes"]["source"] and says(about["comment"], snow),
             "size": (tif.count, tif.height, tif.width) == (len(days), len(lat), len(lon)),
             "type": set(tif.dtypes) == {"float32"},
             "coordinate system": tif.crs is not None and tif.crs.to_epsg() == 4326,
@@ -115,6 +120,11 @@ def geotiff(store: Path, first: int, last: int, ds: xr.Dataset, north_first: np.
         with Image.open(out) as picture:
             problems += [] if picture.mode == "F" and same_bits(np.asarray(picture), north_first[first].astype("float32")) else [f"{out.name}: Pillow reads other values"]
     return problems
+
+
+def says(comment: str, snow: dict | None) -> bool:
+    """Whether the comment of a file tells how its values were read: every number of the equation."""
+    return bool(comment) and all(str(number) in comment for number in (snow or {}).values())
 
 
 def fraction(values: np.ndarray, snow: dict) -> np.ndarray:
@@ -175,6 +185,8 @@ def netcdf(store: Path, first: int, last: int, ds: xr.Dataset, snow: dict | None
             "dates": [str(t)[:10] for t in nc["time"].values] == [str(t)[:10] for t in ds["time"].values[first:last + 1]],
             "attributes": nc.attrs.get("Conventions") == "CF-1.8" and v.attrs.get("units") == ("percent" if snow else "1") and v.attrs.get("grid_mapping") == "crs"
                 and nc["crs"].attrs.get("grid_mapping_name") == "latitude_longitude" and nc["lat"].attrs.get("units") == "degrees_north",
+            "where it comes from": all(nc.attrs[key] == meta(store)["attributes"][key] for key in ("source", "history", "references", "license"))
+                and nc.attrs["creator"] == "SnowMapPy" and v.attrs.get("standard_name") == ("surface_snow_area_fraction" if snow else None) and says(v.attrs["comment"], snow),
             "values": same_bits(v.values, want[first:last + 1].astype("float32")),
         }
     problems = [f"{out.name}: {what}" for what, ok in checks.items() if not ok]
@@ -206,7 +218,13 @@ def check(store: Path, label: str) -> None:
         ok = head == ["date", "latitude", "longitude", "ndsi_snow_cover"] and [l[0] for l in lines] == [str(t)[:10] for t in ds["time"].values] \
             and all((float(l[1]), float(l[2])) == (lat, lon) for l in lines) and np.array_equal(got, values[:, row, col].astype("float64"), equal_nan=True)
         problems += [] if ok else [f"pixel at row {row}, column {col}"]
-    step(f"{label} pixel-csv", problems, "3 pixels, line for line")
+        call("pixel-csv", str(store), repr(lon), repr(lat), str(out), json.dumps(curve))
+        with open(out, newline="") as file:
+            head_too, *lines_too = list(csv.reader(file))
+        percent = np.array([l[-1] or "nan" for l in lines_too], dtype="float32")
+        ok = head_too == [*head, "fractional_snow_cover_percent"] and [l[:-1] for l in lines_too] == lines and same_bits(percent, fsc[json.dumps(curve)][:, row, col])
+        problems += [] if ok else [f"pixel at row {row}, column {col}, with its snow fraction"]
+    step(f"{label} pixel-csv", problems, "3 pixels, line for line, and with their snow fraction")
 
     # the region day by day: the area and the share under snow are whole pixels, whatever the reading
     snow = {"threshold": 0.2, "intercept": 0.25, "slope": 0.89}
@@ -245,6 +263,16 @@ def check(store: Path, label: str) -> None:
         said = call("region", str(store), json.dumps(snow), str(tmp / "no.csv"), "--columns", columns, ok=False)
         p += [] if words in said and not (tmp / "no.csv").exists() else [f"--columns {columns}: {said}"]
     step(f"{label} region csv", p, f"{len(days)} days: the default columns as the JSON series, all {len(COLUMNS)} against numpy, a few in their order, 2 refused")
+
+    # for a spreadsheet that writes 0,5: the same table with semicolons between its columns
+    p, place = [], (repr(float(ds["lon"].values[1])), repr(float(ds["lat"].values[1])))
+    for what, args in {"region": ("region", str(store), json.dumps(snow)), "pixel": ("pixel-csv", str(store), *place)}.items():
+        plain, comma = tmp / f"{store.stem}_{what}_plain.csv", tmp / f"{store.stem}_{what}_comma.csv"
+        call(*args, str(plain))
+        call(*args, str(comma), "--decimal-comma")
+        said = comma.read_text()
+        p += [] if "." not in said and said.replace(",", ".").replace(";", ",") == plain.read_text() else [f"{what}: {said[:120]!r}"]
+    step(f"{label} csv with decimal commas", p, "the region and a pixel: the same table")
 
     out = tmp / f"{store.stem}_FSC.zarr"
     _, p = fsc_zarr(store, out, line)
@@ -310,38 +338,46 @@ plain.mkdir()
 (plain / "notes.txt").write_text("not a store", newline="\n")
 problems = []
 for what, (source, out) in {
-    "into the result": (first, first), "inside the result": (first, first / "FSC.zarr"), "over a folder that is not a store": (first, plain),
+    "into the result": (first, first), "inside the result": (first, first / "FSC.zarr"), "inside another result": (first, float64 / "new" / "FSC.zarr"), "over a folder that is not a store": (first, plain),
     "over the FSC store of another result": (first, tmp / f"{a.fixtures[0]}_uint8_FSC.zarr"), "of a float64 store": (float64, tmp / "no_FSC.zarr"),
 }.items():
     there, before = out.exists(), (tree(source), tree(out) if out.exists() else None)
     done = subprocess.run([a.bin, "fsc", str(source), json.dumps(line), str(out)], capture_output=True, text=True)
     untouched = (tree(source), tree(out) if out.exists() else None) == before and out.exists() == there
     problems += [] if done.returncode != 0 and done.stderr.strip() and untouched else [f"FSC {what}: {'accepted' if done.returncode == 0 else 'something changed'}"]
-step("FSC refusals", problems, "5 refused, nothing changed or left")
+step("FSC refusals", problems, "6 refused, nothing changed or left")
 refused = {
     "days that are not there": ("geotiff", str(first), "0", str(n), str(tmp / "no1.tif")),
     "the last day before the first": ("geotiff", str(first), "5", "3", str(tmp / "no2.tif")),
     "a float64 store": ("geotiff", str(float64), "0", "0", str(tmp / "no3.tif")),
     "NetCDF of days that are not there": ("netcdf", str(first), "0", str(n), str(tmp / "no5.nc")),
     "a place outside the grid": ("pixel-csv", str(first), "170.0", "-80.0", str(tmp / "no4.csv")),
+    "a file into the result": ("geotiff", str(first), "0", "0", str(first / "no8.tif")),
+    "a table into another result": ("region", str(first), json.dumps(line), str(float64 / "NDSI_Snow_Cover" / "no9.csv")),
 }
 problems = []
 for what, args in refused.items():
     done = subprocess.run([a.bin, *args], capture_output=True, text=True)
     problems += [] if done.returncode != 0 and done.stderr.strip() and not Path(args[-1]).exists() else [f"{what}: {'accepted' if done.returncode == 0 else 'a file was left behind'}"]
-step("refusals", problems, f"{len(refused)} refused, no file left")
+# a folder that is not there: said with the place and what to do, for a file and for a store
+for args in (("geotiff", str(first), "0", "0", str(tmp / "not there" / "no6.tif")), ("region", str(first), json.dumps(line), str(tmp / "not there" / "no7.csv"))):
+    said = call(*args, ok=False)
+    problems += [] if f"nothing was saved at {args[-1]}" in said and "choose another place" in said else [f"{args[0]} into a folder that is not there: {said}"]
+step("refusals", problems, f"{len(refused) + 2} refused, no file left")
 
 # a file is written beside its place and takes it once whole: a reader of the old one keeps it
 # whole, and a save that cannot take the place (on Windows, while the old file is open) changes nothing
-old = tmp / "in_use.tif"
+old, other = tmp / "in_use.tif", tmp / "in_use.tif.part"
 call("geotiff", str(first), "0", "0", str(old))
 before, problems = old.read_bytes(), []
+other.write_text("another save of the same file, on its way")
 with open(old, "rb") as reader:
     start = reader.read(100)
     done = subprocess.run([a.bin, "geotiff", str(first), "1", "3", str(old)], capture_output=True, text=True)
     problems += [] if start + reader.read() == before else ["the file being read changed"]
 problems += [] if (old.read_bytes() == before) == (done.returncode != 0) and (done.returncode == 0 or "open in another program" in done.stderr) else [f"exit {done.returncode}: {done.stderr}"]
-problems += [f"{left.name} was left" for left in tmp.glob("*.part")]
+problems += [] if other.exists() and other.read_text().startswith("another save") else ["the file of another save was taken"]
+problems += [f"{left.name} was left" for left in tmp.glob("*.part") if left != other]
 step("a file in use", problems, "replaced as a whole" if done.returncode == 0 else "refused, unchanged")
 
 shutil.rmtree(tmp, ignore_errors=True)

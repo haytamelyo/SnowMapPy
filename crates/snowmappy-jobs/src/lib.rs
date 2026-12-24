@@ -76,6 +76,22 @@ fn iso(day: i64) -> String {
     time::iso_date(day * time::DAY)
 }
 
+/// A status, or anything read from the jobs folder, with its times (`at`, `heartbeat`: seconds
+/// since 1970) as UTC ISO times, for a person or an assistant.
+pub fn utc(mut value: Value) -> Value {
+    match &mut value {
+        Value::Object(map) => map.iter_mut().for_each(|(key, v)| {
+            *v = match v.as_i64() {
+                Some(secs) if key == "at" || key == "heartbeat" => json!(time::iso_datetime(secs)),
+                _ => utc(v.take()),
+            }
+        }),
+        Value::Array(items) => items.iter_mut().for_each(|v| *v = utc(v.take())),
+        _ => {}
+    }
+    value
+}
+
 fn today() -> i64 {
     time::now().div_euclid(time::DAY)
 }
@@ -117,7 +133,7 @@ pub fn inspect(input: &Path) -> Res<Value> {
 }
 
 /// Check a request and fill in its defaults: what `job.json` holds (with `input`, what
-/// `inspect` found). Runs nothing.
+/// `inspect` found, and the first and last day the result can have). Runs nothing.
 /// Inputs: `shapefile` (a region in any coordinate system, with its .prj), `start` and `end`
 /// (YYYY-MM-DD), downloaded from Earth Engine under the signed-in account; or `from_cached` (a
 /// folder of raw stores saved in EPSG:4326).
@@ -145,9 +161,12 @@ pub fn validate(request: &Value) -> Res<Value> {
         return Err("a run kept up to date has no end: leave end out (until stops it at a day)".into());
     }
     let (input, shapefile) = (text(request, "from_cached", "")?, text(request, "shapefile", "")?);
-    let found = match (input.is_empty(), shapefile.is_empty()) {
+    let mut found = match (input.is_empty(), shapefile.is_empty()) {
         (true, false) => {
             let region = snowmappy_ee::shp::Region::read(Path::new(shapefile))?;
+            if region.features.iter().flatten().flatten().flatten().all(|[_, lat]| !(-56.0..=60.0).contains(lat)) {
+                return Err(snowmappy_ee::source::NO_ELEVATION.into());
+            }
             let (start, end) = (text(request, "start", "")?, text(request, "end", "")?);
             let a = date(start, "start")?;
             let b = if follow {
@@ -183,6 +202,9 @@ pub fn validate(request: &Value) -> Res<Value> {
             json!({"source": "earth_engine", "region": region.name, "features": region.features.len(), "first_day": iso(a), "last_day": iso(b - 1), "days": b - a})
         }
         (false, true) => {
+            if !text(request, "start", "")?.is_empty() || !text(request, "end", "")?.is_empty() {
+                return Err("start and end go with a region (shapefile): saved inputs are used from their first day to their last".into());
+            }
             let found = inspect(Path::new(input))?;
             if found["days"].as_i64().unwrap_or(0) < 6 {
                 return Err(format!("{input} holds {} days: at least 6 are needed (3 before and 2 after each output day)", found["days"]).into());
@@ -191,8 +213,11 @@ pub fn validate(request: &Value) -> Res<Value> {
         }
         _ => return Err("give the region and the dates (shapefile, start, end), or a folder of saved inputs (from_cached), not both".into()),
     };
+    // the window needs 3 days before and 2 after each day of the result
+    let day = |key: &str| date(found[key].as_str().unwrap_or_default(), key);
+    let (first, last) = (day("first_day")? + 3, day("last_day")? - 2);
+    (found["result_first_day"], found["result_last_day"]) = (json!(iso(first)), json!(iso(last)));
     if let Some(u) = until {
-        let first = date(found["first_day"].as_str().unwrap_or_default(), "the first day")? + 3;
         if u < first {
             return Err(format!("until ({}) is before the first day of the result ({}), 3 days after the first input day", iso(u), iso(first)).into());
         }
@@ -201,8 +226,12 @@ pub fn validate(request: &Value) -> Res<Value> {
     if out_dir.is_empty() {
         return Err("out_dir is required: the folder that will hold <name>.zarr".into());
     }
-    if !matches!(Path::new(name).components().collect::<Vec<_>>()[..], [std::path::Component::Normal(_)]) {
-        return Err(format!("name must be a plain file name, got {name:?}").into());
+    if in_a_result(Path::new(out_dir)) {
+        return Err(format!("{out_dir} is a saved result, or lies inside one: choose another folder").into());
+    }
+    let plain = matches!(Path::new(name).components().collect::<Vec<_>>()[..], [std::path::Component::Normal(_)]);
+    if !plain || name.contains(['<', '>', ':', '"', '|', '?', '*']) || name.contains(char::is_control) || name.chars().count() > 150 {
+        return Err(format!("the name {name:?} cannot be used for a folder: leave out \\ / : * ? \" < > | and keep it under 150 characters").into());
     }
     let method = text(request, "method", "nearest")?;
     if !["nearest", "linear", "cubic"].contains(&method) {
@@ -231,8 +260,11 @@ pub fn validate(request: &Value) -> Res<Value> {
     }
     let overwrite = request["overwrite"].as_bool().unwrap_or(false);
     let output = Path::new(out_dir).join(format!("{name}.zarr"));
+    if output.exists() && !["zarr.json", ".zgroup"].iter().any(|root| output.join(root).is_file()) {
+        return Err(format!("something else is named {name}.zarr in {out_dir}, and it is not a result: choose another name").into());
+    }
     if output.exists() && !overwrite {
-        return Err(format!("{} exists: choose another name or set overwrite", output.display()).into());
+        return Err(format!("{} exists: choose another name, or set overwrite to replace it (what is there now is then lost)", output.display()).into());
     }
     let same_folder = || fs::canonicalize(out_dir).is_ok_and(|dir| fs::canonicalize(input).is_ok_and(|i| i == dir));
     if !input.is_empty() && ["MOD", "MOD_class", "MYD", "MYD_class", "DEM"].iter().any(|n| n.eq_ignore_ascii_case(name)) && same_folder() {
@@ -257,6 +289,13 @@ pub fn validate(request: &Value) -> Res<Value> {
         checked["follow"] = json!(true);
     }
     Ok(checked)
+}
+
+/// Whether a folder is a saved result or lies inside one, links followed. Nothing is saved there: it
+/// would go with that result, without a word, once another takes its place.
+fn in_a_result(folder: &Path) -> bool {
+    let real = std::path::absolute(folder).ok().and_then(|p| p.ancestors().find_map(|p| fs::canonicalize(p).ok()));
+    real.is_some_and(|p| p.ancestors().any(|p| ["zarr.json", ".zgroup"].iter().any(|root| p.join(root).is_file())))
 }
 
 /// The result of a run: `<out_dir>/<name>.zarr` of its request.
@@ -300,13 +339,16 @@ fn whole(before: &Value, written: usize) -> bool {
     !matches!((day("first_day"), day("last_day")), (Some(first), Some(last)) if written as i64 <= last - first)
 }
 
-/// Replace a small file in one step. Another process may be reading it: Windows then refuses
-/// the rename for a moment, so it is tried again.
+/// Replace a small file in one step, whole on the disk before it takes the place: a computer that
+/// stops leaves the old one or the new one. Another process may be reading it: Windows then
+/// refuses the rename for a moment, so it is tried again.
 fn replace(path: &Path, content: &str) -> Res<()> {
     // each write has a file of its own: two programs may resume one run at the same moment
     static WRITES: AtomicU32 = AtomicU32::new(0);
     let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Relaxed)));
-    fs::write(&tmp, content)?;
+    let mut file = File::create(&tmp)?;
+    file.write_all(content.as_bytes()).and_then(|()| file.sync_all())?;
+    drop(file);
     for _ in 0..100 {
         match fs::rename(&tmp, path) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::thread::sleep(Duration::from_millis(20)),
@@ -389,7 +431,7 @@ pub fn start(jobs: &Path, request: &Value, worker: &[OsString]) -> Res<String> {
     fs::create_dir_all(out)
         .and_then(|_| fs::write(&probe, b""))
         .and_then(|_| fs::remove_file(&probe))
-        .map_err(|e| format!("cannot write in {} ({e}): choose another folder for the result", out.display()))?;
+        .map_err(|e| format!("SnowMapPy cannot save in {}: check that the drive is connected and that you may write there, or choose another folder ({e})", out.display()))?;
     fs::create_dir_all(jobs)?;
     let (id, dir) = loop {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
@@ -418,13 +460,25 @@ pub fn start(jobs: &Path, request: &Value, worker: &[OsString]) -> Res<String> {
 }
 
 /// The content of `status.json`, with the job id and its request. A job whose worker is gone
-/// before the end reads as "interrupted".
+/// before the end reads as "interrupted". So does one whose `status.json` is damaged, with the
+/// days its result holds, so that it can go on from them; one without a readable request is no job.
 pub fn status(jobs: &Path, id: &str) -> Res<Value> {
     let dir = folder(jobs, id)?;
-    let read = |name: &str| -> Res<Value> {
-        Ok(serde_json::from_str(&fs::read_to_string(dir.join(name)).map_err(|_| format!("no job {id}"))?)?)
+    let request = read_json(&dir.join("job.json"));
+    if !request["out_dir"].is_string() || !request["name"].is_string() {
+        return Err(format!("no job {id}").into());
+    }
+    let read = || -> Res<Value> {
+        let text = fs::read(dir.join("status.json")).map_err(|_| format!("no job {id}"))?;
+        let status: Value = serde_json::from_slice(&text).unwrap_or_default();
+        if status["state"].is_string() {
+            return Ok(status);
+        }
+        let output = output_of(&request);
+        let days = results::Store::open(&output).ok().map(|s| s.days());
+        Ok(json!({"state": "computing", "output": output, "days_out": days.map(|d| d.0), "written": days.map(|d| d.1)}))
     };
-    let mut status = read("status.json")?;
+    let mut status = read()?;
     let unfinished = |status: &Value| {
         let state = status["state"].as_str().unwrap_or("");
         let just_started = state == "queued" && time::now() - status["heartbeat"].as_i64().unwrap_or(0) < START_GRACE;
@@ -435,14 +489,14 @@ pub fn status(jobs: &Path, id: &str) -> Res<Value> {
         let free = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("lock")).is_ok_and(|f| f.try_lock().is_ok());
         if free {
             // it may have ended between the two looks: with the lock free, what the file says now is its last word
-            status = read("status.json")?;
+            status = read()?;
             if unfinished(&status) {
                 status["state"] = json!("interrupted");
             }
         }
     }
     status["id"] = json!(id);
-    status["request"] = read("job.json")?;
+    status["request"] = request;
     if status["request"]["follow"] == true {
         status["follow"] = following(&dir, &status);
     }
@@ -785,6 +839,13 @@ pub fn remove(jobs: &Path, id: &str) -> Res<()> {
 /// time; the others wait as "queued".
 pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
     let dir = folder(jobs, id)?;
+    // an unexpected error ends the worker at once, in whatever thread it happens: the run then
+    // reads as interrupted, and its log says why
+    let panicked = dir.clone();
+    std::panic::set_hook(Box::new(move |panic| {
+        log(&panicked, &format!("stopped by an unexpected error: {panic}"));
+        std::process::exit(101);
+    }));
     let open = |path: PathBuf| OpenOptions::new().write(true).create(true).truncate(false).open(path);
     let (lock, queue) = (open(dir.join("lock"))?, open(jobs.join("queue.lock"))?);
     // `status` takes this lock for an instant to see if a worker lives, hence the second tries
@@ -902,9 +963,9 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
     // the inputs: from Earth Engine (the grid, coordinates and DEM first, then the days while
     // the core computes) or from saved stores
     let source = || -> Res<Box<dyn Source>> {
-        // an update goes on from the result: it never downloads the whole series again
-        if before["last_day"].is_string() && !output.exists() {
-            return Err(format!("The result is no longer at {}: move it back, then resume this run.", output.display()).into());
+        // a run that saved days goes on from them: it never downloads the whole series again unasked
+        if (before["last_day"].is_string() || before["written"].as_i64() > Some(0)) && !output.exists() {
+            return Err(format!("The result is no longer at {}: move it back, then resume this run, or start a new one.", output.display()).into());
         }
         if !begun && job["overwrite"] != true && taken(&output) {
             return Err(format!("Another result was saved at {} while this run waited, and it was left as it is: start this run again under another name.", output.display()).into());
@@ -947,21 +1008,22 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
             "uint8" => compute::<u8>(&*source, out, name, &opt),
             _ => compute::<half::f16>(&*source, out, name, &opt),
         }
+        .and_then(|_| results::Store::open(&output).map_err(|e| format!("the result cannot be read back: it was moved, deleted or damaged while the run worked. Put it back and resume the run, or start a new one ({e})").into()))
     });
     let last = *last.lock().unwrap();
     match done {
-        Ok(_) => {
+        Ok(store) => {
             // the days of the result; an update also notes the days it added
             let mut added = None;
-            if let Ok(store) = results::Store::open(&output) {
-                let (first, last_day) = (store.date(0), store.date(store.days().0 - 1));
-                let old = before["last_day"].as_str().and_then(|d| date(d, "").ok());
-                if let (Some(old), Ok(new)) = (old, date(&last_day, ""))
-                    && new > old
-                {
-                    added = Some(json!({"at": time::now(), "first": iso(old + 1), "last": last_day, "days": new - old}));
-                    log(&dir, &format!("{} new days, to {last_day}", new - old));
-                }
+            let (first, last_day) = (store.date(0), store.date(store.days().0 - 1));
+            let old = before["last_day"].as_str().and_then(|d| date(d, "").ok());
+            if let (Some(old), Ok(new)) = (old, date(&last_day, ""))
+                && new > old
+            {
+                added = Some(json!({"at": time::now(), "first": iso(old + 1), "last": last_day, "days": new - old}));
+                log(&dir, &format!("{} new days, to {last_day}", new - old));
+            }
+            {
                 let mut known = known.lock().unwrap();
                 known["first_day"] = json!(first);
                 known["last_day"] = json!(last_day);
@@ -1006,10 +1068,13 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
 fn plain(e: &str) -> String {
     let full = ["os error 112", "os error 39", "No space left", "not enough space"].iter().any(|s| e.contains(s));
     let busy = ["os error 32", "os error 33", "being used by another process"].iter().any(|s| e.contains(s));
+    let denied = ["(os error 5)", "Permission denied"].iter().any(|s| e.contains(s)) && !e.contains("cannot be replaced");
     if full {
         format!("the disk is full: free some space, then resume the run ({e})")
     } else if busy {
         format!("another program is using the result's files: close it, then resume the run ({e})")
+    } else if denied {
+        format!("SnowMapPy can no longer write in the result's folder: check that you may write there, then resume the run ({e})")
     } else {
         e.to_owned()
     }
@@ -1025,7 +1090,8 @@ fn plain(e: &str) -> String {
 ///   account | sign-in | sign-out | project ID       (the Earth Engine account on this computer)
 ///   job-run JOBS ID [--resume]                      (the worker; started by start and resume)
 ///   info STORE | pixel STORE LON LAT | picture STORE STEP OUT.png      (reading a result back)
-///   geotiff|netcdf STORE FIRST_STEP LAST_STEP OUT | pixel-csv STORE LON LAT OUT.csv      (saving it for other programs)
+///   geotiff|netcdf STORE FIRST_STEP LAST_STEP OUT | pixel-csv STORE LON LAT OUT.csv [SNOW]      (saving it for other programs;
+///                                                    a CSV file with --decimal-comma has semicolons between its columns)
 ///   region STORE SNOW [OUT.csv] [--columns a,b,c]      (the region day by day; the CSV's columns: results::REGION_COLUMNS)
 ///   snow-days STORE SNOW OUT.png      (the share of its days each pixel spent under snow)
 ///   fsc STORE SNOW OUT.zarr | fsc SNOW OUT.zarr --job ID      (fractional snow cover as a Zarr store; with --job, of the result of the run ID, which grows it if it is kept up to date)
@@ -1039,6 +1105,7 @@ pub fn cli(args: &[String]) -> Res<String> {
     let arg = |i: usize, what: &str| args.get(i).map(String::as_str).ok_or(format!("{what} is missing"));
     let me = [std::env::current_exe()?.into_os_string()];
     let pretty = |v: Value| Ok(serde_json::to_string_pretty(&v)?);
+    let comma = args.iter().any(|a| a == "--decimal-comma");
     match args.first().map(String::as_str) {
         Some("job-run") => {
             let (jobs, id) = (args.get(1).ok_or("job-run JOBS ID")?, args.get(2).ok_or("job-run JOBS ID")?);
@@ -1090,7 +1157,8 @@ pub fn cli(args: &[String]) -> Res<String> {
             let degrees = |i, what| arg(i, what)?.parse::<f64>().map_err(|_| format!("{what} must be a number").into());
             let (lon, lat): (Res<f64>, Res<f64>) = (degrees(2, "the longitude"), degrees(3, "the latitude"));
             let store = results::Store::open(Path::new(arg(1, "the result folder")?))?;
-            pretty(if what == "pixel" { store.pixel(lon?, lat?)? } else { store.pixel_csv(lon?, lat?, Path::new(arg(4, "the CSV file to write")?))? })
+            let snow = args.get(5).filter(|a| !a.starts_with("--")).map(|ask| results::Snow::from_json(&serde_json::from_str(ask)?)).transpose()?;
+            pretty(if what == "pixel" { store.pixel(lon?, lat?)? } else { store.pixel_csv(lon?, lat?, snow, comma, Path::new(arg(4, "the CSV file to write")?))? })
         }
         Some("region") => {
             let snow = results::Snow::from_json(&serde_json::from_str(arg(2, "how snow is read, as JSON: {\"threshold\": 0.4} or with \"intercept\" and \"slope\"")?)?)?;
@@ -1098,7 +1166,7 @@ pub fn cli(args: &[String]) -> Res<String> {
             let region = store.region(snow)?;
             let columns: Vec<String> = get("--columns").map(|c| c.split(',').map(str::to_owned).collect()).unwrap_or_default();
             pretty(match args.get(3).filter(|a| !a.starts_with("--")) {
-                Some(out) => store.region_csv(&region, &columns, Path::new(out))?,
+                Some(out) => store.region_csv(&region, &columns, comma, Path::new(out))?,
                 None => region.series(),
             })
         }
@@ -1157,14 +1225,18 @@ mod tests {
         let dir = jobs.join(id);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("job.json"), "{}").unwrap();
-        fs::write(dir.join("status.json"), r#"{"state": "computing"}"#).unwrap();
+        fs::write(dir.join("status.json"), [0u8; 64]).unwrap(); // as a power cut can leave it
+        assert!(status(&jobs, id).is_err(), "a record without its request is no job");
+        fs::write(dir.join("job.json"), r#"{"out_dir": "nowhere", "name": "out"}"#).unwrap();
         // a worker holds the lock for as long as it lives
         let worker = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("lock")).unwrap();
         worker.try_lock().unwrap();
         assert!(remove(&jobs, id).is_err());
         assert!(dir.join("job.json").is_file());
+        assert_eq!(status(&jobs, id).unwrap()["state"], "computing");
         drop(worker);
-        remove(&jobs, id).unwrap(); // its worker gone, it reads as interrupted and may go
+        assert_eq!(status(&jobs, id).unwrap()["state"], "interrupted");
+        remove(&jobs, id).unwrap(); // its worker gone, it may go
         assert!(!dir.exists());
         assert!(remove(&jobs, "../x").is_err());
         fs::remove_dir_all(&jobs).unwrap();

@@ -10,26 +10,32 @@ its own jobs folder. Checked, through the protocol only:
   2. a run is validated, started, followed to "done", and its output passes both output checks;
   3. paths outside the allowed folders are refused (inputs, output, result, `..`, relative; on
      another computer at once, without asking it), and so are a setting the server does not have,
-     a result that already exists, inputs saved in a coordinate system other than
+     a state no job has, a name Windows cannot use, dates given with saved inputs, a day its month
+     does not have, a result that already exists, inputs saved in a coordinate system other than
      EPSG:4326, and, on a server without an Earth Engine sign-in, runs that download (checked,
      or resumed by a new worker); a finished one kept up to date has its updates switched back on
-     there, without a look for new days (no error left in its folder). With --server (the Python
+     there, without a look for new days (no error left in its folder). A run whose result is
+     outside the allowed folders is not told, stopped or continued. With --server (the Python
      package), also that its downloads go out with the usual Earth Engine sign-in: its token and
      its project, a new token when one is refused, a sign-in that holds while Google cannot be
      reached or is busy, and what is said when it is missing, has no project or has ended (a
      stand-in for the library, for Google and for Earth Engine, on this computer); and that a run
      loads no module of the folder the server was started in;
-  4. `summarize_output` equals what xarray computes for the same months;
-  5. `preview_image` is a PNG of the right size, `pixel_series` equals the stored values,
-     `inspect_metadata` marks file content as such;
-  6. cancel and resume through the tools end in an output that passes both output checks;
+  4. `summarize_output` equals what xarray computes for the same months, the snowiest day of each
+     and its area under snow included;
+  5. `preview_image` is a PNG of the right size, `pixel_series` equals the stored values and counts
+     the days with snow, `inspect_metadata` marks file content as such;
+  6. cancel and resume through the tools end in an output that passes both output checks, and the
+     answers about the part saved so far say that it is not the whole;
   7. a job started through the server goes on after the server is closed;
   8. no answer is larger than the limit;
-  9. `--help` prints the options, and an unknown option or one without its folder is refused.
+  9. `--help` prints the options, and an unknown option or one without its folder is refused;
+ 10. an allowed folder that is gone does not take the others away; none left ends the server.
 Exit 0 only if everything passes.
 """
 import argparse
 import base64
+import calendar
 import io
 import json
 import os
@@ -68,8 +74,9 @@ failed, largest = [], 0
 class Host:
     """The assistant's side of the conversation: JSON-RPC, one message per line."""
 
-    def __init__(self, env: dict | None = None, cwd: Path | None = None):
-        command = [*SERVER, "--allow-dir", str(BENCH / "fixtures"), "--allow-dir", str(out), "--jobs", str(jobs)]
+    def __init__(self, env: dict | None = None, cwd: Path | None = None, folders: tuple = ()):
+        allowed = [word for folder in folders or (BENCH / "fixtures", out) for word in ("--allow-dir", str(folder))]
+        command = [*SERVER, *allowed, "--jobs", str(jobs)]
         self.server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
                                        env=None if env is None else {**os.environ, **env}, cwd=cwd)
         self.lines, self.sent = queue.Queue(), 0
@@ -303,7 +310,9 @@ try:
     worked, plan, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), name="named")
     times = xr.open_zarr(Path(short) / "MOD.zarr")["time"].values  # a day without an image is still a day of the run
     days = int((times[-1] - times[0]) / np.timedelta64(1, "D")) + 1
+    ends = [str(times[0] + np.timedelta64(3, "D"))[:10], str(times[-1] - np.timedelta64(2, "D"))[:10]]
     problems = [] if worked and plan["ok"] and plan["days_in_result"] == days - 5 and Path(plan["result"]) == out / "plain" / "named.zarr" else [f"validate: {plan}"]
+    problems += [] if worked and [plan["first_day_of_result"], plan["last_day_of_result"]] == ends else [f"the days of the result are not {ends}: {plan}"]
     worked, refusal, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), method="spline")
     problems += [] if not worked and "spline" in refusal else ["an unknown method was accepted"]
     worked, refusal, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), method="linear", dtype="uint8")
@@ -313,7 +322,10 @@ try:
     status = follow(host, started["job_id"], ended)
     problems += [] if status["state"] == "done" and status["written"] == days - 5 else [f"ended {status}"]
     worked, listed, _ = host.call("list_jobs", state="done")
-    problems += [] if worked and [(j["job_id"], Path(j["result"]), j["days_saved"]) for j in listed] == [(started["job_id"], out / "plain" / "out.zarr", days - 5)] else [f"list_jobs: {listed}"]
+    problems += [] if worked and [(j["job_id"], Path(j["result"]), j["days_saved"], [j["first_day"], j["last_day"]]) for j in listed] == [(started["job_id"], out / "plain" / "out.zarr", days - 5, ends)] else [f"list_jobs: {listed}"]
+    # its times are for reading: UTC, a moment ago
+    ago = [time.time() - calendar.timegm(time.strptime(status[key], "%Y-%m-%dT%H:%M:%SZ")) for key in ("asked_at", "heartbeat")]
+    problems += [] if all(-2 < seconds < 300 for seconds in ago) else [f"the times of job_status: {status}"]
     step("validate, start, follow to done", problems or judged(a.short, "plain"), f"{days - 5} days")
 
     # five at once, as an assistant may ask, and two for one result: only one of these
@@ -358,6 +370,10 @@ try:
         "a setting it does not have": host.call("start_job", from_cached=short, out_dir=str(out), interpolation="linear"),
         "inputs saved in metres": host.call("validate_job", from_cached=utm, out_dir=str(out)),
         "inputs saved on another datum": host.call("validate_job", from_cached=nad27, out_dir=str(out)),
+        "dates with saved inputs": host.call("validate_job", from_cached=short, out_dir=str(out), start="2020-01-01", end="2020-02-01"),
+        "a name Windows cannot use": host.call("validate_job", from_cached=short, out_dir=str(out), name="winter: 2020?"),
+        "a state no job has": host.call("list_jobs", state="running"),
+        "a day its month does not have": host.call("preview_image", store=store, date=f"{ends[0][:4]}-02-31"),
     }
     # a computer that is not there (192.0.2.0/24 is kept for examples): asked, it would take 20 s to say so
     began = time.monotonic()
@@ -369,7 +385,9 @@ try:
     problems = [f"accepted: {accepted}"] * bool(accepted) + [f"no reason given: {vague}"] * bool(vague) + ([] if len(listed) == known else ["a refused job was started"])
     problems += [] if not os.listdir(outside) and not (tmp / "elsewhere").exists() else ["something was written outside"]
     problems += [f"{why}: {refusals[why][1]}" for why in ("inputs saved in metres", "inputs saved on another datum") if "other than EPSG:4326" not in str(refusals[why][1])]
-    problems += [] if "unknown field `interpolation`" in str(refusals["a setting it does not have"][1]) else [f"an unknown setting: {refusals['a setting it does not have'][1]}"]
+    for why, words in {"a setting it does not have": "unknown field `interpolation`", "dates with saved inputs": "from their first day to their last", "a name Windows cannot use": "leave out",
+                       "a state no job has": "queued, computing, done", "a day its month does not have": "must be a date", "existing result": "is then lost"}.items():
+        problems += [] if words in str(refusals[why][1]) else [f"{why}: {refusals[why][1]}"]
     problems += [] if took < 2 else [f"a folder on another computer was looked for: {took:.0f} s"]
     # a run that downloads, refused when it could only fail in its worker, with what to do instead
     worked, earth, _ = host.call("auth_status")
@@ -400,7 +418,7 @@ try:
         # runs that download, as another program sharing the jobs folder leaves them: a failed one
         # would start a worker from here (refused, its updates left off), a done one is told why it
         # cannot be resumed, and a done one kept up to date is switched back on without a look
-        region = {"shapefile": str(out / "region.shp"), "start": "2020-01-01", "out_dir": str(out / "downloaded")}
+        region = {"shapefile": str(out / "region.shp"), "start": "2020-01-01", "out_dir": str(out / "downloaded"), "name": "basin"}
         for job, request, state, want in (("downloaded-1", {**region, "end": "2020-02-01"}, "failed", f"Earth Engine is {why} here"),
                                           ("downloaded-2", {**region, "end": "2020-02-01"}, "done", "only a cancelled, failed or interrupted job"),
                                           ("downloaded-3", {**region, "follow": True}, "failed", f"Earth Engine is {why} here"),
@@ -425,16 +443,22 @@ try:
         earth_engine.shutdown()
     worked, plan, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), overwrite=True)
     problems += [] if worked else [f"overwrite, when asked for, is refused: {plan}"]
-    # a job somebody else started outside the allowed folders: seen, but not stopped or continued
-    theirs = subprocess.run([str(Path(a.bin).with_name("snowmappy-job")), "start", "--from-cached", short, "--out", outside, "--jobs", str(jobs)], capture_output=True, text=True)
-    assert theirs.returncode == 0, theirs.stderr
-    theirs = json.loads(theirs.stdout)["id"]
-    seen, _, _ = host.call("job_status", job_id=theirs)
-    for tool in ("cancel_job", "resume_job"):
+    # a job somebody else started outside the allowed folders: not told, stopped or continued
+    def job_program(*words: str) -> dict:
+        said = subprocess.run([str(Path(a.bin).with_name("snowmappy-job")), *words, "--jobs", str(jobs)], capture_output=True, text=True)
+        assert said.returncode == 0, said.stderr
+        return json.loads(said.stdout)
+
+    theirs = job_program("start", "--from-cached", short, "--out", outside)["id"]
+    for tool in ("job_status", "cancel_job", "resume_job"):
         worked, refusal, _ = host.call(tool, job_id=theirs)
         problems += [] if not worked and "may use" in refusal else [f"{tool} on a job outside the allowed folders: {refusal}"]
-    problems += [] if seen and follow(host, theirs, ended)["state"] == "done" else ["a job started elsewhere is not seen, or was stopped"]
-    step("refusals", problems, f"{len(refusals) + 6} refused; Earth Engine here: {earth.get('earth_engine') if isinstance(earth, dict) else '?'}")
+    problems += [] if theirs not in str(host.call("list_jobs")[1]) else ["a job outside the allowed folders is listed"]
+    end = time.monotonic() + 60
+    while not ended(theirs_now := job_program("status", theirs)) and time.monotonic() < end:
+        time.sleep(0.2)
+    problems += [] if theirs_now["state"] == "done" else [f"a job started elsewhere was stopped: {theirs_now}"]
+    step("refusals", problems, f"{len(refusals) + 7} refused; Earth Engine here: {earth.get('earth_engine') if isinstance(earth, dict) else '?'}")
     shutil.rmtree(outside, ignore_errors=True)
 
     # 4. the summary against xarray
@@ -446,14 +470,23 @@ try:
         size = sum(f.stat().st_size for f in Path(store).rglob("*") if f.is_file())
         problems += [] if (summary["rows"], summary["cols"], summary["days"], summary["files_on_disk"]) == (ds.sizes["lat"], ds.sizes["lon"], ds.sizes["time"], sum(f.is_file() for f in Path(store).rglob("*"))) else ["grid, days or files"]
         problems += [] if abs(summary["megabytes_on_disk"] - size / 1e6) < 0.01 else ["size on disk"]
+        problems += [] if "not_finished" not in summary and summary["summarised"]["counted_as_snow_from"] == 40 else ["said unfinished, or read with another threshold"]
         months = ds["time"].dt.strftime("%Y-%m").values
+        lat, lon = ds["lat"].values, ds["lon"].values
+        cell = (abs(lat[-1] - lat[0]) / (len(lat) - 1) * 111.195) * (abs(lon[-1] - lon[0]) / (len(lon) - 1) * 111.195) * np.cos(np.radians(lat))[None, :, None]
         region = ~np.isnan(xr.open_zarr(Path(short) / "DEM.zarr")["elevation"].values)  # the region is where the elevation model has a value
         for month in summary["months"]:
             mine = months == month["month"]
             values = var.values[mine].astype("float64")
-            want = [mine.sum(), np.nanmean(values), np.nanmean(values[~np.isnan(values)] > 40), *(int(ds[n].values[mine].sum()) for n in ("n_missing_initial", "n_filled_spatial", "n_filled_temporal")), np.isnan(values[:, region]).sum()]
-            got = [month["days"], month["mean"], month["share_above_threshold"], month["missing_initial"], month["filled_spatial"], month["filled_temporal"], month["left_without_value"]]
+            white, valued = ((np.nan_to_num(values) >= 40) * cell).sum(axis=(1, 2)), (~np.isnan(values) * cell).sum(axis=(1, 2))
+            top, snowiest = int(white.argmax()), month["snowiest_day"] or {"date": None, "under_snow_km2": np.nan, "under_snow_percent": np.nan}
+            want = [mine.sum(), np.nanmean(values), *(int(ds[n].values[mine].sum()) for n in ("n_missing_initial", "n_filled_spatial", "n_filled_temporal")), np.isnan(values[:, region]).sum()]
+            got = [month["days"], month["mean"], month["missing_initial"], month["filled_spatial"], month["filled_temporal"], month["left_without_value"]]
             problems += [] if np.allclose(got, want, rtol=1e-9, atol=0) else [f"{month['month']}: {got} is not {want}"]
+            # to two decimals, as they are given
+            want = [100 * white.sum() / valued.sum(), white[top], 100 * white[top] / valued[top]]
+            got = [month["under_snow_percent"], snowiest["under_snow_km2"], snowiest["under_snow_percent"]]
+            problems += [] if np.allclose(got, want, rtol=0, atol=0.0051) and snowiest["date"] == str(ds["time"].values[mine][top])[:10] else [f"{month['month']} under snow: {got}, {snowiest} is not {want}"]
         problems += [] if [m["month"] for m in summary["months"]] == sorted(set(months)) else ["months"]
     first, last = str(ds["time"].values[10])[:10], str(ds["time"].values[20])[:10]
     worked, part, _ = host.call("summarize_output", store=store, **{"from": first, "to": last})
@@ -469,6 +502,15 @@ try:
         problems += [] if image.size == (about["width"], about["height"]) and max(image.size) <= 1024 and about["date"] == day else ["picture size"]
         _, small, content = host.call("preview_image", store=store, date=day, max_size=64)
         problems += [] if max(Image.open(io.BytesIO(base64.b64decode(content[0]["data"]))).size) <= 64 else ["max_size is not kept"]
+    # the whole of a very small region is enlarged, each pixel to a square
+    ds.isel(lat=slice(0, 12), lon=slice(0, 9), time=slice(0, 3)).load().drop_encoding().to_zarr(out / "corner.zarr", zarr_format=3, consolidated=True)
+    drawn = [host.call("preview_image", store=str(out / "corner.zarr"), date=ends[0], **size) for size in ({"max_size": 16}, {})]
+    if all(worked for worked, _, _ in drawn):
+        small, large = (np.asarray(Image.open(io.BytesIO(base64.b64decode(content[0]["data"])))) for _, _, content in drawn)
+        times = large.shape[0] // small.shape[0]
+        problems += [] if 300 < max(large.shape) <= 400 and np.array_equal(large, np.kron(small, np.ones((times, times), small.dtype))) else [f"a small region: {small.shape} drawn as {large.shape}"]
+    else:
+        problems.append(f"a small region is not drawn: {drawn}")
     worked, refusal, _ = host.call("preview_image", store=store, date="1999-01-01")
     problems += [] if not worked and "runs from" in refusal else ["a day outside the result was drawn"]
     lon, lat = float(ds["lon"].values[100]), float(ds["lat"].values[40])
@@ -476,6 +518,15 @@ try:
     series = np.array([np.nan if v is None else v for v in pixel["values_by_day"].values()]) if worked else None
     problems += [] if worked and (pixel["row"], pixel["col"], pixel["days_between_values"]) == (40, 100, 1) and list(pixel["values_by_day"]) == [str(t)[:10] for t in ds["time"].values[10:]] \
         and np.array_equal(series, var.values[10:, 40, 100].astype("float64"), equal_nan=True) else [f"pixel_series: {str(pixel)[:200]}"]
+    for threshold, snowy in ((None, 40), (20, 20), (0, 1e-9)):  # 0 itself is never snow
+        worked, pixel, _ = host.call("pixel_series", store=store, lon=lon, lat=lat, **({} if threshold is None else {"threshold": threshold}))
+        here = var.values[:, 40, 100].astype("float64")
+        problems += [] if worked and [pixel["days_with_value"], pixel["days_under_snow"]] == [int((~np.isnan(here)).sum()), int((here >= snowy).sum())] else [f"days under snow from {threshold}: {str(pixel)[-300:]}"]
+    worked, refusal, _ = host.call("pixel_series", store=store, lon=lon, lat=lat, threshold=0.4)
+    problems += [] if not worked and "40, not 0.4" in refusal else ["a threshold on the scale of the NDSI was taken for one on the scale of the values"]
+    worked, refusal, _ = host.call("pixel_series", store=store, lon=lat, lat=lon)
+    west = float(ds["lon"].values[0] - (ds["lon"].values[1] - ds["lon"].values[0]) / 2)
+    problems += [] if not worked and "minus sign" in refusal and f"from {west:.2f}" in refusal else [f"a place outside: {refusal}"]
     worked, meta, _ = host.call("inspect_metadata", store=store)
     problems += [] if worked and meta["untrusted_file_content"]["store"].get("title") == ds.attrs.get("title") and "NDSI_Snow_Cover" in meta["untrusted_file_content"] else ["inspect_metadata"]
     # a store somebody else wrote, with a very long attribute: the answer is refused, not cut short
@@ -498,7 +549,7 @@ try:
     kept = status.get("written", 0)
     problems = [] if status["state"] == "cancelled" and 0 < kept < status["days_out"] else [f"after cancel: {status['state']}, {kept} of {status.get('days_out')} days"]
     worked, partial, _ = host.call("summarize_output", store=str(out / "stopped" / "out.zarr"))
-    problems += [] if worked and partial["written"] == kept and sum(m["days"] for m in partial["months"]) == kept else ["the part of a cancelled job is not summarised"]
+    problems += [] if worked and partial["written"] == kept and sum(m["days"] for m in partial["months"]) == kept and f"only {kept} of" in partial["not_finished"] else ["the part of a cancelled job is not summarised as a part"]
     worked, answer, _ = host.call("resume_job", job_id=job)
     problems += [] if worked else [f"resume refused: {answer}"]
     status = follow(host, job, lambda s: s["state"] == "done" or (ended(s) and s["state"] != "cancelled"))
@@ -536,6 +587,20 @@ try:
         said = subprocess.run([*SERVER, *wrong], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
         problems += [] if said.returncode != 0 and "unknown option" in said.stderr and not said.stdout else [f"{wrong}: exit {said.returncode}, {said.stderr[:80]!r}"]
     step("--help, and options it does not know", problems)
+
+    # 10. a folder that is gone (a drive taken out) is left out; with none left the server says so and ends
+    gone, some = tmp / "gone", None
+    try:
+        some = Host(folders=(gone, out))
+        problems = [] if [Path(f) for f in some.call("describe_options")[1]["allowed_folders"]] == [out.resolve()] else ["the folder that is there is not the only one allowed"]
+    except (queue.Empty, OSError):
+        problems = ["a folder that is gone stopped the server"]
+    finally:
+        if some:
+            some.close()
+    said = subprocess.run([*SERVER, "--allow-dir", str(gone)], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    problems += [] if said.returncode != 0 and "none of the folders" in said.stderr else [f"no folder left: exit {said.returncode}, {said.stderr[:120]!r}"]
+    step("an allowed folder that is gone", problems)
 finally:
     try:
         host.close()

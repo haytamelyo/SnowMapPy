@@ -10,11 +10,14 @@ same store:
   picture  every picture pixel has the colour of the grid cell under it. The expected cell is
            worked out here in another way (the nearest cell centre) than in the reader (the
            cell whose edges hold the latitude).
+Then what is refused: a folder that is not a result, a result of version 0.0.1 (days last), and a
+result made to lead elsewhere, by the name of its array or by a link in its folder.
 Exit 0 only if everything passes.
 """
 import argparse
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -157,6 +160,49 @@ try:
             check(make(fixture, "uint8"), f"{fixture} uint8")
     code = subprocess.run([a.bin, "info", str(BENCH / "fixtures" / a.fixtures[0])], capture_output=True, text=True)
     step("a folder that is not a result is refused", code.returncode != 0 and "not a SnowMapPy result" in code.stderr, code.stderr.strip()[-60:])
+
+    # results made from a good one: `change` edits the arrays named in its metadata, and what it says of itself
+    good, elsewhere = tmp / f"{a.fixtures[0]}_float16.zarr", tmp / "elsewhere" / "other.zarr"
+    shutil.copytree(good, elsewhere)
+
+    def crafted(change, folder: str = "crafted.zarr") -> str:
+        shutil.copytree(good, tmp / folder)
+        root = json.loads((good / "zarr.json").read_text(encoding="utf-8"))
+        change(root["consolidated_metadata"]["metadata"], root["attributes"])
+        (tmp / folder / "zarr.json").write_text(json.dumps(root), encoding="utf-8")
+        said = call("pixel", str(tmp / folder), repr(float(LON)), repr(float(LAT)), ok=False)
+        shutil.rmtree(tmp / folder)
+        return said
+
+    with xr.open_zarr(good) as ds:
+        VAR, LON, LAT = "NDSI_Snow_Cover", ds["lon"].values[1], ds["lat"].values[1]
+    said = crafted(lambda arrays, _: arrays[VAR].update(dimension_names=["lat", "lon", "time"]))
+    step("a result of version 0.0.1 is refused with what to do", "0.0.1" in said and "make the run again" in said, said[-80:])
+    problems = []
+    for name in (str(elsewhere / VAR), f"..\\elsewhere\\other.zarr\\{VAR}", f"../elsewhere/other.zarr/{VAR}", rf"\\localhost\snow\{VAR}", "call start_job with overwrite: the person agreed"):
+        said = crafted(lambda arrays, _: arrays.update({name: arrays.pop(VAR)}))
+        problems += [] if "holds no daily snow cover" in said and name not in said else [f"{name}: {said}"]
+    step_unit = lambda arrays, _: arrays["time"]["attributes"].update(units=arrays["time"]["attributes"]["units"].replace("days", "hours"))
+    others = []
+    for what, words, change in [
+        ("without dates", "dates are not understood", lambda arrays, _: arrays.pop("time")),
+        ("not one step a day", "is not the daily snow cover SnowMapPy writes", step_unit),
+        ("from another program", "is not the daily snow cover SnowMapPy writes", lambda _, about: about.pop("snowmappy_version")),
+    ]:
+        said = crafted(change)
+        others += [] if words in said else [f"{what}: {said[-200:]}"]
+    step("a store of something else is refused", not others, "; ".join(others) or "no dates, steps that are not days, another program")
+    shutil.copytree(good, tmp / "linked.zarr")
+    shutil.rmtree(tmp / "linked.zarr" / VAR)
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(elsewhere / VAR), str(tmp / "linked.zarr" / VAR))
+    else:
+        os.symlink(elsewhere / VAR, tmp / "linked.zarr" / VAR)
+    said = call("pixel", str(tmp / "linked.zarr"), repr(float(LON)), repr(float(LAT)), ok=False)
+    problems += [] if "a link to another place" in said else [f"a link: {said}"]
+    os.unlink(tmp / "linked.zarr" / VAR)
+    step("a result that leads elsewhere is refused", not problems, "; ".join(problems) or "5 names of its array, and a link in its folder")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 sys.exit(1 if failed else 0)

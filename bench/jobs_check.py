@@ -16,7 +16,11 @@ only (on the same library the MCP server calls):
      computes; an older run resumed onto the result of another, or a run whose turn comes after
      another result was saved there, fails and changes nothing; a run that replaces a result, stopped
      before its turn, leaves it as it was, and replaces it once resumed;
-  7. `list` gives every job, newest first.
+  7. a result moved or deleted while its run works ends that run as failed, and half a result moved
+     away, or with a part missing, is not begun again: back in its place, the run goes on, also when
+     its own record was damaged; a record without a request is no job; a result that is open in
+     another program (Windows) is left whole by the run that would replace it;
+  8. `list` gives every job, newest first.
 Exit 0 only if everything passes.
 """
 import argparse
@@ -84,6 +88,17 @@ def ended(s: dict) -> bool:
 def judged(fixture: str, out: str, combo: str = "nearest_old") -> list:
     problems = compare_outputs.compare(BENCH / "golden" / fixture / combo, tmp / out)
     return problems + check_metadata.check(*check_metadata.read(tmp / out / "out.zarr"))
+
+
+def move(old: Path, new: Path) -> None:
+    """Rename a folder, again while the worker has a file of it open (Windows refuses then)."""
+    for _ in range(1000):
+        try:
+            old.rename(new)
+            return
+        except PermissionError:
+            time.sleep(0.01)
+    raise AssertionError(f"{old} cannot be moved")
 
 
 def tree(out: str) -> dict:
@@ -155,16 +170,23 @@ try:
     fixture, problems = str(BENCH / "fixtures" / a.short), []
     shutil.copytree(fixture, tmp / "inputs")
     before = len(json.loads(call("list")[1]))
+    (tmp / "other" / "out.zarr").mkdir(parents=True)
+    (tmp / "other" / "out.zarr" / "notes.txt").write_text("not a result")
     for why, args in [
         ("unknown method", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--method", "spline"]),
         ("projected CRS", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--crs", "EPSG:32629"]),
         ("threads not a number", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--threads", "many"]),
         ("name with a path in it", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--name", "../elsewhere"]),
+        ("name Windows cannot use", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--name", "winter: 2020?"]),
+        ("dates with saved inputs", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--start", "2020-01-01", "--end", "2020-02-01"]),
         ("uint8 with linear", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--method", "linear", "--dtype", "uint8"]),
         ("no input", ["--out", str(tmp / "bad")]),
         ("input without stores", ["--from-cached", str(tmp), "--out", str(tmp / "bad")]),
         ("output exists", ["--from-cached", fixture, "--out", str(tmp / "plain")]),
+        ("something else there", ["--from-cached", fixture, "--out", str(tmp / "other"), "--overwrite"]),
         ("output over an input", ["--from-cached", str(tmp / "inputs"), "--out", str(tmp / "inputs"), "--name", "MOD", "--overwrite"]),
+        ("into another result", ["--from-cached", fixture, "--out", str(tmp / "plain" / "out.zarr")]),
+        ("into a new folder of another result", ["--from-cached", fixture, "--out", str(tmp / "plain" / "out.zarr" / "NDSI_Snow_Cover" / "new")]),
     ]:
         code, answer = call("start", *args)
         problems += [] if code != 0 and answer else [f"{why}: accepted"]
@@ -214,14 +236,54 @@ try:
     problems += [] if s["state"] == "failed" and "does not match this run" in s["error"] and tree("taken") == kept else [f"the older run, resumed: {s['state']} {s.get('error')}, the newer result {'kept' if tree('taken') == kept else 'changed'}"]
     step("a result belongs to one run", problems or judged(a.short, "shared") + judged(a.short, "plain") + judged(a.short, "taken"))
 
-    # 7. the list
+    # 7. results that are gone, and damaged records
+    problems, partly = [], lambda s: s.get("written", 0) > 0 or ended(s)
+    finished = lambda s: s["state"] in ("done", "failed")
+    gone = start(a.long, "gone", *slow)
+    wait(gone, partly)
+    move(tmp / "gone" / "out.zarr", tmp / "gone" / "elsewhere")
+    s = wait(gone, ended)
+    problems += [] if s["state"] == "failed" and "is no longer there" in s["error"] else [f"its result moved during the run: {s['state']} {s.get('error')}"]
+    half, store = start(a.long, "half", *slow), tmp / "half" / "out.zarr"
+    wait(half, partly)
+    call("cancel", half)
+    wait(half, ended)
+    for part, words in [(store, "no longer at"), (store / "n_filled_spatial", "missing or damaged")]:
+        move(part, tmp / "half" / "away")
+        call("resume", half)
+        s = wait(half, finished)
+        problems += [] if s["state"] == "failed" and words in s["error"] and not part.exists() else [f"resumed without {part.name}: {s['state']} {s.get('error')}"]
+        shutil.rmtree(part, ignore_errors=True)
+        move(tmp / "half" / "away", part)
+    (jobs / half / "status.json").write_bytes(bytes(300))  # as a power cut can leave it: its length, without its content
+    s = status(half)
+    problems += [] if s["state"] == "interrupted" and 0 < s["written"] < s["days_out"] else [f"a damaged record: {s}"]
+    call("resume", half)
+    s = wait(half, finished)
+    problems += judged(a.long, "half") if s["state"] == "done" else [f"resumed at last: {s['state']} {s.get('error')}"]
+    empty = jobs / "20200101-000000-000"
+    empty.mkdir()
+    (empty / "job.json").write_text("{}")
+    (empty / "status.json").write_text('{"state": "done"}')
+    code, answer = call("status", empty.name)
+    problems += [] if code != 0 and "no job" in answer else [f"a record without a request: {answer}"]
+    held = None
+    if os.name == "nt":  # elsewhere a file that is open can be renamed and deleted
+        kept = tree("plain")
+        with open(max(p for p in (tmp / "plain" / "out.zarr").rglob("*") if p.is_file()), "rb"):
+            held = start(a.short, "plain", "--overwrite")
+            s = wait(held, ended)
+        problems += [] if s["state"] == "failed" and "cannot be replaced" in s["error"] and tree("plain") == kept else [f"a result open elsewhere: {s['state']} {s.get('error')}, {'kept' if tree('plain') == kept else 'changed'}"]
+    step("results that are gone, damaged records", problems, "its run went on from the days that were there")
+
+    # 8. the list
     listed = json.loads(call("list")[1])
     ids = [j["id"] for j in listed]
-    problems = [] if len(ids) == 15 and ids == sorted(ids, reverse=True) else [f"list: {ids}"]
-    failed = {late, older}
+    failed = {late, older, gone} | ({held} if held else set())
+    problems = [] if len(ids) == 14 + len(failed) and ids == sorted(ids, reverse=True) else [f"list: {ids}"]
     problems += [] if all(j["state"] == ("failed" if j["id"] in failed else "done") and j["request"]["out_dir"] for j in listed) else ["a listed job has another state than it ended with, or no request"]
     step("list", problems, f"{len(ids)} jobs")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
-sys.exit(0 if all(results) and len(results) == 7 else 1)
+sys.exit(0 if all(results) and len(results) == 8 else 1)
