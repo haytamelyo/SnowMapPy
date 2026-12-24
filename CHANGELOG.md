@@ -46,7 +46,8 @@ computed, how much memory that takes, and how they are stored and described.
 - The Earth Engine project name is no longer printed, also not in error messages (neither is
   the project number some of Google's messages give).
 - `xee` is held below 0.1, which removed arguments the loader uses.
-- `earthengine-api` 0.1.382 or newer is required (the sign-in uses its `force` argument).
+- `earthengine-api` 0.1.400 or newer is required (its sign-in can be forced, and it says which
+  Cloud project was chosen).
 
 ### Added
 
@@ -57,8 +58,9 @@ computed, how much memory that takes, and how they are stored and described.
   stays the default.
 - `--export-counters-csv`, another name for `--save-counters`.
 - `snowmappy mcp`: a Model Context Protocol server, so an AI assistant can start and follow
-  runs from inputs saved with `--save-original` and read their results (summaries, preview
-  images, pixel series, metadata), inside the folders it is given.
+  runs, from Earth Engine (with the sign-in of `earthengine authenticate`) or from inputs saved
+  with `--save-original`, and read their results (summaries, preview images, pixel series,
+  metadata), inside the folders it is given.
 - Prebuilt wheels for Windows x64, Linux x86_64 and aarch64, and macOS on Intel and Apple
   silicon, for Python 3.11 to 3.14. Other systems build from the source distribution with Rust.
 - `CITATION.cff`.

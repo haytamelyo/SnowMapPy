@@ -150,7 +150,7 @@ snowmappy \
 
 ### `snowmappy mcp`
 
-`snowmappy mcp` starts an MCP (Model Context Protocol) server on standard input and output. An AI assistant that supports MCP can use it to start and follow gap-filling runs from saved inputs and to read their results. You do not run this command in a terminal yourself: the assistant's host starts it from its configuration.
+`snowmappy mcp` starts an MCP (Model Context Protocol) server on standard input and output. An AI assistant that supports MCP can use it to start and follow gap-filling runs and to read their results. You do not run this command in a terminal yourself: the assistant's host starts it from its configuration.
 
 ```bash
 snowmappy mcp [--allow-dir FOLDER]... [--jobs FOLDER]
@@ -207,10 +207,19 @@ If SnowMapPy is installed in a virtual environment, set `command` to the full pa
 - Answers are summaries and small pictures, never raw arrays.
 - The tools that read results (`summarize_output`, `preview_image`, `pixel_series`, `inspect_metadata`) read a result on a latitude and longitude grid, stored as `(time, lat, lon)`: one of the server's runs, or one of `snowmappy` with the default `--crs`. A result written with a projected `--crs`, or by SnowMapPy 0.0.1, is refused.
 
-!!! note "Inputs of the runs started by the assistant"
-    From this package, the server's runs read inputs saved earlier with `--save-original` and the default `--crs` (EPSG:4326): the folder that holds `MOD.zarr`, `MOD_class.zarr` and `DEM.zarr`, plus `MYD.zarr` and `MYD_class.zarr` when Aqua data exist. Such a run needs no sign-in. Inputs saved with another `--crs` are refused.
+#### Earth Engine Sign-In
 
-    A run from a shapefile and dates downloads from Earth Engine with a Google sign-in of SnowMapPy's own (kept in the system's credential store), separate from the `earthengine authenticate` sign-in that `snowmappy` and the Python functions use. The Python package has no such sign-in, so its server refuses these runs; the `auth_status` tool says whether Earth Engine can be used. An assistant can never sign in for you.
+A run from a shapefile and dates downloads from Earth Engine with the same sign-in as `snowmappy` and the Python functions. Sign in once, and choose your Cloud project, since the server has no `-p` option:
+
+```bash
+earthengine authenticate
+earthengine set_project your-gee-project
+```
+
+The `auth_status` tool says whether both are done, without giving the assistant your account or your project. An assistant can never sign in for you.
+
+!!! note "Runs from saved inputs"
+    A run can also read inputs saved earlier with `--save-original` and the default `--crs` (EPSG:4326): the folder that holds `MOD.zarr`, `MOD_class.zarr` and `DEM.zarr`, plus `MYD.zarr` and `MYD_class.zarr` when Aqua data exist. Such a run needs no sign-in. Inputs saved with another `--crs` are refused.
 
 ---
 

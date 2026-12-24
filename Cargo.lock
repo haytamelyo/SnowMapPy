@@ -1790,6 +1790,7 @@ dependencies = [
  "rayon",
  "serde_json",
  "snowmappy-core",
+ "snowmappy-ee",
  "snowmappy-mcp",
 ]
 

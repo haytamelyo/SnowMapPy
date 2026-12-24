@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -14,6 +15,7 @@ use snowmappy_core::kernels::{self, Method, Spatial};
 use snowmappy_core::pipeline::{Options, Progress, Source, run};
 use snowmappy_core::store::{Cached, Layout};
 use snowmappy_core::{Res, meta};
+use snowmappy_ee::auth::{self, Tokens};
 
 /// The first Python exception raised inside a run; the run stops and it is raised again.
 type Raised = Mutex<Option<PyErr>>;
@@ -261,11 +263,46 @@ fn run_feed(
     go(py, &source, &raised, out_dir, name, options)
 }
 
+/// The Earth Engine sign-in of the rest of the package, for the runs of the MCP server. Called,
+/// it gives None or `(project or None, token)`; `token(refused)` gives an access token, a new one
+/// when the last was refused, or None once Google has ended the sign-in.
+struct SignIn(Py<PyAny>);
+
+struct Token {
+    get: Py<PyAny>,
+    refused: AtomicBool,
+}
+
+/// What a Python exception says, without its class.
+fn said(e: PyErr) -> String {
+    Python::attach(|py| e.value(py).to_string())
+}
+
+impl auth::Lender for SignIn {
+    fn sign_in(&self) -> Res<Option<(Option<String>, Box<dyn Tokens>)>> {
+        let held = Python::attach(|py| self.0.call0(py)?.extract::<Option<(Option<String>, Py<PyAny>)>>(py)).map_err(said)?;
+        Ok(held.map(|(project, get)| (project, Box::new(Token { get, refused: AtomicBool::new(false) }) as Box<dyn Tokens>)))
+    }
+}
+
+impl Tokens for Token {
+    fn token(&self) -> Res<String> {
+        let refused = self.refused.swap(false, Ordering::Relaxed);
+        let token = Python::attach(|py| self.get.call1(py, (refused,))?.extract::<Option<String>>(py)).map_err(said)?;
+        token.ok_or_else(|| format!("{} (in a terminal: earthengine authenticate)", auth::SIGN_IN_ENDED).into())
+    }
+    fn expire(&self) {
+        self.refused.store(true, Ordering::Relaxed);
+    }
+}
+
 /// `snowmappy mcp`: the MCP server on this process's stdin and stdout, until the host leaves;
 /// or, when the first word is `job-run`, the worker of one of its runs. `worker` is the
-/// command that calls this again: Python and this package's `mcp` module (python/SnowMapPy/mcp.py).
+/// command that calls this again: Python and this package's `mcp` module (python/SnowMapPy/mcp.py),
+/// which also gives `sign_in` (see `SignIn`).
 #[pyfunction]
-fn mcp(py: Python<'_>, args: Vec<String>, worker: Vec<std::ffi::OsString>) -> PyResult<()> {
+fn mcp(py: Python<'_>, args: Vec<String>, worker: Vec<std::ffi::OsString>, sign_in: Py<PyAny>) -> PyResult<()> {
+    auth::lend(Box::new(SignIn(sign_in)));
     py.detach(|| snowmappy_mcp::run(&args, worker)).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 

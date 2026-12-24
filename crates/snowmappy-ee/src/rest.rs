@@ -98,6 +98,9 @@ impl Client {
             let sent = ureq::post(&url)
                 .timeout(Duration::from_secs(300))
                 .set("Authorization", &format!("Bearer {token}"))
+                // the project that is checked and charged: without it, the one the sign-in's
+                // client belongs to, whatever the address says
+                .set("X-Goog-User-Project", &self.project)
                 .set("Content-Type", "application/json")
                 .send_string(&body);
             let (retry, message) = match sent {

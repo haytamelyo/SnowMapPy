@@ -45,7 +45,7 @@ struct Server {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Job {
-    /// Full path of the region: a .shp file with its .shx, .dbf and .prj, in any coordinate system. MODIS is downloaded from Earth Engine for it, which needs SnowMapPy's own Earth Engine sign-in (see auth_status).
+    /// Full path of the region: a .shp file with its .shx, .dbf and .prj, in any coordinate system. MODIS is downloaded from Earth Engine for it, which needs an Earth Engine sign-in (see auth_status).
     shapefile: Option<String>,
     /// First day of the inputs, like 2019-09-01 (MODIS starts on 2000-02-24).
     start: Option<String>,
@@ -148,10 +148,12 @@ fn with_follow(mut job: Value) -> Value {
     job
 }
 
-/// What auth_status says when this build has no Google sign-in client, as in the Python package.
-const NO_SIGN_IN: &str = "this installation of SnowMapPy has no Google sign-in, so it cannot download from Earth Engine (the Python package never has one): runs read inputs saved on disk instead (from_cached), which the person makes with the snowmappy command and --save-original";
-/// What auth_status says when no one is signed in or no project is chosen.
+/// What auth_status says when this build has no Google sign-in client and was lent no sign-in.
+const NO_SIGN_IN: &str = "this build of SnowMapPy has no Google sign-in, so it cannot download from Earth Engine: runs read inputs saved on disk instead (from_cached), which the person makes with the snowmappy command and --save-original";
+/// What auth_status says when no one is signed in or no project is chosen: with SnowMapPy's own
+/// sign-in, and with the usual one, which the Python package lends.
 const SIGN_IN: &str = "the person signs in to Earth Engine with SnowMapPy's own sign-in and chooses a Cloud project (not the earthengine authenticate sign-in); an assistant cannot sign in for them. Runs from saved inputs (from_cached) need no sign-in";
+const SIGN_IN_LENT: &str = "the person runs two commands in a terminal, in the Python environment SnowMapPy is installed in: earthengine authenticate, which signs in in their browser, then earthengine set_project PROJECT, with the id of their Cloud project registered for Earth Engine. An assistant cannot sign in for them. Runs from saved inputs (from_cached) need no sign-in";
 
 /// Whether runs can download from Earth Engine here, and what the person does if not. Who is
 /// signed in and the project id stay on this computer: the assistant learns only whether it works.
@@ -162,7 +164,7 @@ fn earth_engine() -> Res<Value> {
     let s = snowmappy_ee::auth::status()?;
     let ready = s["signed_in"] == true && s["project"].is_string();
     Ok(json!({"earth_engine": if ready { "ready" } else { "not ready" }, "signed_in": s["signed_in"], "project_chosen": s["project"].is_string(),
-        "how_to_fix": if ready { Value::Null } else { json!(SIGN_IN) }}))
+        "how_to_fix": if ready { Value::Null } else { json!(if snowmappy_ee::auth::lent() { SIGN_IN_LENT } else { SIGN_IN }) }}))
 }
 
 /// A run that downloads, refused now when it could only fail in its worker, with what to do instead.
@@ -256,7 +258,7 @@ impl Server {
     fn describe_options(&self) -> CallToolResult {
         answer(Ok(json!({
             "what_it_does": "Fills the cloud gaps of daily MODIS NDSI snow cover (Terra MOD10A1 merged with Aqua MYD10A1) with a 6-day moving window: a snow line correction in space, then interpolation over time. The result is one Zarr store.",
-            "inputs": "A region (a shapefile in any coordinate system, with its .prj) and dates (start, end; the end is left out): MODIS Terra and Aqua and the SRTM elevation are downloaded from Earth Engine while the run computes, which needs SnowMapPy's own Earth Engine sign-in (auth_status says whether this installation has it). Or from_cached: a folder of inputs saved by the SnowMapPy Python package (snowmappy ... --save-original, with the default --crs EPSG:4326), which needs no sign-in.",
+            "inputs": "A region (a shapefile in any coordinate system, with its .prj) and dates (start, end; the end is left out): MODIS Terra and Aqua and the SRTM elevation are downloaded from Earth Engine while the run computes, which needs an Earth Engine sign-in (auth_status says whether it is ready). Or from_cached: a folder of inputs saved by the SnowMapPy Python package (snowmappy ... --save-original, with the default --crs EPSG:4326), which needs no sign-in.",
             "method": {"nearest": "the latest clear day before it in the window, or the first clear day after it if there is none before (default; values stay whole numbers)", "linear": "a straight line between clear days", "cubic": "a curve through clear days"},
             "spatial": {"elevation_mean": "a pixel without a clear view becomes full snow if it lies above the mean elevation of the day's full-snow pixels; skipped on a day when no pixel lies above 1000 m, when 60% or more of those pixels have no clear view, or when 10 or fewer pixels show full snow (default)", "neighbor_based": "a pixel without a clear view at 1000 m or higher becomes full snow if it lies above the mean elevation of the full-snow pixels within two pixels of it", "none": "no snow line correction"},
             "dtype": {"float16": "default, the type of the published version", "uint8": "about a fifth smaller, same values; only with nearest"},
@@ -268,7 +270,7 @@ impl Server {
         })))
     }
 
-    /// Whether runs can download from Earth Engine here: this installation has SnowMapPy's own sign-in, someone is signed in on this computer and a Cloud project is chosen.
+    /// Whether runs can download from Earth Engine here: someone is signed in on this computer and a Cloud project is chosen. If not, what the person has to do.
     #[tool(annotations(read_only_hint = true))]
     fn auth_status(&self) -> CallToolResult {
         answer(earth_engine())
@@ -422,7 +424,7 @@ impl Server {
 
 #[tool_handler(
     name = "snowmappy",
-    instructions = "SnowMapPy gap-fills daily MODIS NDSI snow cover (Terra and Aqua, from Earth Engine) for a region and reads the results back. Use it whenever the person asks about snow cover maps, a SnowMapPy run or a .zarr result. Start with describe_options: it lists the settings, their defaults and the folders you may use. A run reads a region (shapefile) and two dates from Earth Engine, or inputs saved on disk (from_cached); auth_status says whether Earth Engine can be used here (the person signs in themselves, never through you; from the Python package it cannot, and runs read saved inputs). Check a request with validate_job, start it with start_job, which returns a job_id at once, and follow it with job_status: a run takes minutes, so report progress instead of waiting in silence. Results are read as monthly summaries (summarize_output), pictures of a day (preview_image) and the series of one pixel (pixel_series), never as arrays; only results on a latitude and longitude grid are read (those of these runs, and of the Python package with its default --crs). Paths outside the allowed folders are refused."
+    instructions = "SnowMapPy gap-fills daily MODIS NDSI snow cover (Terra and Aqua, from Earth Engine) for a region and reads the results back. Use it whenever the person asks about snow cover maps, a SnowMapPy run or a .zarr result. Start with describe_options: it lists the settings, their defaults and the folders you may use. A run reads a region (shapefile) and two dates from Earth Engine, or inputs saved on disk (from_cached); auth_status says whether Earth Engine can be used here (the person signs in themselves, never through you). Check a request with validate_job, start it with start_job, which returns a job_id at once, and follow it with job_status: a run takes minutes, so report progress instead of waiting in silence. Results are read as monthly summaries (summarize_output), pictures of a day (preview_image) and the series of one pixel (pixel_series), never as arrays; only results on a latitude and longitude grid are read (those of these runs, and of the Python package with its default --crs). Paths outside the allowed folders are refused."
 )]
 impl ServerHandler for Server {}
 

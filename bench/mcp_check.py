@@ -10,9 +10,12 @@ its own jobs folder. Checked, through the protocol only:
   2. a run is validated, started, followed to "done", and its output passes both output checks;
   3. paths outside the allowed folders are refused (inputs, output, result, `..`, relative),
      and so are a result that already exists, inputs saved in a coordinate system other than
-     EPSG:4326, and, on a server without the Google sign-in client, runs that download (checked,
+     EPSG:4326, and, on a server without an Earth Engine sign-in, runs that download (checked,
      or resumed by a new worker); a finished one kept up to date has its updates switched back on
-     there, without a look for new days (no error left in its folder);
+     there, without a look for new days (no error left in its folder). With --server (the Python
+     package), also that its downloads go out with the usual Earth Engine sign-in: its token and
+     its project, a new token when one is refused, and what is said when the sign-in is missing,
+     has no project or has ended (a stand-in for the library and for Earth Engine, on this computer);
   4. `summarize_output` equals what xarray computes for the same months;
   5. `preview_image` is a PNG of the right size, `pixel_series` equals the stored values,
      `inspect_metadata` marks file content as such;
@@ -34,6 +37,7 @@ import sys
 import tempfile
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import numpy as np
@@ -118,6 +122,86 @@ def follow(host: Host, job: str, until, seconds: float = 300) -> dict:
         time.sleep(0.2)
 
 
+class EarthEngine(BaseHTTPRequestHandler):
+    """A stand-in for Earth Engine: it refuses the first token as expired and the second account."""
+
+    asked = []
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.asked.append((self.path, self.headers["Authorization"], self.headers["X-Goog-User-Project"]))
+        code = 401 if self.headers["Authorization"] == "Bearer token-1" else 403
+        body = json.dumps({"error": {"code": code, "message": f"refused for project {PROJECT}"}}).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+PROJECT = "a-project-nobody-should-see"
+signed_in = tmp / "signed-in.json"  # what the stand-in library finds: absent, no one is signed in
+LIBRARY = f'''
+import json
+from google.auth.exceptions import RefreshError
+
+class EEException(Exception):
+    pass
+
+class _Credentials:
+    token = None
+    given = 0
+    valid = property(lambda self: self.token is not None)
+
+    def __init__(self, held):
+        self.quota_project_id, self.ended = held["project"], held.get("ended")
+
+    def refresh(self, request):
+        if self.ended:
+            raise RefreshError("invalid_grant: Token has been expired or revoked.")
+        self.given += 1
+        self.token = f"token-{{self.given}}"
+
+class data:
+    @staticmethod
+    def get_persistent_credentials():
+        try:
+            return _Credentials(json.load(open({str(signed_in)!r}, encoding="utf-8")))
+        except OSError:
+            raise EEException("Please authorize access to your Earth Engine account") from None
+'''
+
+
+def usual_sign_in(host: Host) -> list:
+    """The Python package's downloads, from a server whose Earth Engine library is the stand-in."""
+    import geopandas
+    from shapely.geometry import box
+
+    geopandas.GeoDataFrame(geometry=[box(-7.5, 31.0, -7.3, 31.2)], crs="EPSG:4326").to_file(out / "square.shp")
+    region = {"shapefile": str(out / "square.shp"), "start": "2020-01-01", "end": "2020-02-01"}
+    problems = []
+    for held, ready, chosen in (({"project": None}, "not ready", False), ({"project": PROJECT}, "ready", True)):
+        signed_in.write_text(json.dumps(held))  # the server runs already: a sign-in made meanwhile counts
+        worked, said, _ = host.call("auth_status")
+        fine = worked and (said["earth_engine"], said["signed_in"], said["project_chosen"]) == (ready, True, chosen) and PROJECT not in str(said)
+        problems += [] if fine and (ready == "ready" or "earthengine set_project" in said["how_to_fix"]) else [f"auth_status, signed in with {held}: {said}"]
+    for held, want in (({"project": PROJECT}, "may not use this Cloud project"), ({"project": PROJECT, "ended": True}, "sign-in has ended")):
+        signed_in.write_text(json.dumps(held))
+        EarthEngine.asked.clear()
+        worked, started, _ = host.call("start_job", **region, out_dir=str(out / f"region-{len(held)}"))
+        assert worked, started
+        status = follow(host, started["job_id"], ended)
+        problems += [] if status["state"] == "failed" and want in status["error"] and PROJECT not in json.dumps(status) else [f"a download refused for {held}: {status}"]
+        # none after an ended sign-in; else the first token, then a new one (requests refused at the same time may each ask for one)
+        tokens = {token for _, token, _ in EarthEngine.asked}
+        renewed = not tokens if "ended" in held else {"Bearer token-1", "Bearer token-2"} <= tokens
+        problems += [] if renewed and all(f"/projects/{PROJECT}/" in path and charged == PROJECT for path, _, charged in EarthEngine.asked) else [f"requests with {held}: {EarthEngine.asked[:4]}"]
+    shutil.rmtree(jobs / started["job_id"])
+    return problems
+
+
 ended = lambda s: s["state"] in ("done", "failed", "cancelled", "interrupted")
 short, long = str(BENCH / "fixtures" / a.short), str(BENCH / "fixtures" / a.long)
 host = Host()
@@ -189,20 +273,29 @@ try:
     worked, earth, _ = host.call("auth_status")
     if not worked or earth["earth_engine"] not in ("ready", "not ready", "not available") or (earth["earth_engine"] != "ready") != bool(earth["how_to_fix"]):
         problems.append(f"auth_status: {earth}")
-    # a server whose sign-in client is emptied has no Earth Engine, whatever this computer has
-    bare = Host({"SNOWMAPPY_OAUTH_CLIENT_ID": "", "SNOWMAPPY_OAUTH_CLIENT_SECRET": ""})
+    # a server without an Earth Engine sign-in, whatever this computer has: the program with its
+    # client emptied, or the Python package with a stand-in library that finds no one signed in
+    earth_engine = HTTPServer(("127.0.0.1", 0), EarthEngine)
+    threading.Thread(target=earth_engine.serve_forever, daemon=True).start()
+    if a.server:
+        (tmp / "library" / "ee").mkdir(parents=True)
+        (tmp / "library" / "ee" / "__init__.py").write_text(LIBRARY, encoding="utf-8")
+        env, why = {"PYTHONPATH": str(tmp / "library"), "SNOWMAPPY_EE_URL": f"http://127.0.0.1:{earth_engine.server_port}"}, "not ready"
+    else:
+        env, why = {"SNOWMAPPY_OAUTH_CLIENT_ID": "", "SNOWMAPPY_OAUTH_CLIENT_SECRET": ""}, "not available"
+    bare = Host(env)
     try:
         worked, none, _ = bare.call("auth_status")
-        problems += [] if worked and none["earth_engine"] == "not available" and none["how_to_fix"] else [f"auth_status without the sign-in client: {none}"]
+        problems += [] if worked and none["earth_engine"] == why and ("earthengine authenticate" in none["how_to_fix"]) == bool(a.server) else [f"auth_status without a sign-in: {none}"]
         worked, refusal, _ = bare.call("validate_job", shapefile=str(out / "region.shp"), start="2020-01-01", end="2020-02-01", out_dir=str(out))
-        problems += [] if not worked and refusal.startswith("Earth Engine is not available here") else [f"a download without Earth Engine: {refusal}"]
+        problems += [] if not worked and refusal.startswith(f"Earth Engine is {why} here") else [f"a download without Earth Engine: {refusal}"]
         # runs that download, as another program sharing the jobs folder leaves them: a failed one
         # would start a worker from here (refused, its updates left off), a done one is told why it
         # cannot be resumed, and a done one kept up to date is switched back on without a look
         region = {"shapefile": str(out / "region.shp"), "start": "2020-01-01", "out_dir": str(out / "downloaded")}
-        for job, request, state, want in (("downloaded-1", {**region, "end": "2020-02-01"}, "failed", "Earth Engine is not available here"),
+        for job, request, state, want in (("downloaded-1", {**region, "end": "2020-02-01"}, "failed", f"Earth Engine is {why} here"),
                                           ("downloaded-2", {**region, "end": "2020-02-01"}, "done", "only a cancelled, failed or interrupted job"),
-                                          ("downloaded-3", {**region, "follow": True}, "failed", "Earth Engine is not available here"),
+                                          ("downloaded-3", {**region, "follow": True}, "failed", f"Earth Engine is {why} here"),
                                           ("downloaded-4", {**region, "follow": True}, "done", None)):
             (jobs / job).mkdir(parents=True)
             (jobs / job / "job.json").write_text(json.dumps(request))
@@ -217,8 +310,11 @@ try:
                 problems += [] if worked and answer["state"] == "done" and answer["follow"]["on"] and "did not look" in answer.get("note", "") \
                     and folder() == {k: v for k, v in before.items() if k != "paused"} else [f"updates of a done download kept up to date, switched on without Earth Engine: {answer}"]
             shutil.rmtree(jobs / job)
+        if a.server:
+            step("downloads with the usual Earth Engine sign-in", usual_sign_in(bare))
     finally:
         bare.close()
+        earth_engine.shutdown()
     worked, plan, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), overwrite=True)
     problems += [] if worked else [f"overwrite, when asked for, is refused: {plan}"]
     # a job somebody else started outside the allowed folders: seen, but not stopped or continued

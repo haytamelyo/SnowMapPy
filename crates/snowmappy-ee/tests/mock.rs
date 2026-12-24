@@ -87,7 +87,7 @@ fn serve(latest: i64, bounds: [f64; 4]) -> (String, Arc<Mutex<Vec<String>>>) {
             let log = log.clone();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let (mut line, mut len, mut auth) = (String::new(), 0usize, String::new());
+                let (mut line, mut len, mut auth, mut charged) = (String::new(), 0usize, String::new(), String::new());
                 reader.read_line(&mut line).unwrap();
                 let path = line.split(' ').nth(1).unwrap_or("").to_owned();
                 loop {
@@ -103,12 +103,20 @@ fn serve(latest: i64, bounds: [f64; 4]) -> (String, Arc<Mutex<Vec<String>>>) {
                     if lower.starts_with("authorization:") {
                         auth = h.trim().to_owned();
                     }
+                    if let Some(v) = lower.strip_prefix("x-goog-user-project:") {
+                        charged = v.trim().to_owned();
+                    }
                 }
                 let mut body = vec![0u8; len];
                 reader.read_exact(&mut body).unwrap();
                 let body = String::from_utf8(body).unwrap();
                 log.lock().unwrap().push(format!("{path} {body}"));
-                let (status, bytes) = answer(&path, &auth, &body, latest, bounds);
+                let (status, bytes) = if path.starts_with(&format!("/v1/projects/{charged}/")) {
+                    answer(&path, &auth, &body, latest, bounds)
+                } else {
+                    // Google checks and charges the project of this header, not the one in the address
+                    ("403 Forbidden", json!({"error": {"message": "Not signed up for Earth Engine or project is not registered."}}).to_string().into_bytes())
+                };
                 let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
                 let _ = stream.write_all(&bytes);
             });

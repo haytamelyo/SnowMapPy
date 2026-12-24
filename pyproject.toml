@@ -55,7 +55,7 @@ dependencies = [
     "geopandas>=0.14.0,<2.0.0",
     "pyproj>=3.6.0,<4.0.0",
     "shapely>=2.0.0,<3.0.0",
-    "earthengine-api>=0.1.382",  # ee.Authenticate(force=...)
+    "earthengine-api>=0.1.400",  # ee.Authenticate(force=...); its sign-in knows the chosen project
     # cryptography (through google-auth) has no Intel Mac wheels from 49 on; pip would build it from source
     "cryptography<49; platform_system == 'Darwin' and platform_machine == 'x86_64'",
     "geemap>=0.32.0",

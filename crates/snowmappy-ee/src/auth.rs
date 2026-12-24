@@ -7,9 +7,12 @@
 //! which is emptied at a restart), never in a file. Access tokens live in memory for their
 //! hour. The scope is `earthengine.readonly` (plus `openid email` to show who is signed in):
 //! enough to read pixels, not to write or delete anything in the person's Earth Engine assets.
+//!
+//! A program that already has a sign-in lends it instead (`lend`): the Python package does so
+//! with the one `earthengine authenticate` makes. Nothing of it is kept here.
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,6 +27,7 @@ const SCOPES: &str = "openid email https://www.googleapis.com/auth/earthengine.r
 const AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const REVOKE: &str = "https://oauth2.googleapis.com/revoke";
+const NO_PROJECT: &str = "no Cloud project is chosen for the Earth Engine downloads";
 
 /// The OAuth client of this build. For an installed app the "secret" is not secret (Google's
 /// own words); it is still taken from the build's environment rather than the source.
@@ -35,8 +39,38 @@ pub(crate) fn client() -> Res<(String, String)> {
     }
 }
 
+/// The sign-in of the program around this one.
+pub trait Lender: Send + Sync {
+    /// The sign-in as it is now: its Cloud project, if one is chosen, and its tokens. None when
+    /// no one is signed in. Sends no request.
+    fn sign_in(&self) -> Res<Option<(Option<String>, Box<dyn Tokens>)>>;
+}
+
+static LENDER: OnceLock<Box<dyn Lender>> = OnceLock::new();
+
+/// Use this sign-in for the life of the process, in place of the one kept here.
+pub fn lend(lender: Box<dyn Lender>) {
+    let _ = LENDER.set(lender);
+}
+
+/// Whether the sign-in is another program's.
+pub fn lent() -> bool {
+    LENDER.get().is_some()
+}
+
+/// Whether someone can be signed in here at all.
 pub fn configured() -> bool {
-    client().is_ok()
+    lent() || client().is_ok()
+}
+
+/// The project and the tokens the requests of this process go out with.
+pub(crate) fn account() -> Res<(String, Box<dyn Tokens>)> {
+    let Some(lender) = LENDER.get() else {
+        client()?; // a build without the sign-in says so before anything else
+        return Ok((project()?, Box::new(Account::default())));
+    };
+    let (project, tokens) = lender.sign_in()?.ok_or("not signed in to Earth Engine")?;
+    Ok((project.ok_or(NO_PROJECT)?, tokens))
 }
 
 fn entry(name: &str) -> Res<keyring::Entry> {
@@ -53,6 +87,10 @@ fn stored(name: &str) -> Res<Option<String>> {
 
 /// Who is signed in and which project their requests go to. Nothing secret.
 pub fn status() -> Res<Value> {
+    if let Some(lender) = LENDER.get() {
+        let held = lender.sign_in()?;
+        return Ok(json!({"configured": true, "signed_in": held.is_some(), "email": null, "project": held.and_then(|(project, _)| project)}));
+    }
     let account: Value = stored("account")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
     let signed_in = stored("refresh")?.is_some();
     Ok(json!({
@@ -76,7 +114,7 @@ pub fn set_project(project: &str) -> Res<()> {
 
 pub fn project() -> Res<String> {
     let account: Value = stored("account")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
-    account["project"].as_str().map(str::to_owned).ok_or_else(|| "no Cloud project is chosen for the Earth Engine downloads".into())
+    account["project"].as_str().map(str::to_owned).ok_or_else(|| NO_PROJECT.into())
 }
 
 /// Sign in: opens Google's page through `open` (the caller passes the system browser), waits for
