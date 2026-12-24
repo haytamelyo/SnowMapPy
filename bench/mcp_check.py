@@ -443,6 +443,8 @@ try:
         earth_engine.shutdown()
     worked, plan, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), overwrite=True)
     problems += [] if worked else [f"overwrite, when asked for, is refused: {plan}"]
+    worked, plan, _ = host.call("validate_job", from_cached=short, out_dir=str(out / "plain"), name="named", follow=True, until=str(times[0] + np.timedelta64(5, "D"))[:10])
+    problems += [] if worked and (plan["last_day_of_result"], plan["days_in_result"]) == (str(times[0] + np.timedelta64(5, "D"))[:10], 3) else [f"the days of a run kept up to date until a day: {plan}"]
     # a job somebody else started outside the allowed folders: not told, stopped or continued
     def job_program(*words: str) -> dict:
         said = subprocess.run([str(Path(a.bin).with_name("snowmappy-job")), *words, "--jobs", str(jobs)], capture_output=True, text=True)
@@ -458,6 +460,18 @@ try:
     while not ended(theirs_now := job_program("status", theirs)) and time.monotonic() < end:
         time.sleep(0.2)
     problems += [] if theirs_now["state"] == "done" else [f"a job started elsewhere was stopped: {theirs_now}"]
+    # one whose result is in them and whose inputs and saved fractions are not: told, without their places
+    shutil.copytree(short, Path(outside) / "private inputs")
+    ours = job_program("start", "--from-cached", str(Path(outside) / "private inputs"), "--out", str(out / "ours"), "--follow")["id"]
+    while not ended(job_program("status", ours)) and time.monotonic() < end:
+        time.sleep(0.2)
+    (jobs / ours / "fsc.json").write_text(json.dumps([{"out": str(Path(outside) / "gone" / "private.zarr"), "snow": {"threshold": 0.4}}]), encoding="utf-8")
+    kept = json.loads((jobs / ours / "status.json").read_text(encoding="utf-8"))
+    kept |= {"fsc_error": f"{outside}: not reachable", "error": f"MOD.zarr not found in {Path(outside) / 'private inputs'}"}
+    (jobs / ours / "status.json").write_text(json.dumps(kept), encoding="utf-8")
+    for tool, ask in (("job_status", {"job_id": ours}), ("list_jobs", {})):
+        worked, told, _ = host.call(tool, **ask)
+        problems += [] if worked and ours in str(told) and Path(outside).name not in str(told) and "not found in" in str(told) and "not brought up to date" in str(told) else [f"{tool} names a place outside: {told}"]
     step("refusals", problems, f"{len(refusals) + 7} refused; Earth Engine here: {earth.get('earth_engine') if isinstance(earth, dict) else '?'}")
     shutil.rmtree(outside, ignore_errors=True)
 

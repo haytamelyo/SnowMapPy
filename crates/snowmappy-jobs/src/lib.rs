@@ -215,8 +215,8 @@ pub fn validate(request: &Value) -> Res<Value> {
     };
     // the window needs 3 days before and 2 after each day of the result
     let day = |key: &str| date(found[key].as_str().unwrap_or_default(), key);
-    let (first, last) = (day("first_day")? + 3, day("last_day")? - 2);
-    (found["result_first_day"], found["result_last_day"]) = (json!(iso(first)), json!(iso(last)));
+    let (first, last) = (day("first_day")? + 3, (day("last_day")? - 2).min(until.unwrap_or(i64::MAX)));
+    (found["result_first_day"], found["result_last_day"], found["result_days"]) = (json!(iso(first)), json!(iso(last)), json!(last - first + 1));
     if let Some(u) = until {
         if u < first {
             return Err(format!("until ({}) is before the first day of the result ({}), 3 days after the first input day", iso(u), iso(first)).into());
@@ -230,7 +230,7 @@ pub fn validate(request: &Value) -> Res<Value> {
         return Err(format!("{out_dir} is a saved result, or lies inside one: choose another folder").into());
     }
     let plain = matches!(Path::new(name).components().collect::<Vec<_>>()[..], [std::path::Component::Normal(_)]);
-    if !plain || name.contains(['<', '>', ':', '"', '|', '?', '*']) || name.contains(char::is_control) || name.chars().count() > 150 {
+    if !plain || name.contains(['/', '\\', '<', '>', ':', '"', '|', '?', '*']) || name.contains(char::is_control) || name.chars().count() > 150 {
         return Err(format!("the name {name:?} cannot be used for a folder: leave out \\ / : * ? \" < > | and keep it under 150 characters").into());
     }
     let method = text(request, "method", "nearest")?;

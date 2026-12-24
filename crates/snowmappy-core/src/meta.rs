@@ -65,11 +65,18 @@ fn obj(v: Value) -> Map<String, Value> {
     }
 }
 
-/// Cell size and outer edges (min, max) of a regularly spaced coordinate.
-fn extent(c: &[f64]) -> (f64, f64, f64) {
-    let step = if c.len() > 1 { (c[c.len() - 1] - c[0]) / (c.len() - 1) as f64 } else { 0.0 };
-    let (a, b) = (c[0] - step / 2.0, c[c.len() - 1] + step / 2.0);
-    (step, a.min(b), a.max(b))
+/// Cell size and outer edges (min, max) of the rows and of the columns of a grid. A single row or
+/// column has the size of the other axis, for pixels are square; a single pixel of a grid in degrees
+/// has the size Earth Engine gives a MODIS pixel (463.3 m, at 0.00001 degree a metre).
+fn extents(lat: &[f64], lon: &[f64], projection: Option<&Value>) -> [(f64, f64, f64); 2] {
+    let size = |c: &[f64]| (c.len() > 1).then(|| (c[c.len() - 1] - c[0]) / (c.len() - 1) as f64);
+    let one = if projection.is_none() { 0.004633127165279167 } else { 0.0 };
+    let square = size(lon).or(size(lat)).unwrap_or(one).abs();
+    [(lat, -square), (lon, square)].map(|(c, alone)| {
+        let step = size(c).unwrap_or(alone);
+        let (a, b) = (c[0] - step / 2.0, c[c.len() - 1] + step / 2.0);
+        (step, a.min(b), a.max(b))
+    })
 }
 
 /// A new dataset identifier: a random UUID.
@@ -107,7 +114,7 @@ pub fn yx(projection: Option<&Value>) -> [&'static str; 2] {
 
 /// Attributes of the y, x, time and grid-mapping variables.
 pub fn coords(crs: &str, projection: Option<&Value>, lat: &[f64], lon: &[f64]) -> crate::Res<[Map<String, Value>; 4]> {
-    let ((dy, y0, y1), (dx, x0, _)) = (extent(lat), extent(lon));
+    let [(dy, y0, y1), (dx, x0, _)] = extents(lat, lon, projection);
     let top = if dy < 0.0 { y1 } else { y0 };
     let (y, x, mut grid) = match projection {
         Some(p) => {
@@ -138,7 +145,7 @@ pub fn coords(crs: &str, projection: Option<&Value>, lat: &[f64], lon: &[f64]) -
 }
 
 pub fn global(r: &Run) -> Map<String, Value> {
-    let ((dy, lat0, lat1), (dx, lon0, lon1)) = (extent(r.lat), extent(r.lon));
+    let [(dy, lat0, lat1), (dx, lon0, lon1)] = extents(r.lat, r.lon, r.projection);
     // bounds in degrees: the edges of the grid, or for another CRS what the caller transformed
     let [lon0, lat0, lon1, lat1] = match r.projection {
         Some(p) => std::array::from_fn(|i| p["bounds"][i].as_f64().unwrap_or(f64::NAN)),

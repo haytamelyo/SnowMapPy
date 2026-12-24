@@ -143,6 +143,16 @@ struct Series {
     threshold: Option<f64>,
 }
 
+/// Take a path out of everything an answer says.
+fn unnamed(value: &mut Value, path: &str) {
+    match value {
+        Value::String(text) => *text = text.replace(path, "a place outside the folders this server may use"),
+        Value::Array(items) => items.iter_mut().for_each(|item| unnamed(item, path)),
+        Value::Object(map) => map.values_mut().for_each(|item| unnamed(item, path)),
+        _ => {}
+    }
+}
+
 /// Do a tool's work. An unexpected error is told like any other: without an answer the assistant
 /// would wait for ever.
 fn attempt<T>(work: impl FnOnce() -> Res<T>) -> Res<T> {
@@ -301,9 +311,14 @@ impl Server {
         if job["follow"].is_object() && job["follow"]["checked"].is_null() {
             job["follow"]["checked"] = json!("never checked");
         }
-        for key in ["shapefile", "from_cached"] {
-            if job["request"][key].as_str().is_some_and(|path| self.inside(path).is_err()) {
-                job["request"][key] = json!("outside the folders this server may use");
+        let read = ["shapefile", "from_cached"].map(|key| job["request"][key].as_str().unwrap_or_default().to_owned());
+        for path in read.iter().filter(|path| !path.is_empty() && self.inside(path).is_err()) {
+            unnamed(&mut job, path);
+        }
+        // the stores of fractional snow cover the person saved may be anywhere
+        for at in ["/fsc_error", "/follow/fsc_error"] {
+            if let Some(error) = job.pointer_mut(at).filter(|error| !error.is_null()) {
+                *error = json!("a store of fractional snow cover saved from this result was not brought up to date: the page of the run in the SnowMapPy app says which one, and why");
             }
         }
         Ok(job)
@@ -368,9 +383,9 @@ impl Server {
     fn validate_job(&self, Parameters(job): Parameters<Job>) -> CallToolResult {
         answer(|| self.request(job).and_then(|request| snowmappy_jobs::validate(&request)).map(|mut request| {
             let mut input = request.as_object_mut().and_then(|r| r.remove("input")).unwrap_or_default();
-            let [first, last] = ["result_first_day", "result_last_day"].map(|key| input.as_object_mut().and_then(|i| i.remove(key)));
+            let [first, last, days] = ["result_first_day", "result_last_day", "result_days"].map(|key| input.as_object_mut().and_then(|i| i.remove(key)));
             json!({"ok": true, "result": Path::new(request["out_dir"].as_str().unwrap_or("")).join(format!("{}.zarr", request["name"].as_str().unwrap_or(""))),
-                "first_day_of_result": first, "last_day_of_result": last, "days_in_result": input["days"].as_i64().unwrap_or(0) - 5, "inputs": input, "request": request})
+                "first_day_of_result": first, "last_day_of_result": last, "days_in_result": days, "inputs": input, "request": request})
         }))
     }
 

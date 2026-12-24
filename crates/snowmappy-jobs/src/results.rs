@@ -182,6 +182,12 @@ fn column(files: &Arc<FilesystemStore>, root: &Value, name: &str) -> Res<Vec<f64
     })
 }
 
+/// Whether anything in a folder, at any depth, is a link to another place.
+fn linked(folder: &Path) -> bool {
+    let leads_out = |e: std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_symlink() || (t.is_dir() && linked(&e.path())));
+    std::fs::read_dir(folder).into_iter().flatten().flatten().any(leads_out)
+}
+
 /// Bytes of the files in a folder and in its folders.
 fn bytes(folder: &Path) -> u64 {
     let size = |e: std::fs::DirEntry| if e.path().is_dir() { bytes(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) };
@@ -248,15 +254,14 @@ fn mercator(lat: f64) -> f64 {
 impl Store {
     pub fn open(path: &Path) -> Res<Store> {
         let here = path.display();
-        let text = std::fs::read_to_string(path.join("zarr.json")).map_err(|_| format!("{here} is not a SnowMapPy result: choose the folder a run made, its name ends in .zarr"))?;
+        let head = path.join("zarr.json");
+        let text = std::fs::symlink_metadata(&head).is_ok_and(|m| m.is_file()).then(|| std::fs::read_to_string(&head).ok()).flatten();
+        let text = text.ok_or_else(|| format!("{here} is not a SnowMapPy result: choose the folder a run made, its name ends in .zarr"))?;
         let root: Value = serde_json::from_str(&text).map_err(|e| format!("{here} is damaged: its zarr.json cannot be read ({e})"))?;
         let nodes = root["consolidated_metadata"]["metadata"].as_object().ok_or(format!("{here}: nothing is saved in it yet"))?;
         // A result may come from anyone: nothing in it leads to another folder or computer, neither
-        // the name of an array, which is also a path (and is shown), nor a link in its folder.
+        // the name of an array, which is also a path (and is shown), nor a link in its folders.
         let plain = |name: &str| name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
-        if std::fs::read_dir(path)?.flatten().any(|e| e.file_type().is_ok_and(|t| t.is_symlink())) {
-            return Err(format!("{here} holds a link to another place: it is not opened").into());
-        }
         let on_grid = |axes: [&str; 3]| nodes.iter().find(|(name, node)| plain(name) && *name != "gap_fill_flag" && dims(node) == axes);
         let Some((var, _)) = on_grid(["time", "lat", "lon"]) else {
             return Err(if on_grid(["time", "y", "x"]).is_some() {
@@ -268,6 +273,13 @@ impl Store {
             }
             .into());
         };
+        let not_ours = || format!("{here} is not the daily snow cover SnowMapPy writes: choose the folder a run made, its name ends in .zarr");
+        if root["attributes"]["snowmappy_version"].is_null() {
+            return Err(not_ours().into());
+        }
+        if linked(path) {
+            return Err(format!("{here} holds a link to another place: it is not opened").into());
+        }
         let files = Arc::new(FilesystemStore::new(path).map_err(|e| format!("{here}: {e}"))?);
         let (lat, lon) = (column(&files, &root, "lat")?, column(&files, &root, "lon")?);
         if lat.is_empty() || lon.is_empty() {
@@ -286,8 +298,8 @@ impl Store {
             return Err(format!("{here}: it holds no day").into());
         }
         // the days are told from the first one on: a store of other steps would be read under wrong dates
-        if root["attributes"]["snowmappy_version"].is_null() || days.windows(2).any(|w| w[1] != w[0] + 1) {
-            return Err(format!("{here} is not the daily snow cover SnowMapPy writes: choose the folder a run made, its name ends in .zarr").into());
+        if days.windows(2).any(|w| w[1] != w[0] + 1) {
+            return Err(not_ours().into());
         }
         let written = root["attributes"]["snowmappy_days_written"].as_u64().map_or(days.len(), |d| d as usize).min(days.len());
         let data = Array::open(files.clone(), &format!("/{var}")).map_err(|e| format!("{var}: {e}"))?;

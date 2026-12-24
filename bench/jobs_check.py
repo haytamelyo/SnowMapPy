@@ -178,6 +178,7 @@ try:
         ("threads not a number", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--threads", "many"]),
         ("name with a path in it", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--name", "../elsewhere"]),
         ("name Windows cannot use", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--name", "winter: 2020?"]),
+        ("name with a slash at its end", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--name", "winter/"]),
         ("dates with saved inputs", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--start", "2020-01-01", "--end", "2020-02-01"]),
         ("uint8 with linear", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--method", "linear", "--dtype", "uint8"]),
         ("no input", ["--out", str(tmp / "bad")]),

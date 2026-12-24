@@ -10,8 +10,10 @@ same store:
   picture  every picture pixel has the colour of the grid cell under it. The expected cell is
            worked out here in another way (the nearest cell centre) than in the reader (the
            cell whose edges hold the latitude).
-Then what is refused: a folder that is not a result, a result of version 0.0.1 (days last), and a
-result made to lead elsewhere, by the name of its array or by a link in its folder.
+Then regions one pixel wide, one pixel high and of one pixel: their pixels have a size, so that
+places are found and areas are counted. Then what is refused: a folder that is not a result, a result
+of version 0.0.1 (days last), and a result made to lead elsewhere, by the name of its array or by a
+link in one of its folders.
 Exit 0 only if everything passes.
 """
 import argparse
@@ -30,6 +32,9 @@ import xarray as xr
 from PIL import Image
 
 BENCH = Path(__file__).resolve().parent
+sys.path.insert(0, str(BENCH))
+import check_metadata
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--fixtures", nargs="+", default=["synth256", "synth_odd", "synth_small"])
 ap.add_argument("--bin", default=str(BENCH.parent / "target/release/snowmappy-job"))
@@ -45,9 +50,9 @@ def call(*args: str, ok: bool = True) -> str:
     return (done.stdout if ok else done.stderr).strip()
 
 
-def make(fixture: str, dtype: str) -> Path:
+def make(fixture: str, dtype: str, inputs: Path = BENCH / "fixtures") -> Path:
     name = f"{fixture}_{dtype}"
-    job = json.loads(call("start", "--from-cached", str(BENCH / "fixtures" / fixture), "--out", str(tmp), "--name", name, "--dtype", dtype, "--jobs", str(tmp / "jobs")))["id"]
+    job = json.loads(call("start", "--from-cached", str(inputs / fixture), "--out", str(tmp), "--name", name, "--dtype", dtype, "--jobs", str(tmp / "jobs")))["id"]
     for _ in range(600):
         state = json.loads(call("status", job, "--jobs", str(tmp / "jobs")))
         if state["state"] in ("done", "failed", "cancelled"):
@@ -158,6 +163,28 @@ try:
         check(make(fixture, "float16"), fixture)
         if n == 0:
             check(make(fixture, "uint8"), f"{fixture} uint8")
+    # a region as narrow as one pixel: its size is that of the other axis, or of a MODIS pixel
+    problems, whole = [], BENCH / "fixtures" / "synth_small"
+    for what, cut in (("one column", {"lon": slice(9, 10)}), ("one row", {"lat": slice(4, 5)}), ("one pixel", {"lat": slice(4, 5), "lon": slice(9, 10)})):
+        name = what.replace(" ", "_")
+        for store in whole.glob("*.zarr"):
+            xr.open_zarr(store, decode_cf=False).isel(cut).load().drop_encoding().to_zarr(tmp / "narrow" / name / store.name, mode="w")
+        made = make(name, "float16", tmp / "narrow")
+        with xr.open_zarr(made) as ds:
+            lat, lon = ds["lat"].values, ds["lon"].values
+            size = abs(np.diff(lat if len(lat) > 1 else lon).mean()) if max(len(lat), len(lon)) > 1 else 0.004633127165279167
+            edges = [ds.attrs[f"geospatial_{edge}"] for edge in ("lon_min", "lat_min", "lon_max", "lat_max")]
+            values = ds["NDSI_Snow_Cover"].values[:, 0, 0]
+            west, north = [float(v) for v in ds["spatial_ref"].attrs["GeoTransform"].split()][::3]
+        problems += [] if np.allclose(edges, [lon.min() - size / 2, lat.min() - size / 2, lon.max() + size / 2, lat.max() + size / 2], rtol=0, atol=1e-9) else [f"{what}: edges {edges}"]
+        problems += [] if np.allclose([west, north], [edges[0], edges[3]], rtol=0, atol=1e-9) else [f"{what}: the corner of the grid is {west}, {north}"]
+        pixel = json.loads(call("pixel", str(made), repr(float(lon[0])), repr(float(lat[0]))))
+        problems += [] if (pixel["row"], pixel["col"]) == (0, 0) and np.array_equal([np.nan if v is None else v for v in pixel["values"]], values.astype("float64"), equal_nan=True) else [f"{what}: its first pixel {pixel}"]
+        area = json.loads(call("region", str(made), json.dumps({"threshold": 0.01})))
+        problems += [] if max(area["valued_km2"]) > 0.2 * max(len(lat), len(lon)) / 2 else [f"{what}: its area {area['valued_km2']}"]
+        problems += check_metadata.check(*check_metadata.read(made))
+    step("regions one pixel wide, one pixel high, of one pixel", not problems, "; ".join(map(str, problems)) or "edges, the pixel at its centre, areas, metadata")
+
     code = subprocess.run([a.bin, "info", str(BENCH / "fixtures" / a.fixtures[0])], capture_output=True, text=True)
     step("a folder that is not a result is refused", code.returncode != 0 and "not a SnowMapPy result" in code.stderr, code.stderr.strip()[-60:])
 
@@ -192,17 +219,19 @@ try:
         said = crafted(change)
         others += [] if words in said else [f"{what}: {said[-200:]}"]
     step("a store of something else is refused", not others, "; ".join(others) or "no dates, steps that are not days, another program")
-    shutil.copytree(good, tmp / "linked.zarr")
-    shutil.rmtree(tmp / "linked.zarr" / VAR)
-    if os.name == "nt":
-        import _winapi
-        _winapi.CreateJunction(str(elsewhere / VAR), str(tmp / "linked.zarr" / VAR))
-    else:
-        os.symlink(elsewhere / VAR, tmp / "linked.zarr" / VAR)
-    said = call("pixel", str(tmp / "linked.zarr"), repr(float(LON)), repr(float(LAT)), ok=False)
-    problems += [] if "a link to another place" in said else [f"a link: {said}"]
-    os.unlink(tmp / "linked.zarr" / VAR)
-    step("a result that leads elsewhere is refused", not problems, "; ".join(problems) or "5 names of its array, and a link in its folder")
+    for i, folder in enumerate((VAR, f"{VAR}/c", "lat/c")):
+        led = tmp / f"linked{i}.zarr"
+        shutil.copytree(good, led)
+        shutil.rmtree(led / folder)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(elsewhere / folder), str(led / folder))
+        else:
+            os.symlink(elsewhere / folder, led / folder)
+        said = call("pixel", str(led), repr(float(LON)), repr(float(LAT)), ok=False)
+        problems += [] if "a link to another place" in said else [f"a link at {folder}: {said}"]
+        os.unlink(led / folder)
+    step("a result that leads elsewhere is refused", not problems, "; ".join(problems) or "5 names of its array, and a link at 3 depths")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 sys.exit(1 if failed else 0)
