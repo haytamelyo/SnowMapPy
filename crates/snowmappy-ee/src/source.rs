@@ -26,6 +26,7 @@ use crate::shp::Region;
 const TERRA: &str = "MODIS/061/MOD10A1";
 const AQUA: &str = "MODIS/061/MYD10A1";
 const DEM: &str = "USGS/SRTMGL1_003";
+pub const NO_ELEVATION: &str = "there is no elevation for this region: SnowMapPy uses SRTM, which covers the land from 56° S to 60° N. Choose a region inside these latitudes";
 const BANDS: [&str; 2] = ["NDSI_Snow_Cover", "NDSI_Snow_Cover_Class"];
 const AQUA_FIRST_DAY: (i64, i64, i64) = (2002, 7, 4);
 /// The day of the first MODIS image, in days since 1970-01-01.
@@ -307,6 +308,11 @@ impl Earth {
                     dem[p] = if v == MASKED || outside[p] { f64::NAN } else { v as f64 };
                 }
             }
+        }
+
+        // without one elevation every pixel counts as outside: days of nothing would be computed
+        if dem.iter().all(|z| z.is_nan()) {
+            return Err(if outside.iter().all(|out| *out) { "the region holds the centre of no MODIS pixel (about 500 m wide): choose a larger one" } else { NO_ELEVATION }.into());
         }
 
         // 5. the windows of days the core will ask for, and how many days one request holds

@@ -166,7 +166,7 @@ impl<'a> Session<'a> {
         Ok(pj)
     }
     fn create(&mut self, definition: &str) -> Res<Pj> {
-        let text = CString::new(definition)?;
+        let text = CString::new(definition).map_err(|_| "the .prj file of the region is damaged: in QGIS, set the CRS of the layer and export it again")?;
         let pj = unsafe { (self.api.create)(self.ctx, text.as_ptr()) };
         self.keep(pj, "the coordinate system of the region file cannot be read")
     }

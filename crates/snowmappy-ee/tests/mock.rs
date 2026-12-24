@@ -2,8 +2,8 @@
 //! Engine does (same requests, same answer formats), with pixel values made up from their
 //! place and day. Checks: the requests (dates, grid, tiles, bands), coordinates, the DEM and
 //! its mask, the frames given to the core (rows north to south, the class mask, the mask
-//! value, Aqua only where Terra has none, NaN outside the region), the date clamps, and that
-//! the project id never shows in an error.
+//! value, Aqua only where Terra has none, NaN outside the region), the date clamps, that a region
+//! without elevation is refused, and that the project id never shows in an error.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -227,7 +227,9 @@ fn answer(path: &str, auth: &str, body: &str, latest: i64, [x0, y0, x1, y1]: [f6
     ids.dedup(); // a packed image loads its image once per band
     if ids == ["USGS/SRTMGL1_003"] {
         for i in 0..w * h {
-            data.extend((elevation(gx + i % w, gy + i / w) as i32).to_le_bytes());
+            // SRTM ends at 60° N
+            let there = ty + s * (i / w) as f64 <= 60.0;
+            data.extend((if there { elevation(gx + i % w, gy + i / w) } else { 2147483647 } as i32).to_le_bytes());
         }
         return ("200 OK", npy(&[("elevation".into(), "<i4")], h, w, &data));
     }
@@ -316,7 +318,12 @@ fn geotiff(w: usize, h: usize, bands: usize, values: &[u16]) -> Vec<u8> {
 
 /// A one-feature shapefile in WGS 84: a pentagon, clockwise, with a square hole.
 fn shapefile(dir: &Path, k: f64) -> PathBuf {
-    let grow = |[x, y]: [f64; 2]| [-7.55 + (x + 7.55) * k, 31.0 + (y - 31.0) * k];
+    shapefile_at(dir, k, [-7.55, 31.0])
+}
+
+/// The same `k` times as large, around the place `at`.
+fn shapefile_at(dir: &Path, k: f64, at: [f64; 2]) -> PathBuf {
+    let grow = |[x, y]: [f64; 2]| [at[0] + (x + 7.55) * k, at[1] + (y - 31.0) * k];
     let rings: Vec<Vec<[f64; 2]>> = vec![
         vec![[-7.9, 31.0], [-7.6, 31.25], [-7.2, 31.1], [-7.3, 30.85], [-7.8, 30.8], [-7.9, 31.0]],
         vec![[-7.6, 31.0], [-7.5, 31.0], [-7.5, 30.95], [-7.6, 30.95], [-7.6, 31.0]],
@@ -450,6 +457,46 @@ fn check(bounds: [f64; 4], k: f64, end: &str, label: &str) {
         assert_eq!(refused.redact(said), shown);
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Files that hold no region, whatever is in them: refused in words, and the program goes on.
+#[test]
+fn files_without_a_region() {
+    let dir = std::env::temp_dir().join(format!("snowee-{}-files", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let said = |shp: &Path| snowmappy_ee::shp::Region::read(shp).err().map(|e| e.to_string()).unwrap_or_default();
+    for (longitude, words) in [(179.9, "past the 180° line"), (190.0, "past the 180° line"), (400.0, "not on the globe")] {
+        let refused = said(&shapefile_at(&dir, 1.0, [longitude, 31.0]));
+        assert!(refused.contains(words), "around {longitude}: {refused:?}");
+    }
+    // the numbers of rings and of points of the first shape: after the 100 bytes of the file's
+    // header, the 8 of the record's, its type and its bounds
+    for (at, count, words) in [(144, 0, "is empty"), (144, -1, "is damaged"), (144, i32::MAX, "cut short"), (148, 0, "is empty"), (148, -1, "is damaged"), (148, i32::MAX, "cut short")] {
+        let shp = shapefile(&dir, 1.0);
+        let mut bytes = std::fs::read(&shp).unwrap();
+        bytes[at..at + 4].copy_from_slice(&i32::to_le_bytes(count));
+        std::fs::write(&shp, bytes).unwrap();
+        let refused = said(&shp);
+        assert!(refused.contains(words), "{count} at byte {at}: {refused:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two regions no run can be made for: one where SRTM has no elevation, and one between the
+/// centres of the pixels.
+#[test]
+fn regions_without_a_pixel_to_fill() {
+    for (label, at, k, said) in [("north", [10.0, 65.0], 1.0, "no elevation for this region"), ("tiny", [-7.55, 31.0], 0.002, "the centre of no MODIS pixel")] {
+        let dir = std::env::temp_dir().join(format!("snowee-{}-{label}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shp = shapefile_at(&dir, k, at);
+        let bounds = [at[0] - 0.35 * k, at[1] - 0.2 * k, at[0] + 0.35 * k, at[1] + 0.25 * k];
+        let (url, _) = serve(day(2020, 3, 20) * DAY_MS, bounds);
+        let ask = Ask { shapefile: &shp, start: "2020-01-01", end: "2020-02-15" };
+        let refused = Earth::open(&ask, Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(refused.contains(said), "{label}: {refused:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Download and compute together: the core runs on the Earth Engine source to the end, and

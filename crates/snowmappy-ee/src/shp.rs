@@ -58,7 +58,11 @@ impl Region {
                 *p = [x, y];
             }
         }
-        if features.iter().flatten().flatten().flatten().any(|p| !(-180.0..=180.0).contains(&p[0]) || !(-90.0..=90.0).contains(&p[1])) {
+        let within = |lon: f64| features.iter().flatten().flatten().flatten().all(|p| p[0].abs() <= lon && p[1].abs() <= 90.0);
+        if !within(180.0) && within(360.0) {
+            return Err("the region goes past the 180° line: longitudes run from -180 to 180. Make one region for each side of the line".into());
+        }
+        if !within(180.0) {
             return Err("the region's coordinates are not on the globe: its .prj file does not match its coordinates (in QGIS, check the layer's CRS)".into());
         }
         let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -93,10 +97,10 @@ fn record(c: &[u8], n: usize) -> Res<(Vec<Polygon>, Vec<f64>)> {
     if c.len() < 4 {
         return Err("a shape of the shapefile is cut short".into());
     }
-    let kind = le_i(0);
+    let (kind, empty) = (le_i(0), format!("shape {n} of the shapefile is empty: delete the empty features in QGIS and save it again"));
     match kind {
         5 | 15 | 25 => {}
-        0 => return Err(format!("shape {n} of the shapefile is empty: delete the empty features in QGIS and save it again").into()),
+        0 => return Err(empty.into()),
         1 | 11 | 21 | 8 | 18 | 28 => return Err("the shapefile holds points, not an area: choose the outline of the region (a polygon shapefile)".into()),
         3 | 13 | 23 => return Err("the shapefile holds lines, not an area: choose the outline of the region (a polygon shapefile)".into()),
         t => return Err(format!("the shapefile holds shapes of type {t}, not polygons").into()),
@@ -104,7 +108,12 @@ fn record(c: &[u8], n: usize) -> Res<(Vec<Polygon>, Vec<f64>)> {
     if c.len() < 44 {
         return Err("a shape of the shapefile is cut short".into());
     }
-    let (parts, points) = (le_i(36) as usize, le_i(40) as usize);
+    let damaged = || format!("shape {n} of the shapefile is damaged");
+    let count = |at: usize| usize::try_from(le_i(at)).map_err(|_| damaged());
+    let (parts, points) = (count(36)?, count(40)?);
+    if parts == 0 || points == 0 {
+        return Err(empty.into());
+    }
     let p0 = 44 + 4 * parts;
     let z0 = p0 + 16 * points + 16;
     if c.len() < p0 + 16 * points || (kind == 15 && c.len() < z0 + 8 * points) {
@@ -112,8 +121,8 @@ fn record(c: &[u8], n: usize) -> Res<(Vec<Polygon>, Vec<f64>)> {
     }
     let z: Vec<f64> = if kind == 15 { (0..points).map(|i| le_f(z0 + 8 * i)).collect() } else { Vec::new() };
     let starts: Vec<usize> = (0..parts).map(|i| le_i(44 + 4 * i) as usize).chain([points]).collect();
-    if starts.windows(2).any(|w| w[0] > w[1]) {
-        return Err(format!("shape {n} of the shapefile is damaged").into());
+    if starts.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(damaged().into());
     }
     let rings: Vec<Vec<[f64; 2]>> = starts.windows(2).map(|w| (w[0]..w[1]).map(|i| [le_f(p0 + 16 * i), le_f(p0 + 16 * i + 8)]).collect()).collect();
     // the heights follow the points; rings are regrouped below, so each ring carries its own

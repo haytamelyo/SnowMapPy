@@ -373,7 +373,7 @@ fn post_form(url: &str, form: &[(&str, &str)]) -> Res<Value> {
             Err(ureq::Error::Transport(e)) => e.kind().to_string(),
         };
     }
-    Err(format!("cannot reach Google ({problem}): check the internet connection, or try again in a few minutes").into())
+    Err(format!("cannot reach Google ({problem}): check the internet connection, or try again in a few minutes. If web pages open on this network all the same, it may use a proxy setup script, which is not read: ask your IT support for the proxy server itself").into())
 }
 
 fn enc(s: &str) -> String {

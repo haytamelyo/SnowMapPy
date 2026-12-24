@@ -530,8 +530,19 @@ pub type Create<'a> =
 const STATUS: &str = "snowmappy_status";
 const DAYS_WRITTEN: &str = "snowmappy_days_written";
 
-/// Replace a small file in one step: a temporary file, forced to disk, renamed over it. On
-/// Windows the rename fails while a reader has the old file open, so it is tried again.
+/// Rename a file or a folder. On Windows this is refused while another program has the file, or a
+/// file of the folder, open: often a reader or an antivirus, for a moment, so it is tried again.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..100 {
+        match std::fs::rename(from, to) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::thread::sleep(std::time::Duration::from_millis(20)),
+            done => return done,
+        }
+    }
+    std::fs::rename(from, to)
+}
+
+/// Replace a small file in one step: a temporary file, forced to disk, renamed over it.
 fn replace(path: &Path, bytes: &[u8]) -> Res<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
@@ -539,15 +550,7 @@ fn replace(path: &Path, bytes: &[u8]) -> Res<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    let mut tries = 0;
-    while let Err(e) = std::fs::rename(&tmp, path) {
-        tries += 1;
-        if tries == 100 || e.kind() != std::io::ErrorKind::PermissionDenied {
-            return Err(e.into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    Ok(())
+    Ok(rename(&tmp, path)?)
 }
 
 fn without(v: &Value, keys: &[&str]) -> Option<Map<String, Value>> {
@@ -579,12 +582,18 @@ fn stored(path: &Path, var: &str, array: &Value, attrs: &Map<String, Value>, gro
     same.then(|| (old_attrs[DAYS_WRITTEN].as_u64().map_or(length, |d| d as usize), length, old_attrs.clone()))
 }
 
+/// Said of a result that a run cannot go on with.
+fn damaged(path: &Path) -> String {
+    format!("{} is missing or damaged, so the run cannot go on with this result: start it again as a new run", path.display())
+}
+
 impl Writer {
     /// Create a `.zarr` folder with coordinates and an empty data variable of `times.len()`
     /// days, and return it with 0. An existing Zarr store at the path is replaced; anything else
-    /// there is an error, so a wrong path never deletes other data. With `resume`, a store left
-    /// by an earlier run of the same job is kept instead, and the number of days it holds is
-    /// returned: the next `write_days` starts there. One that grows takes the new length, and its
+    /// there is an error, so a wrong path never deletes other data; so is a store that another
+    /// program has open, which then stays whole. With `resume`, a store left by an earlier run of
+    /// the same job is kept instead, and the number of days it holds is returned: the next
+    /// `write_days` starts there. One that grows takes the new length, and its
     /// last `RECHECK` days are computed again. On resume, another job's store is an error and is
     /// left as it is.
     pub fn create<T: Out>((path, var, yx, (lat, lon), times, layout, (var_attrs, coord_attrs, mut attrs), resume): Create) -> Res<(Writer, usize)> {
@@ -618,14 +627,17 @@ impl Writer {
         let found = if resume { stored(path, var, &array, &attrs, layout.grow) } else { None };
         if found.is_none() && path.exists() {
             if !path.join("zarr.json").is_file() && !path.join(".zgroup").is_file() {
-                return Err(format!("{} exists and is not a Zarr store; not overwriting it", path.display()).into());
+                return Err(if resume { damaged(&path.join("zarr.json")) } else { format!("{} exists and is not a Zarr store; not overwriting it", path.display()) }.into());
             }
             // a resume replaces nothing but a store just begun: its root has no attributes yet
             let begun = path.join("zarr.json").is_file() && read(&path.join("zarr.json")).is_none_or(|root| root["attributes"].is_null());
             if resume && !begun {
                 return Err(format!("{}: the result does not match this run (another run may have replaced it): nothing was changed", path.display()).into());
             }
-            std::fs::remove_dir_all(path)?;
+            // moved aside in one step, then deleted: one that cannot be moved stays whole
+            let aside = path.with_extension(format!("zarr.old-{}", std::process::id()));
+            rename(path, &aside).map_err(|e| format!("{} cannot be replaced: close the programs that have it open, and check that you may write there ({e})", path.display()))?;
+            let _ = std::fs::remove_dir_all(aside);
         }
         if let Some((_, _, old)) = &found {
             // the same dataset, continued: its id and creation date stay, its history grows
@@ -677,6 +689,15 @@ impl Writer {
         Ok((w, 0))
     }
 
+    /// A result that was moved or deleted while the run worked is not begun again: it would hold
+    /// the last days only.
+    fn still_there(&self) -> Res<()> {
+        if !self.root.join("zarr.json").is_file() {
+            return Err(format!("{} is no longer there: it was moved or deleted while the run worked, or its drive was disconnected. Put it back and resume the run, or start a new one", self.root.display()).into());
+        }
+        Ok(())
+    }
+
     /// Days per block: `write_days` takes one block at a time.
     pub fn block_days(&self) -> usize {
         self.chunk[0]
@@ -705,7 +726,7 @@ impl Writer {
                 }
                 continue;
             }
-            let damaged = || format!("{} is damaged; run the job again without resume", path.display());
+            let damaged = || damaged(&path);
             let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path).map_err(|_| damaged())?;
             let mut index = vec![0u8; self.shard_blocks * per_block];
             file.read_exact(&mut index).map_err(|_| damaged())?;
@@ -776,6 +797,7 @@ impl Writer {
         let chunks: Vec<Option<Vec<u8>>> =
             (0..gy * gx).into_par_iter().map(|i| self.encode(data, i / gx, i % gx)).collect::<Res<_>>()?;
 
+        self.still_there()?;
         let path = self.shard_path(block / self.shard_blocks);
         std::fs::create_dir_all(path.parent().ok_or("no shard folder")?)?;
         let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
@@ -822,6 +844,7 @@ impl Writer {
 
     /// Replace the values of a one-chunk int32 array made by `put`, in one step.
     pub fn set_i32(&self, name: &str, values: &[i32]) -> Res<()> {
+        self.still_there()?;
         let dir = self.root.join(name).join("c");
         std::fs::create_dir_all(&dir)?;
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -829,9 +852,9 @@ impl Writer {
     }
 
     pub fn get_i32(&self, name: &str) -> Res<Vec<i32>> {
-        match Var::open(&self.store, name)?.read_all()? {
-            Raw::I32(v) => Ok(v),
-            _ => Err(format!("{name} must be int32").into()),
+        match Var::open(&self.store, name).and_then(|v| v.read_all()) {
+            Ok(Raw::I32(v)) => Ok(v),
+            _ => Err(damaged(&self.root.join(name)).into()),
         }
     }
 

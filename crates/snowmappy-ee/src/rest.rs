@@ -194,9 +194,9 @@ fn explain(code: u16, said: &str) -> String {
     let said: String = said.chars().take(300).collect();
     let s = said.to_ascii_lowercase();
     let what = if code == 403 && s.contains("not registered") {
-        "this Cloud project is not registered for Earth Engine: register it at https://console.cloud.google.com/earth-engine/configuration (free for non-commercial use), then start again"
+        "this Cloud project is not registered for Earth Engine: register it at https://console.cloud.google.com/earth-engine/configuration (free for non-commercial use), then try again"
     } else if code == 403 && (s.contains("has not been used") || s.contains("disabled")) {
-        "the Earth Engine API is off in this Cloud project: turn it on at https://console.cloud.google.com/apis/library/earthengine.googleapis.com, wait a minute, then start again"
+        "the Earth Engine API is off in this Cloud project: turn it on at https://console.cloud.google.com/apis/library/earthengine.googleapis.com, wait a minute, then try again"
     } else if code == 403 {
         "this Google account may not use this Cloud project with Earth Engine: choose one of your own projects"
     } else if code == 429 {
