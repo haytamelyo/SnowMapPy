@@ -57,7 +57,8 @@ ap.add_argument("--long", default="synth256_1920", help="fixture slow enough on 
 ap.add_argument("--bin", default=str(BENCH.parent / "target/release/snowmappy-mcp"))
 ap.add_argument("--server", nargs=argparse.REMAINDER, help="the command that starts the server, when it is not --bin: `snowmappy mcp` (by its full path) for the Python package's; everything after it belongs to the command, so give it last")
 a = ap.parse_args()
-SERVER = [shutil.which(a.server[0]) or a.server[0], *a.server[1:]] if a.server else [str(Path(a.bin).resolve())]
+# in full: one case starts it in another folder
+SERVER = [os.path.abspath(shutil.which(a.server[0]) or a.server[0]), *a.server[1:]] if a.server else [str(Path(a.bin).resolve())]
 tmp = Path(tempfile.mkdtemp(prefix="snowmcp-"))
 out, jobs = tmp / "out", tmp / "jobs"
 out.mkdir()
