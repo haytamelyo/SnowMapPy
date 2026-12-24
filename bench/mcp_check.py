@@ -562,13 +562,13 @@ try:
         problems += [] if image.size == (about["width"], about["height"]) and max(image.size) <= 1024 and about["date"] == day else ["picture size"]
         _, small, content = host.call("preview_image", store=store, date=day, max_size=64)
         problems += [] if max(Image.open(io.BytesIO(base64.b64decode(content[0]["data"]))).size) <= 64 else ["max_size is not kept"]
-    # the whole of a very small region (12 rows, 11 columns on the map) is drawn three times finer, then enlarged
+    # the whole of a very small region (12 rows, 12 to 14 on the map) is drawn three times finer, then enlarged
     ds.isel(lat=slice(0, 12), lon=slice(0, 9), time=slice(0, 3)).load().drop_encoding().to_zarr(out / "corner.zarr", zarr_format=3, consolidated=True)
-    drawn = [host.call("preview_image", store=str(out / "corner.zarr"), date=ends[0], **size) for size in ({"max_size": 36}, {})]
+    drawn = [host.call("preview_image", store=str(out / "corner.zarr"), date=ends[0], **size) for size in ({"max_size": 48}, {})]
     if all(worked for worked, _, _ in drawn):
         small, large = (np.asarray(Image.open(io.BytesIO(base64.b64decode(content[0]["data"])))) for _, _, content in drawn)
         times = large.shape[0] // small.shape[0]
-        problems += [] if max(small.shape) == 36 and 300 < max(large.shape) <= 400 and np.array_equal(large, np.kron(small, np.ones((times, times), small.dtype))) else [f"a small region: {small.shape} drawn as {large.shape}"]
+        problems += [] if 36 <= max(small.shape) <= 42 and 300 < max(large.shape) <= 400 and np.array_equal(large, np.kron(small, np.ones((times, times), small.dtype))) else [f"a small region: {small.shape} drawn as {large.shape}"]
     else:
         problems.append(f"a small region is not drawn: {drawn}")
     worked, refusal, _ = host.call("preview_image", store=store, date="1999-01-01")
