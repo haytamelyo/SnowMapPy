@@ -538,7 +538,7 @@ fn a_whole_run_from_the_stand_in_server() {
     let layout = snowmappy_core::store::Layout { chunk: [32, 64, 64], zstd_level: 3, time_last: false, grow: false };
     let opt = Options {
         method: Method::Nearest, spatial: Spatial::ElevationMean, threads: 2, layout, crs: "EPSG:4326", projection: None,
-        roi_name: "test", var_name: snowmappy_core::store::VAR, counters_csv: true, resume: false,
+        roi_name: "test", id: None, var_name: snowmappy_core::store::VAR, counters_csv: true, resume: false,
         checkpoint: std::time::Duration::ZERO, progress: Some(&progress),
     };
     run::<half::f16>(&earth, &dir.join("out"), "run", &opt).unwrap();
@@ -581,7 +581,7 @@ fn a_run_stopped_and_resumed() {
         let layout = snowmappy_core::store::Layout { chunk: [32, 64, 64], zstd_level: 3, time_last: false, grow: false };
         let opt = Options {
             method: Method::Nearest, spatial: Spatial::ElevationMean, threads: 2, layout, crs: "EPSG:4326", projection: None,
-            roi_name: "test", var_name: snowmappy_core::store::VAR, counters_csv: true, resume,
+            roi_name: "test", id: None, var_name: snowmappy_core::store::VAR, counters_csv: true, resume,
             checkpoint: std::time::Duration::ZERO, progress: Some(&progress),
         };
         run::<half::f16>(&earth, &dir.join("out"), name, &opt).is_ok()

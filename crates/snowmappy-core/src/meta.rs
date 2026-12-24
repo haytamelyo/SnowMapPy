@@ -48,6 +48,8 @@ pub struct Run<'a> {
     /// The description of a CRS other than EPSG:4326 (see `pipeline::Options::projection`).
     pub projection: Option<&'a Value>,
     pub roi_name: &'a str,
+    /// The identity of the dataset, unless a new one is to be made up.
+    pub id: Option<&'a str>,
     pub dtype: &'a str,
     pub layout: Layout,
     pub lat: &'a [f64],
@@ -190,7 +192,7 @@ pub fn global(r: &Run) -> Map<String, Value> {
             window (3 days before, the current day, 2 days after)."),
         "keywords": "EARTH SCIENCE > CRYOSPHERE > SNOW/ICE > SNOW COVER, EARTH SCIENCE > TERRESTRIAL HYDROSPHERE > SNOW/ICE > SNOW COVER, MODIS, NDSI, gap-filling",
         "keywords_vocabulary": "GCMD Science Keywords",
-        "id": uuid4(),
+        "id": r.id.map_or_else(uuid4, str::to_owned),
         "product_version": VERSION,
         "processing_level": "L3 gap-filled",
         "source": source,

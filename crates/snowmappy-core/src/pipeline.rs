@@ -47,13 +47,16 @@ pub struct Options<'a> {
     /// of the grid in degrees). The Python package fills it with pyproj.
     pub projection: Option<&'a serde_json::Value>,
     pub roi_name: &'a str,
+    /// The `id` a new result gets, for a caller that must know its own again; by default a random one.
+    pub id: Option<&'a str>,
     /// Name of the data variable in the output (`store::VAR` unless the caller's data say otherwise).
     pub var_name: &'a str,
     pub counters_csv: bool,
     /// Go on from the last complete block of a store that an earlier run of the same job left
     /// unfinished (same inputs, options and layout), or make it if there is none; with a layout
     /// that grows, a finished store goes on to the new end of the series. The store of another
-    /// job is an error (`store::Writer::create`). Without it, a store at the output path is replaced.
+    /// job is an error (`store::Writer::create`). Without it, a store at the output path is replaced
+    /// once the new one has its first days on disk.
     pub resume: bool,
     /// The state of the output (data, counters, days written) is forced to disk when a block
     /// is finished and this much time has passed since the last time: what a crash can cost
@@ -92,13 +95,15 @@ pub struct Timings {
 }
 
 /// Make the output days `from..to`, written since the last call, safe against a crash: the
-/// data, then the counters, then the root that says how many days are there.
-fn save(writer: &Writer, counts: &[Counts], from: usize, to: usize) -> Res<()> {
+/// data, then the counters, then the root that says how many days are there. With the first ones
+/// the store takes the place of the result it replaces.
+fn save(writer: &mut Writer, counts: &[Counts], from: usize, to: usize) -> Res<()> {
     writer.sync_days(from, to)?;
     for (name, _, field) in COUNTERS {
         writer.set_i32(name, &counts.iter().map(|c| *field(&mut c.clone())).collect::<Vec<_>>())?;
     }
-    writer.checkpoint(Some(to))
+    writer.checkpoint(Some(to))?;
+    writer.settle()
 }
 
 /// Run from cached raw stores (`MOD.zarr`, `MOD_class.zarr`, optional `MYD.zarr` and
@@ -145,6 +150,7 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
         crs: opt.crs,
         projection: opt.projection,
         roi_name: opt.roi_name,
+        id: opt.id,
         dtype: T::NAME,
         layout: opt.layout,
         lat,
@@ -168,7 +174,7 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
     let (var, yx) = (opt.var_name, meta::yx(opt.projection));
     // `done` output days are already in the store (0 unless resuming)
     let path = out_dir.join(format!("{name}.zarr"));
-    let (writer, done) = Writer::create::<T>((&path, var, yx, (lat, lon), &times, opt.layout, attrs(&run)?, opt.resume))?;
+    let (mut writer, done) = Writer::create::<T>((&path, var, yx, (lat, lon), &times, opt.layout, attrs(&run)?, opt.resume))?;
     let mut counts = vec![Counts::default(); n_out];
     if done == 0 {
         let n_roi = outside.iter().filter(|o| !**o).count() as i32;
@@ -178,13 +184,13 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
         }
         writer.checkpoint(Some(0))?;
     } else {
-        for (name, long_name, field) in COUNTERS {
+        for (name, _, field) in COUNTERS {
             let mut stored = writer.get_i32(name)?;
             counts.iter_mut().zip(&stored).for_each(|(c, v)| *field(c) = *v);
             // a store that grows: its counters take the new length
             if stored.len() != n_out {
                 stored.resize(n_out, 0);
-                writer.put(name, &["time"], stored, data_type::int32(), 0i32, meta::counter(long_name))?;
+                writer.set_i32(name, &stored)?;
             }
         }
         // the root's copy of the arrays' metadata, at their new lengths
@@ -234,14 +240,14 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
 
         // Asks the caller whether to go on, with output days 0..o computed; a stop first saves
         // what is written since `saved`. With every day saved there is nothing left to stop.
-        let go_on = |o: usize, saved: usize, counts: &[Counts]| -> Res<()> {
+        let go_on = |writer: &mut Writer, o: usize, saved: usize, counts: &[Counts]| -> Res<()> {
             let written = if o == n_out { o } else { o / block_days * block_days };
             let now = Progress { ingested: ingested.load(Relaxed), computed: o, written, days_in: n_in, days_out: n_out };
             if opt.progress.is_none_or(|go_on| go_on(now)) || o == n_out {
                 return Ok(());
             }
             if written > saved {
-                save(&writer, counts, saved, written)?;
+                save(writer, counts, saved, written)?;
             }
             Err("stopped on request; the output can be resumed".into())
         };
@@ -255,7 +261,7 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
                 // while the next day is on its way (a download), the caller can still stop the run
                 match rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(frame) => ring.push_back(frame?),
-                    Err(mpsc::RecvTimeoutError::Timeout) => go_on(o, saved.0, &counts)?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => go_on(&mut writer, o, saved.0, &counts)?,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Err("ingest stopped".into()),
                 }
             }
@@ -284,13 +290,13 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
             if o % block_days == 0 || o == n_out {
                 let (first, t) = ((o - 1) / block_days * block_days, Instant::now());
                 pool.install(|| writer.write_days(first, &block[..(o - first) * npx]))?;
-                if o == n_out || saved.1.elapsed() >= opt.checkpoint {
-                    save(&writer, &counts, saved.0, o)?;
+                if o == n_out || writer.unsettled() || saved.1.elapsed() >= opt.checkpoint {
+                    save(&mut writer, &counts, saved.0, o)?;
                     saved = (o, Instant::now());
                 }
                 spent.write += t.elapsed().as_secs_f64();
             }
-            go_on(o, saved.0, &counts)?;
+            go_on(&mut writer, o, saved.0, &counts)?;
         }
         drop(rx); // nothing more is needed: lets the ingest end if it still holds frames
         spent.ingest = ingest.join().map_err(|_| "ingest thread panicked")?;

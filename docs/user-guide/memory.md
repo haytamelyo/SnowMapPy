@@ -70,7 +70,7 @@ Results are stored in `float16` by default:
 
     - The computation always runs in float64; `output_dtype` sets the type stored on disk and the size of the block of output days held before it is written
     - Whole NDSI values (0 to 100) lose nothing in float16
-    - `uint8` was 21 to 23 % smaller than float16 on the synthetic test sets
+    - `uint8` was 10 to 16 % smaller than float16 on three real outputs
 
 ### 4. Compressed, Sharded Store
 

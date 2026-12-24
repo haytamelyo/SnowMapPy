@@ -14,7 +14,8 @@ grown and `check` run, as when Earth Engine has new days. Checked:
   4. a missing result fails its update without a new download, and is not tried again while
      missing; put back, it is not tried again
      until the source has new days; resumed, it counts from the last complete result and clears
-     the error of an earlier check;
+     the error of an earlier check; an update goes on from what one killed while it gave the
+     counters their new length has left;
   5. grown to the whole fixture, the run passes both output checks and keeps its id and creation date;
      a run with `until` stops on that day and reads finished; a result that does not match its
      run is left untouched;
@@ -27,8 +28,8 @@ grown and `check` run, as when Earth Engine has new days. Checked:
      that store is gone; `fsc --job` is refused while the run waits to add days;
   8. refused with saved inputs: until without follow, until before the first output day, end
      with follow, a day its month does not have;
-  9. a run that is not kept up to date, resumed onto a result kept up to date, fails and leaves
-     it untouched;
+  9. a run that is not kept up to date is not resumed onto a result kept up to date, which stays
+     untouched;
  10. a run whose until + 2 has no Terra image reads finished once checked, and is not started again;
  11. an input day changed after it was used (an image Earth Engine adds late) is taken in by the
      next update (its last stored days are computed again): the result equals a fresh run;
@@ -295,7 +296,12 @@ try:
     c.write_text(json.dumps({**json.loads(c.read_text()), "error": {"kind": "other", "message": "stale", "at": 0}}))
     ok(jobs, "resume", M)
     step("failed update resumed", updated(wait(jobs, M), 260) + checked(260) + same_as_fresh(260), f"{lines[-1]['days']} days")
-    step("update after a resumed one", grown(300), f"{lines[-1]['days']} days")
+    # an update killed while it gave the counters their new length: one of them has it, without the values
+    counter = result / "n_filled_spatial" / "zarr.json"
+    array = json.loads(counter.read_text())
+    array["shape"] = array["chunk_grid"]["configuration"]["chunk_shape"] = [size(last(300))]
+    counter.write_text(json.dumps(array, indent=2), newline="\n")
+    step("update after a resumed one, and after one killed on the way", grown(300), f"{lines[-1]['days']} days")
 
     # 3b. an update stopped once it has begun: it has cut the result back to whole blocks by then,
     # and stops only when the days the result held are there again
@@ -372,9 +378,8 @@ try:
     F = ok(old_jobs, "start", "--from-cached", str(inp), "--out", str(out / "R"), "--follow", "--overwrite")["id"]
     p += [] if wait(old_jobs, F)["state"] == "done" else ["the run kept up to date did not finish"]
     untouched = tree(out / "R")
-    ok(old_jobs, "resume", J)
-    s = wait(old_jobs, J)
-    p += [] if s["state"] == "failed" and "does not match" in (s.get("error") or "") and tree(out / "R") == untouched else [f"resumed: {s['state']} {s.get('error')}"]
+    code, answer = call(old_jobs, "resume", J)
+    p += [] if code != 0 and "kept up to date by the run" in answer and tree(out / "R") == untouched else [f"resumed: {answer}"]
     step("an old run resumed onto a result kept up to date", p)
 
     # 10. until + 2 has no Terra image: the run ends the day before until, and reads finished

@@ -232,6 +232,35 @@ try:
         problems += [] if "a link to another place" in said else [f"a link at {folder}: {said}"]
         os.unlink(led / folder)
     step("a result that leads elsewhere is refused", not problems, "; ".join(problems) or "5 names of its array, and a link at 3 depths")
+
+    # a result that was moved, or copied only in part, or whose files are damaged, never opens as a good one
+    problems, data = [], f"{VAR}/c/0/0/0"
+
+    def turned(path: Path) -> None:
+        raw = bytearray(path.read_bytes())
+        raw[len(raw) * 3 // 4] ^= 4  # one bit of the stored values
+        path.write_bytes(raw)
+
+    def huge(path: Path) -> None:
+        node = json.loads(path.read_text(encoding="utf-8"))
+        node["shape"] = [10**15]
+        path.write_text(json.dumps(node), encoding="utf-8")
+
+    for what, name, change in [
+        ("without its data file", data, Path.unlink),
+        ("with a data file cut short", data, lambda path: os.truncate(path, path.stat().st_size * 6 // 10)),
+        ("with one bit turned", data, turned),
+        ("without a coordinate", "lat/zarr.json", Path.unlink),
+        ("with a coordinate of an absurd size", "lat/zarr.json", huge),
+    ]:
+        shutil.copytree(good, tmp / "bad.zarr")
+        change(tmp / "bad.zarr" / name)
+        said = call("region", str(tmp / "bad.zarr"), json.dumps({"threshold": 0.4}), ok=False)
+        problems += [] if "is damaged or was copied only in part" in said and str(tmp / "bad.zarr") in said else [f"a result {what}: {said[-200:]}"]
+        shutil.rmtree(tmp / "bad.zarr")
+    said = call("info", str(tmp / "moved.zarr"), ok=False)
+    problems += [] if "it may have been moved" in said else [f"a result that was moved: {said}"]
+    step("a damaged result never opens as a good one", not problems, "; ".join(problems) or "5 kinds of damage, and a result that is gone")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 sys.exit(1 if failed else 0)

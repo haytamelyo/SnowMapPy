@@ -88,7 +88,7 @@ snowmappy -p PROJECT -s SHAPEFILE --start DATE --end DATE -o OUTPUT [options]
 | `--version` | | Print the version and exit |
 | `-h`, `--help` | | Print the help and exit |
 
-**`--output-dtype uint8`** is opt-in. It stores whole numbers from 0 to 100, with 255 for missing pixels (`_FillValue: 255`, so xarray reads them back as NaN). On the synthetic test sets the store is 21 to 23 % smaller than `float16`. It is only accepted with `-i nearest`: with `linear` or `cubic` the run is refused before any download. If a value is not a whole number, the run stops with an error, because SnowMapPy never rounds values. `float16` remains the default.
+**`--output-dtype uint8`** is opt-in. It stores whole numbers from 0 to 100, with 255 for missing pixels (`_FillValue: 255`, so xarray reads them back as NaN). On three real outputs the store is 10 to 16 % smaller than with `float16`, and the values are the same. It is only accepted with `-i nearest`: with `linear` or `cubic` the run is refused before any download. If the result holds a value that is not a whole number, the run stops with an error: nothing is rounded. `float16` remains the default.
 
 **`--save-original`** streams the original data to Zarr as they arrive. Gap-filling then reads these saved copies, so nothing is downloaded twice.
 
@@ -163,7 +163,7 @@ snowmappy mcp [--allow-dir FOLDER]... [--jobs FOLDER]
 | `--allow-dir FOLDER` | `SnowMapPy` in your home folder (created if missing) | A folder whose files the assistant may read and write. Repeat the option to allow more folders. Shapefiles, saved inputs and results must be inside one of them |
 | `--jobs FOLDER` | `SNOWMAPPY_JOBS` if set; otherwise `%LOCALAPPDATA%\SnowMapPy\jobs` on Windows and `~/.local/share/SnowMapPy/jobs` elsewhere | The folder where runs are kept |
 
-`snowmappy mcp --help` prints these options. `python -P -m SnowMapPy.mcp` takes the same options and starts a little faster, because it skips the imports of the command line (`-P` keeps Python from loading modules out of the folder the server is started in). An `--allow-dir` folder that is not there (a drive that is not connected) is left out, with a line on standard error; the server ends with an error for an unknown option, or when none of its folders is there.
+`snowmappy mcp --help` prints these options. `python -P -m SnowMapPy.mcp` takes the same options and starts a little faster, because it skips the imports of the command line (`-P` keeps Python from loading modules out of the folder the server is started in). An `--allow-dir` folder that is not there (a drive that is not connected) is left out until the next start, with a line on standard error. When none of them is there, the server starts all the same and tells the assistant so. An unknown option ends it with an error.
 
 #### Host Configuration
 
@@ -315,4 +315,4 @@ Each year gets its own store (`snow_cover_2015.zarr`, `snow_cover_2016.zarr` and
 | 1 | Error: a required option is missing, the shapefile was not found, a date is not in `YYYY-MM-DD` format, processing failed (the message is printed), the wizard was cancelled with ++ctrl+c++, or the wizard's start date was not before its end date |
 | 2 | Invalid command line: an unknown option, an option without its value, or a value that is not one of the choices |
 
-`snowmappy mcp` exits with 1 and a message for an unknown option, an option without its folder, or when none of its `--allow-dir` folders is there.
+`snowmappy mcp` exits with 1 and a message for an unknown option or an option without its folder.

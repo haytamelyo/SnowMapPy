@@ -15,7 +15,7 @@ SnowMapPy writes its result as a **Zarr v3** store, `<output_path>/<file_name>.z
 | **Chunked storage** | Read one day or one pixel's time series without reading the whole store |
 | **Compression** | zstd on every chunk; chunks that are entirely missing are not written |
 | **Few files** | At most 19 files while the data fit in one shard file |
-| **Checksums** | A crc32c checksum on every chunk detects damaged files |
+| **Checksums** | Every chunk carries one (those of the snow cover two: zstd's own and a crc32c), so reading a damaged file gives an error, not wrong values |
 | **Lazy loading** | xarray and Dask read only what a computation needs |
 
 Chunks are 32 days x 64 x 64 px, stored in one shard file of up to 131,072 chunks (about 36 years of a 900 x 1,300 px region); a larger store is split along time into further shard files. On three real outputs (one year and two four-month periods), the store is 45 to 76 % smaller than with SnowMapPy 0.0.1 and holds 18 files, where 0.0.1 wrote one file per chunk (126 to 369 files).
@@ -161,7 +161,7 @@ What a value means:
 | `float32`, `float64` | float32, float64 | NaN |
 | `uint8` (opt-in, `nearest` only) | whole numbers 0 to 100 | 255, with `_FillValue: 255`, so xarray reads it back as NaN |
 
-`uint8` is refused before any work with `linear` or `cubic`, and a value that is not a whole number stops the run with an error: nothing is ever rounded. It was 21 to 23 % smaller than float16 on the synthetic test sets. xarray decodes a `uint8` store to float32 with NaN for missing pixels.
+`uint8` is refused before any work with `linear` or `cubic`, and a result with a value that is not a whole number stops the run with an error: nothing is rounded. On three real outputs it was 10 to 16 % smaller than float16, with the same values. xarray decodes a `uint8` store to float32 with NaN for missing pixels.
 
 ### Coordinates
 

@@ -20,7 +20,8 @@ its own jobs folder. Checked, through the protocol only:
      its project, a new token when one is refused, a sign-in that holds while Google cannot be
      reached or is busy, and what is said when it is missing, has no project or has ended (a
      stand-in for the library, for Google and for Earth Engine, on this computer); and that a run
-     loads no module of the folder the server was started in;
+     loads no module of the folder the server was started in, and a region file that names a grid on
+     the web makes nobody ask for it;
   4. `summarize_output` equals what xarray computes for the same months, the snowiest day of each
      and its area under snow included;
   5. `preview_image` is a PNG of the right size, `pixel_series` equals the stored values and counts
@@ -30,7 +31,9 @@ its own jobs folder. Checked, through the protocol only:
   7. a job started through the server goes on after the server is closed;
   8. no answer is larger than the limit;
   9. `--help` prints the options, and an unknown option or one without its folder is refused;
- 10. an allowed folder that is gone does not take the others away; none left ends the server.
+ 10. an allowed folder that is gone, before the server starts or while it runs, does not take the
+     others away, and a run whose result or inputs are in it is told so; an empty name is no
+     folder; with none left the server starts all the same and says so.
 Exit 0 only if everything passes.
 """
 import argparse
@@ -149,6 +152,13 @@ class EarthEngine(BaseHTTPRequestHandler):
     asked = []  # the requests to Earth Engine: their path, token and project
     google = "up"  # or "away" (no answer), "busy" (503), "ended" (the sign-in)
     given = turned_away = 0  # tokens given, requests for one that got none
+    grids = []  # requests for a file, which no run makes
+
+    def do_GET(self):
+        self.grids.append(self.path)
+        self.send_error(404)
+
+    do_HEAD = do_GET
 
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
@@ -273,6 +283,16 @@ def usual_sign_in(host: Host) -> list:
     problems += [] if status["state"] == "cancelled" and not (out / "stopped-early" / "out.zarr").exists() else [f"stopped while it connects: {status}"]
     shutil.rmtree(jobs / started["job_id"])
 
+    # a region file that names a grid on the web
+    for part in ("shp", "shx", "dbf"):
+        shutil.copy(out / f"square.{part}", out / f"web.{part}")
+    (out / "web.prj").write_text(f"+proj=utm +zone=29 +ellps=intl +nadgrids=http://127.0.0.1:{earth_engine.server_port}/a.gsb +units=m +no_defs")
+    worked, answer, _ = host.call("start_job", **{**region, "shapefile": str(out / "web.shp")}, out_dir=str(out / "web"))
+    if worked:
+        follow(host, answer["job_id"], ended)
+        shutil.rmtree(jobs / answer["job_id"])
+    problems += [] if not EarthEngine.grids else [f"a region file made the program ask for {EarthEngine.grids}: {answer}"]
+
     # the first token is refused as expired, then a new one is asked for
     for name, google in (("download", "up"), ("download-connection-lost", "away")):
         EarthEngine.google = google
@@ -291,6 +311,16 @@ def usual_sign_in(host: Host) -> list:
     EarthEngine.answer = refuse
     problems += [] if not (trap / "ran.txt").exists() else ["a run loaded a module of the folder the server was started in"]
     return problems
+
+
+def link_folder(there: Path, link: Path) -> None:
+    """Make `link` a second name of the folder `there`."""
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(there), str(link))
+    else:
+        os.symlink(there, link)
 
 
 ended = lambda s: s["state"] in ("done", "failed", "cancelled", "interrupted")
@@ -378,15 +408,28 @@ try:
     # a computer that is not there (192.0.2.0/24 is kept for examples): asked, it would take 20 s to say so
     began = time.monotonic()
     refusals["a folder on another computer"] = host.call("summarize_output", store=r"\\192.0.2.1\snow\out.zarr")
+    refusals["the same in Windows' own spelling"] = host.call("summarize_output", store=r"\??\UNC\192.0.2.1\snow\out.zarr")
     took = time.monotonic() - began
+    # saved inputs that lead out of the allowed folders by a link inside them
+    (out / "led").mkdir()
+    link_folder(Path(short) / "MOD.zarr", out / "led" / "MOD.zarr")
+    refusals["saved inputs with a link in them"] = host.call("validate_job", from_cached=str(out / "led"), out_dir=str(out))
+    # and a run that another program started on them
+    (jobs / "linked-1").mkdir()
+    (jobs / "linked-1" / "job.json").write_text(json.dumps({"from_cached": str(out / "led"), "out_dir": str(out), "name": "linked"}))
+    (jobs / "linked-1" / "status.json").write_text(json.dumps({"state": "failed", "heartbeat": 0}))
+    refusals["a run that reads them"] = host.call("resume_job", job_id="linked-1")
+    shutil.rmtree(jobs / "linked-1")
+    os.unlink(out / "led" / "MOD.zarr")
     accepted = [why for why, (worked, _, _) in refusals.items() if worked]
-    vague = [why for why in ("inputs outside", "region outside", "output outside", "output through ..", "new output folder through ..", "result outside", "a folder on another computer") if "may use" not in str(refusals[why][1])]
+    vague = [why for why in ("inputs outside", "region outside", "output outside", "output through ..", "new output folder through ..", "result outside", "a folder on another computer", "the same in Windows' own spelling") if "may use" not in str(refusals[why][1])]
     worked, listed, _ = host.call("list_jobs")
     problems = [f"accepted: {accepted}"] * bool(accepted) + [f"no reason given: {vague}"] * bool(vague) + ([] if len(listed) == known else ["a refused job was started"])
     problems += [] if not os.listdir(outside) and not (tmp / "elsewhere").exists() else ["something was written outside"]
     problems += [f"{why}: {refusals[why][1]}" for why in ("inputs saved in metres", "inputs saved on another datum") if "other than EPSG:4326" not in str(refusals[why][1])]
     for why, words in {"a setting it does not have": "unknown field `interpolation`", "dates with saved inputs": "from their first day to their last", "a name Windows cannot use": "leave out",
-                       "a state no job has": "queued, computing, done", "a day its month does not have": "must be a date", "existing result": "is then lost"}.items():
+                       "a state no job has": "queued, computing, done", "a day its month does not have": "must be a date", "existing result": "is then lost",
+                       "saved inputs with a link in them": "a link to another place", "a run that reads them": "may not use"}.items():
         problems += [] if words in str(refusals[why][1]) else [f"{why}: {refusals[why][1]}"]
     problems += [] if took < 2 else [f"a folder on another computer was looked for: {took:.0f} s"]
     # a run that downloads, refused when it could only fail in its worker, with what to do instead
@@ -401,7 +444,7 @@ try:
         (tmp / "library" / "ee").mkdir(parents=True)
         (tmp / "library" / "ee" / "__init__.py").write_text(LIBRARY, encoding="utf-8")
         here = f"http://127.0.0.1:{earth_engine.server_port}"
-        env, why = {"PYTHONPATH": os.pathsep.join([str(tmp / "library"), *filter(None, [os.environ.get("PYTHONPATH")])]), "SNOWMAPPY_EE_URL": here, "STAND_IN": here}, "not ready"
+        env, why = {"PROJ_NETWORK": "ON", "PYTHONPATH": os.pathsep.join([str(tmp / "library"), *filter(None, [os.environ.get("PYTHONPATH")])]), "SNOWMAPPY_EE_URL": here, "STAND_IN": here}, "not ready"
     else:
         env, why = {"SNOWMAPPY_OAUTH_CLIENT_ID": "", "SNOWMAPPY_OAUTH_CLIENT_SECRET": ""}, "not available"
     # the folder an assistant works in may hold a module with the name of one the runs need
@@ -454,7 +497,7 @@ try:
     theirs = job_program("start", "--from-cached", short, "--out", outside)["id"]
     for tool in ("job_status", "cancel_job", "resume_job"):
         worked, refusal, _ = host.call(tool, job_id=theirs)
-        problems += [] if not worked and "may use" in refusal else [f"{tool} on a job outside the allowed folders: {refusal}"]
+        problems += [] if not worked and "may not use" in refusal and Path(outside).name not in refusal else [f"{tool} on a job outside the allowed folders: {refusal}"]
     problems += [] if theirs not in str(host.call("list_jobs")[1]) else ["a job outside the allowed folders is listed"]
     end = time.monotonic() + 60
     while not ended(theirs_now := job_program("status", theirs)) and time.monotonic() < end:
@@ -472,7 +515,10 @@ try:
     for tool, ask in (("job_status", {"job_id": ours}), ("list_jobs", {})):
         worked, told, _ = host.call(tool, **ask)
         problems += [] if worked and ours in str(told) and Path(outside).name not in str(told) and "not found in" in str(told) and "not brought up to date" in str(told) else [f"{tool} names a place outside: {told}"]
-    step("refusals", problems, f"{len(refusals) + 7} refused; Earth Engine here: {earth.get('earth_engine') if isinstance(earth, dict) else '?'}")
+    for tool in ("cancel_job", "resume_job"):
+        worked, refusal, _ = host.call(tool, job_id=ours)
+        problems += [] if not worked and "may not use" in refusal and Path(outside).name not in refusal else [f"{tool} on a job with inputs elsewhere: {refusal}"]
+    step("refusals", problems, f"{len(refusals) + 9} refused; Earth Engine here: {earth.get('earth_engine') if isinstance(earth, dict) else '?'}")
     shutil.rmtree(outside, ignore_errors=True)
 
     # 4. the summary against xarray
@@ -516,13 +562,13 @@ try:
         problems += [] if image.size == (about["width"], about["height"]) and max(image.size) <= 1024 and about["date"] == day else ["picture size"]
         _, small, content = host.call("preview_image", store=store, date=day, max_size=64)
         problems += [] if max(Image.open(io.BytesIO(base64.b64decode(content[0]["data"]))).size) <= 64 else ["max_size is not kept"]
-    # the whole of a very small region is enlarged, each pixel to a square
+    # the whole of a very small region (12 rows, 11 columns on the map) is drawn three times finer, then enlarged
     ds.isel(lat=slice(0, 12), lon=slice(0, 9), time=slice(0, 3)).load().drop_encoding().to_zarr(out / "corner.zarr", zarr_format=3, consolidated=True)
-    drawn = [host.call("preview_image", store=str(out / "corner.zarr"), date=ends[0], **size) for size in ({"max_size": 16}, {})]
+    drawn = [host.call("preview_image", store=str(out / "corner.zarr"), date=ends[0], **size) for size in ({"max_size": 36}, {})]
     if all(worked for worked, _, _ in drawn):
         small, large = (np.asarray(Image.open(io.BytesIO(base64.b64decode(content[0]["data"])))) for _, _, content in drawn)
         times = large.shape[0] // small.shape[0]
-        problems += [] if 300 < max(large.shape) <= 400 and np.array_equal(large, np.kron(small, np.ones((times, times), small.dtype))) else [f"a small region: {small.shape} drawn as {large.shape}"]
+        problems += [] if max(small.shape) == 36 and 300 < max(large.shape) <= 400 and np.array_equal(large, np.kron(small, np.ones((times, times), small.dtype))) else [f"a small region: {small.shape} drawn as {large.shape}"]
     else:
         problems.append(f"a small region is not drawn: {drawn}")
     worked, refusal, _ = host.call("preview_image", store=store, date="1999-01-01")
@@ -602,18 +648,47 @@ try:
         problems += [] if said.returncode != 0 and "unknown option" in said.stderr and not said.stdout else [f"{wrong}: exit {said.returncode}, {said.stderr[:80]!r}"]
     step("--help, and options it does not know", problems)
 
-    # 10. a folder that is gone (a drive taken out) is left out; with none left the server says so and ends
-    gone, some = tmp / "gone", None
+    # 10. a folder that is gone (a drive taken out), before the server starts and while it runs, is
+    # left out and said; with none left the server starts all the same
+    gone, unplugged, some = tmp / "gone", tmp / "unplugged", None
+    shutil.copytree(short, tmp / "drive" / "inputs")
+    link_folder(tmp / "drive", unplugged)
+    runs = [job_program("start", "--from-cached", *where)["id"] for where in ((short, "--out", str(gone)), (short, "--out", str(unplugged)), (str(unplugged / "inputs"), "--out", str(out / "fed")))]
+    in_it, on_it, fed = runs
+    end = time.monotonic() + 60
+    while not all(ended(job_program("status", run)) for run in runs) and time.monotonic() < end:
+        time.sleep(0.2)
+    shutil.rmtree(gone)
     try:
-        some = Host(folders=(gone, out))
-        problems = [] if [Path(f) for f in some.call("describe_options")[1]["allowed_folders"]] == [out.resolve()] else ["the folder that is there is not the only one allowed"]
+        some = Host(folders=(gone, "", BENCH / "fixtures", unplugged, out, out / "later"))
+        here = [(BENCH / "fixtures").resolve(), out.resolve()]
+        told = lambda: (some.call("describe_options")[1], {run["job_id"]: run for run in some.call("list_jobs")[1]})
+        options, listed = told()
+        problems = [] if [Path(f) for f in options["allowed_folders"]] == [here[0], (tmp / "drive").resolve(), here[1]] and listed[on_it]["result"] else [f"before the drive is out: {options['allowed_folders']}, {listed.get(on_it)}"]
+        os.unlink(unplugged)
+        options, listed = told()
+        problems += [] if [Path(f) for f in options["allowed_folders"]] == here and options["allowed_folders_not_there_now"] == [str(gone), str(unplugged), str(out / "later")] else [f"the folders there now: {options['allowed_folders']}, not there: {options['allowed_folders_not_there_now']}"]
+        for folder, run in ((gone, in_it), (unplugged, on_it)):
+            for tool in ("job_status", "resume_job"):
+                worked, said, _ = some.call(tool, job_id=run)
+                problems += [] if not worked and f"{folder} is not there now" in said else [f"{tool} on a run in {folder.name}: {said}"]
+            problems += [] if f"{folder} is not there now" in listed.get(run, {}).get("error", "") else [f"list_jobs, a run in {folder.name}: {listed.get(run)}"]
+        worked, said, _ = some.call("job_status", job_id=fed)
+        problems += [] if worked and said["request"]["from_cached"] == str(unplugged / "inputs") else [f"a run whose inputs are in it: {said}"]
+        worked, said, _ = some.call("validate_job", from_cached=short, out_dir=str(out / "later"))
+        problems += [] if worked else [f"a folder that is not made yet, inside one that is allowed: {said}"]
     except (queue.Empty, OSError):
         problems = ["a folder that is gone stopped the server"]
     finally:
         if some:
             some.close()
-    said = subprocess.run([*SERVER, "--allow-dir", str(gone)], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-    problems += [] if said.returncode != 0 and "none of the folders" in said.stderr else [f"no folder left: exit {said.returncode}, {said.stderr[:120]!r}"]
+    alone = Host(folders=(gone,))
+    for tool, ask in (("summarize_output", {"store": store}), ("start_job", {"from_cached": short, "out_dir": str(out)}), ("list_jobs", {})):
+        worked, said, _ = alone.call(tool, **ask)
+        problems += [] if not worked and "none of the folders" in said and str(gone) in said else [f"{tool} with no folder left: {said}"]
+    options = alone.call("describe_options")[1]
+    problems += [] if options["allowed_folders"] == [] and options["allowed_folders_not_there_now"] == [str(gone)] else [f"no folder left: {options['allowed_folders']}, {options['allowed_folders_not_there_now']}"]
+    alone.close()
     step("an allowed folder that is gone", problems)
 finally:
     try:

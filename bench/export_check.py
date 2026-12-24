@@ -329,6 +329,11 @@ p += q + ([] if three["id"] != one["id"] and "date_modified" not in three else [
 before = meta(tmp / f"{first.stem}_FSC.zarr")["attributes"]["id"]
 again, q = fsc_zarr(first, tmp / f"{first.stem}_FSC.zarr", line)
 p += q + ([] if again["id"] != before else ["the store of a result that does not grow: not replaced"])
+table = first.with_name(f"{first.stem}_pixel_counters.csv")
+counters = table.read_bytes()
+for _ in range(2):  # at a name like the result's own: the table of counters there is not the one of what is replaced
+    call("fsc", str(first), json.dumps(line), str(first.with_suffix(".fsc")))
+p += [] if table.is_file() and table.read_bytes() == counters else ["the table of the run was deleted with the store that was replaced"]
 step("FSC saved again", p, "continued (same id, one more history line), replaced for another reading, and for a result that does not grow")
 
 # refusals

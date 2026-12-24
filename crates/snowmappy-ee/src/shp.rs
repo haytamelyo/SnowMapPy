@@ -36,6 +36,13 @@ impl Region {
         })?;
         // a .prj is plain text, often in the system's code page; a byte order mark is dropped, as GDAL does
         let prj = String::from_utf8_lossy(prj.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&prj)).into_owned();
+        // a coordinate system may name a grid file: one on another computer is not asked for (two
+        // slashes of either kind lead there, or what Windows writes as \??\; JSON may write a slash
+        // as \u002f or \u005c, which no file of a GIS does)
+        let places = prj.replace('\\', "/").replace("://", "").to_lowercase();
+        if ["//", "/?", "/u002f", "/u005c"].iter().any(|way| places.contains(way)) {
+            return Err("the .prj file of the region names a file on another computer: in QGIS, set the CRS of the layer and export it again".into());
+        }
         let mut features = Vec::new();
         let mut heights = Vec::new();
         let mut at = 100;
@@ -155,4 +162,31 @@ fn inside([x, y]: [f64; 2], ring: &[[f64; 2]]) -> bool {
         }
     }
     odd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Windows offers the person's sign-in to a computer that is asked for a file.
+    #[test]
+    fn a_prj_never_asks_another_computer() {
+        let dir = std::env::temp_dir().join(format!("snowprj-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut header = [0u8; 100];
+        header[..4].copy_from_slice(&9994i32.to_be_bytes());
+        std::fs::write(dir.join("a.shp"), header).unwrap();
+        let grid = |place: &str| format!("+proj=longlat +ellps=intl +nadgrids={place} +type=crs");
+        let extension = r#"GEOGCS["a",EXTENSION["PROJ4_GRIDS","//server/share/g.gsb"]]"#.to_owned();
+        let json = |slashes: &str| format!(r#"{{"$schema": "https://proj.org/schemas/v0.7/projjson.schema.json", "value": "{slashes}server/share/g.gsb"}}"#);
+        for prj in [json(r"\u002F\u002f"), json(r"\u005C\u005c"), grid(r"\\server\share\g.gsb"), grid(r"\??\UNC\server\share\g.gsb"), grid("@//server/share/g.gsb"), grid("a.gsb,//server/share/g.gsb"), grid(r"/\server/share/g.gsb"), extension] {
+            std::fs::write(dir.join("a.prj"), &prj).unwrap();
+            let said = Region::read(&dir.join("a.shp")).err().unwrap().to_string();
+            assert!(said.contains("another computer"), "{prj}: {said}");
+        }
+        std::fs::write(dir.join("a.prj"), json("")).unwrap(); // an address that no file is read from
+        let said = Region::read(&dir.join("a.shp")).err().unwrap().to_string();
+        assert!(said.contains("holds no shape"), "{said}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

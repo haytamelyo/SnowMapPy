@@ -8,6 +8,8 @@ For each fixture (whole-number inputs) x 3 spatial corrections, with `nearest`:
   - the counters CSV must be the golden's, byte for byte, and the metadata check must pass;
   - the stored type must be uint8, with `valid_range` in integers, and the size is printed next
     to the float16 output's.
+The first fixture is also saved again as the package saves its inputs, divided by a scale factor,
+so that a 15 comes back as 15.000001: uint8 must hold the values of the float16 result there too.
 It must refuse to run with `linear` or `cubic`, and on the `--lossy` fixture, whose values are
 not whole numbers (nothing may be rounded silently). Exit 0 only if everything passes.
 """
@@ -78,6 +80,22 @@ for name in a.fixtures:
     failed += bool(problems)
     ratio = f"uint8 {sizes[0] / 1e6:.2f} MB, float16 {sizes[1] / 1e6:.2f} MB ({100 * (1 - sizes[0] / max(sizes[1], 1)):.0f} % smaller)"
     print(f"{name}: {'FAIL ' + '; '.join(problems[:4]) if problems else 'PASS (values, missing pixels and counters equal the golden; ' + ratio + ')'}")
+
+tmp, off, said = Path(tempfile.mkdtemp(prefix="snowu8-")), 0, "values differ"
+for store in (BENCH / "fixtures" / a.fixtures[0]).glob("*.zarr"):
+    whole = xr.open_zarr(store).load().astype(np.float32)
+    for v in whole.data_vars:
+        whole[v].encoding = {"scale_factor": 0.004633127165279166, "_FillValue": np.float32("nan")}
+    whole.to_zarr(tmp / "in" / store.name)
+    off += sum(int((np.isfinite(back) & (back != np.round(back))).sum()) for back in (xr.open_zarr(tmp / "in" / store.name)[v].values for v in [VAR] if v in whole))
+for dtype in ("uint8", "float16"):
+    done = core(str(tmp / "in"), tmp / dtype, "--method", "nearest", "--dtype", dtype)
+    said = done.stderr.strip()[-200:] or said
+same = all((tmp / d / "out.zarr" / VAR / "c").exists() for d in ("uint8", "float16")) and np.array_equal(
+    *(xr.open_zarr(tmp / d / "out.zarr")[VAR].values.astype(np.float64) for d in ("uint8", "float16")), equal_nan=True)
+shutil.rmtree(tmp, ignore_errors=True)
+failed += not (same and off)
+print(f"{a.fixtures[0]} saved with a scale factor ({off} values not whole any more): {'PASS (the values of float16)' if same and off else 'FAIL: ' + said}")
 
 tmp = Path(tempfile.mkdtemp(prefix="snowu8-"))
 done = core(a.lossy, tmp, "--method", "nearest", "--dtype", "uint8")

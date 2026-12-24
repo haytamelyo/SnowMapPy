@@ -30,6 +30,7 @@ computed, how much memory that takes, and how they are stored and described.
   shard file with zstd compression and crc32c checksums, and chunks that are entirely missing are
   not written: a store is at most 19 files while its data fit in one shard file (about 36 years of
   a 900 x 1,300 pixel region), plus one file per further shard (0.0.1 wrote one file per chunk).
+  Every chunk carries its checksums, so that a damaged file gives an error instead of wrong values.
   On three real outputs the store is 45 to 76 % smaller than 0.0.1's and holds 18 files instead
   of 126 to 369. `time` is stored as int32 days since 1970-01-01.
 - The output metadata follows CF-1.13 and ACDD-1.3 and records the processing parameters as

@@ -373,7 +373,7 @@ Measured through the Python function on a 256 x 256 px grid: about 446 MB at 480
 
 - **`float16`** (default, as in 0.0.1): NaN for missing pixels. Whole NDSI values 0 to 100 are stored exactly; the fractional values of `linear` and `cubic` are rounded to float16.
 - **`float32`, `float64`**: on request (`output_dtype`, `--output-dtype`).
-- **`uint8`** (opt-in, `nearest` only): whole numbers 0 to 100, 255 = missing (`_FillValue: 255`, so xarray reads missing pixels back as NaN). It is refused before any work with `linear` or `cubic`, and a value that is not a whole number stops the run with an error: nothing is ever rounded. 21 to 23 % smaller than float16 on the synthetic test sets.
+- **`uint8`** (opt-in, `nearest` only): whole numbers 0 to 100, 255 = missing (`_FillValue: 255`, so xarray reads missing pixels back as NaN). It is refused before any work with `linear` or `cubic`, and a result with a value that is not a whole number stops the run with an error: nothing is rounded. 10 to 16 % smaller than float16 on three real outputs, with the same values.
 - **Coordinates**: `lat` and `lon` (or `y` and `x`) float64, `time` int32.
 - **Counters**: int32.
 - **Returned dataset**: float64, dimensions `(lat, lon, time)`, the values of the saved store.

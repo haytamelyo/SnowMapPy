@@ -56,6 +56,7 @@ fn main() -> snowmappy_core::Res<()> {
         crs: fixture["crs"].as_str().unwrap_or("EPSG:4326"),
         projection: None,
         roi_name: &roi_name,
+        id: None,
         var_name: snowmappy_core::store::VAR,
         counters_csv: true,
         resume: args.iter().any(|a| a == "--resume"),

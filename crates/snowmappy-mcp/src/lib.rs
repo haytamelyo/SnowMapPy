@@ -26,7 +26,7 @@ use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router}
 use serde::Deserialize;
 use serde_json::{Value, json};
 use snowmappy_jobs::Res;
-use snowmappy_jobs::results::{SCALE, Snow, Store};
+use snowmappy_jobs::results::{SCALE, Snow, Store, linked};
 
 /// No answer is longer than this many bytes of text.
 const ANSWER_LIMIT: usize = 100_000;
@@ -43,8 +43,9 @@ const STATES: [&str; 6] = ["queued", "computing", "done", "failed", "cancelled",
 
 struct Server {
     jobs: PathBuf,
-    /// Real paths of the folders this server may read and write in.
-    allowed: Vec<PathBuf>,
+    /// The folders this server may read and write in: as they were given, and their real paths, none
+    /// for one that was not there at the start.
+    folders: Vec<(String, Option<PathBuf>)>,
     /// The command that runs `run` again, to be the worker of a job.
     worker: Vec<OsString>,
 }
@@ -71,7 +72,7 @@ struct Job {
     name: Option<String>,
     /// How gaps are filled over time: `nearest` (default), `linear` or `cubic`.
     method: Option<String>,
-    /// Snow line correction: `elevation_mean` (default), `neighbor_based` or `none`.
+    /// Snowline correction: `elevation_mean` (default), `neighbor_based` or `none`.
     spatial: Option<String>,
     /// Stored type: `float16` (default) or `uint8` (smaller; only with `nearest`).
     dtype: Option<String>,
@@ -191,6 +192,8 @@ fn unfinished(store: &Store, answer: &mut Value) {
     }
 }
 
+/// Said of a run that reads or saves outside the folders of this server: its places are not named.
+const ELSEWHERE: &str = "this run reads or saves in a folder this server may not use: the person can stop or continue it in the SnowMapPy app, or add its folder there on the page Connect an AI assistant";
 /// What auth_status says when this build has no Google sign-in client and was lent no sign-in.
 const NO_SIGN_IN: &str = "this build of SnowMapPy has no Google sign-in, so it cannot download from Earth Engine: runs read inputs saved on disk instead (from_cached), which the person makes with the snowmappy command and --save-original";
 /// What auth_status says when no one is signed in or no project is chosen: with SnowMapPy's own
@@ -223,8 +226,9 @@ fn downloads(request: &Value) -> Res<()> {
 }
 
 /// What the values of a result are: a run's, or those of a store of fractional snow cover.
-fn values_are(store: &Store) -> &'static str {
-    if store.is_fsc() { "fractional snow cover, 0 to 100 percent" } else { "NDSI snow cover, 0 to 100" }
+fn values_are(store: &Store) -> String {
+    let what = if store.is_fsc() { "fractional snow cover, 0 to 100 percent" } else { "NDSI snow cover, 0 to 100" };
+    format!("{what}. Below 1000 m every day is written as 0, whatever the satellites saw: a 0 there does not mean that no snow was seen")
 }
 
 /// A real path as a person writes it, without the prefix Windows gives it.
@@ -249,9 +253,39 @@ fn share(path: &Path) -> Option<[String; 2]> {
 }
 
 impl Server {
-    /// The folders this server may use, as a person writes them.
-    fn folders(&self) -> Vec<String> {
-        self.allowed.iter().map(|dir| shown(dir)).collect()
+    /// Real paths of the folders this server may use.
+    fn allowed(&self) -> impl Iterator<Item = &PathBuf> {
+        self.folders.iter().filter_map(|(_, real)| real.as_ref())
+    }
+
+    /// Those that are there now, as a person writes them, and the others as they were given, as on a
+    /// drive that is not connected. One on another computer is not asked for again: when that is off,
+    /// the answer takes 20 seconds.
+    fn folders(&self) -> (Vec<String>, Vec<&str>) {
+        let (mut here, mut away) = (Vec::new(), Vec::new());
+        for (given, real) in &self.folders {
+            match real.as_ref().filter(|real| share(real).is_some() || Path::new(given).exists()) {
+                Some(real) => here.push(shown(real)),
+                None => away.push(given.as_str()),
+            }
+        }
+        (here, away)
+    }
+
+    /// Said of a path in an allowed folder that is not there now.
+    fn gone(&self, path: &str) -> Option<String> {
+        let (here, away) = self.folders();
+        let within = |dir: &&str| Path::new(&path.to_lowercase()).starts_with(dir.to_lowercase());
+        let folder = match here.is_empty() {
+            true => format!("none of the folders this server may use is there now ({})", away.join(", ")),
+            false => format!("{} is not there now", away.into_iter().find(within)?),
+        };
+        Some(format!("{folder}: the person connects their drive, or chooses folders on the page Connect an AI assistant of the SnowMapPy app, and restarts this assistant"))
+    }
+
+    /// `inside` for a path of a run, which is not named when it is elsewhere.
+    fn of_a_run(&self, path: &str) -> Res<PathBuf> {
+        self.inside(path).map_err(|_| self.gone(path).unwrap_or_else(|| ELSEWHERE.into()).into())
     }
 
     /// A path the assistant gave, if it lies inside the allowed folders. The part of it that
@@ -259,19 +293,19 @@ impl Server {
     /// computer is not even asked whether the path exists, unless an allowed folder is there.
     fn inside(&self, path: &str) -> Res<PathBuf> {
         let given = Path::new(path);
-        let near = share(given).is_none_or(|there| self.allowed.iter().any(|dir| share(dir).as_ref() == Some(&there)));
+        // Windows has spellings of a network path that are not absolute for Rust: they are not asked for either
+        let near = given.is_absolute() && share(given).is_none_or(|there| self.allowed().any(|dir| share(dir).as_ref() == Some(&there)));
         let real = given.ancestors().find(|part| near && part.exists()).and_then(|found| {
             let rest = given.strip_prefix(found).ok()?;
             let plain = rest.components().all(|c| matches!(c, Component::Normal(_)));
             Some(found.canonicalize().ok().filter(|_| plain)?.join(rest))
         });
         match real {
-            Some(real) if given.is_absolute() && self.allowed.iter().any(|dir| real.starts_with(dir)) => Ok(given.to_path_buf()),
-            _ => Err(format!(
+            Some(real) if self.allowed().any(|dir| real.starts_with(dir)) => Ok(given.to_path_buf()),
+            _ => Err(self.gone(path).unwrap_or_else(|| format!(
                 "{path} is not a full path inside the folders this server may use: {}. The person can allow another one: in the SnowMapPy app, on the page Connect an AI assistant, they add the folder, give this assistant the new entry and restart it (without the app: one more --allow-dir for the server).",
-                self.folders().join(", ")
-            )
-            .into()),
+                self.folders().0.join(", ")
+            )).into()),
         }
     }
 
@@ -287,6 +321,9 @@ impl Server {
                 request[key] = json!(self.inside(path)?);
             }
         }
+        if job.from_cached.is_some_and(|inputs| linked(Path::new(&inputs))) {
+            return Err("the folder of saved inputs holds a link to another place: put the inputs themselves there".into());
+        }
         downloads(&request)?;
         for (key, value) in [("start", job.start), ("end", job.end), ("until", job.until), ("name", job.name), ("method", job.method), ("spatial", job.spatial), ("dtype", job.dtype)] {
             if let Some(value) = value {
@@ -301,9 +338,9 @@ impl Server {
 
     /// A job as an assistant reads it, whoever started it, if its result is in the allowed folders:
     /// when it was asked for (its id says it), its times in UTC, a run kept up to date that was
-    /// never checked said so, and a region or saved inputs elsewhere not named.
+    /// never checked said so, and a region or saved inputs outside those folders not named.
     fn told(&self, job: Value) -> Res<Value> {
-        self.inside(job["request"]["out_dir"].as_str().unwrap_or_default())?;
+        self.of_a_run(job["request"]["out_dir"].as_str().unwrap_or_default())?;
         let mut job = snowmappy_jobs::utc(job);
         if let Some((day, clock)) = job["id"].as_str().and_then(|id| id.get(..8).zip(id.get(9..15))) {
             job["asked_at"] = json!(format!("{}-{}-{}T{}:{}:{}Z", &day[..4], &day[4..6], &day[6..], &clock[..2], &clock[2..4], &clock[4..]));
@@ -312,7 +349,7 @@ impl Server {
             job["follow"]["checked"] = json!("never checked");
         }
         let read = ["shapefile", "from_cached"].map(|key| job["request"][key].as_str().unwrap_or_default().to_owned());
-        for path in read.iter().filter(|path| !path.is_empty() && self.inside(path).is_err()) {
+        for path in read.iter().filter(|path| !path.is_empty() && self.inside(path).is_err() && self.gone(path).is_none()) {
             unnamed(&mut job, path);
         }
         // the stores of fractional snow cover the person saved may be anywhere
@@ -328,8 +365,12 @@ impl Server {
     /// folders, whoever started it. Returns its status.
     fn mine(&self, job_id: &str) -> Res<Value> {
         let status = snowmappy_jobs::status(&self.jobs, job_id)?;
-        let paths = ["shapefile", "from_cached", "out_dir"].map(|key| status["request"][key].as_str().unwrap_or(""));
-        paths.iter().filter(|p| !p.is_empty()).try_for_each(|p| self.inside(p).map(|_| ()))?;
+        for path in ["shapefile", "from_cached", "out_dir"].iter().filter_map(|key| status["request"][key].as_str()).filter(|path| !path.is_empty()) {
+            self.of_a_run(path)?;
+        }
+        if status["request"]["from_cached"].as_str().is_some_and(|inputs| linked(Path::new(inputs))) {
+            return Err(ELSEWHERE.into());
+        }
         Ok(status)
     }
 
@@ -357,18 +398,19 @@ impl Server {
     /// What a run can be asked for: methods, defaults, where the data come from, and the folders this server may use.
     #[tool(annotations(read_only_hint = true))]
     fn describe_options(&self) -> CallToolResult {
+        let (here, away) = self.folders();
         answer(|| Ok(json!({
             "what_it_does": "Fills the cloud gaps of daily MODIS NDSI snow cover (Terra MOD10A1 merged with Aqua MYD10A1) with a 6-day moving window: a snowline correction in space, then interpolation over time. The result is one Zarr store.",
             "inputs": "A region (a shapefile in any coordinate system, with its .prj) and dates (start, end; the end is left out): MODIS Terra (2000-02-24 to 2026-12-01) and Aqua (from 2002-07-04) and the SRTM elevation are downloaded from Earth Engine while the run computes; where one satellite has no images, the other is used alone. The download needs an Earth Engine sign-in (auth_status says whether it is ready). Or from_cached: a folder of inputs saved by the SnowMapPy Python package (snowmappy ... --save-original, with the default --crs EPSG:4326), which needs no sign-in.",
             "method": {"nearest": "the latest clear day before it in the window, or the first clear day after it if there is none before (default; values stay whole numbers)", "linear": "a straight line between clear days", "cubic": "a curve through clear days"},
-            "spatial": {"elevation_mean": "a pixel without a clear view becomes full snow if it lies above the mean elevation of the day's full-snow pixels; skipped on a day when no pixel lies above 1000 m, when 60% or more of those pixels have no clear view, or when 10 or fewer pixels show full snow (default)", "neighbor_based": "a pixel without a clear view at 1000 m or higher becomes full snow if it lies above the mean elevation of the full-snow pixels within two pixels of it", "none": "no snow line correction"},
+            "spatial": {"elevation_mean": "a pixel without a clear view becomes full snow if it lies above the mean elevation of the day's full-snow pixels; skipped on a day when no pixel lies above 1000 m, when 60% or more of those pixels have no clear view, or when 10 or fewer pixels show full snow (default)", "neighbor_based": "a pixel without a clear view at 1000 m or higher becomes full snow if it lies above the mean elevation of the full-snow pixels within two pixels of it", "none": "no snowline correction"},
             "dtype": {"float16": "default, the type of the published version", "uint8": "10 to 16 % smaller, same values; only with nearest"},
             "result_days": "the first 3 and the last 2 days of the inputs are window padding and are not in the result: for a result from one day to another, ask for inputs from 3 days before to 3 days after (end is left out)",
             "values": "NDSI snow cover from 0 to 100 (NDSI x 100, not a snow-covered fraction); no value outside the region and where no clear day was in the window. Below 1000 m every pixel is written as 0, whatever the satellites saw: a 0 there does not mean that no snow was seen. No value beyond 60° N and 56° S, where SRTM has no elevation.",
             "snow": "SnowMapPy counts a pixel as snow from NDSI snow cover 40 up (20 up is recommended in Morocco), never at 0: tell the person which value was used",
-            "allowed_folders": self.folders(),
+            "allowed_folders": here, "allowed_folders_not_there_now": away,
             "running": "start_job returns at once with a job_id; ask job_status until the state is done, failed, cancelled or interrupted (resume_job continues the last three). A job goes on when the assistant is closed; a host that ends everything it started leaves it interrupted. One job computes at a time; others wait as queued.",
-            "follow": "follow: true keeps a result up to date: it ends 3 days before the newest MODIS day (2 days before the last Terra day of saved inputs), then grows by the days that have arrived since (for saved inputs: the days saved into their folder), up to until if given: the SnowMapPy app looks for new days by itself every 6 hours while it is open or by the clock, and resume_job looks at once. cancel_job switches its updates off; resume_job switches them back on.",
+            "follow": "follow: true keeps a result up to date: it ends 3 days before the newest MODIS day (2 days before the last Terra day of saved inputs), then grows by the days that have arrived since (for saved inputs: the days saved into their folder), up to until if given: the SnowMapPy app looks for new days by itself every 6 hours while it is open or only its icon is there, beside the Windows clock (after Quit, at its next start), and resume_job looks at once. cancel_job switches its updates off; resume_job switches them back on.",
         })))
     }
 
@@ -397,7 +439,7 @@ impl Server {
             std::fs::create_dir_all(&self.jobs)?;
             let mut started = json!({"job_id": snowmappy_jobs::start(&self.jobs, &request, &self.worker)?});
             if follow {
-                started["note"] = json!("the SnowMapPy app adds the days that arrive by itself, every 6 hours while it is open or by the clock; resume_job looks for them at once");
+                started["note"] = json!("the SnowMapPy app adds the days that arrive by itself, every 6 hours while it is open or only its icon is there, beside the Windows clock (after Quit, at its next start); resume_job looks for them at once");
             }
             Ok(started)
         }))
@@ -440,17 +482,28 @@ impl Server {
         if let Some(unknown) = state.as_deref().filter(|s| !STATES.contains(s)) {
             return answer(|| Err(format!("state must be one of {}, got {unknown:?}", STATES.join(", ")).into()));
         }
+        if let Some(gone) = self.gone("") {
+            return answer(|| Err(gone.into()));
+        }
+        let line = |job: Value| {
+            let short = json!({"job_id": job["id"], "state": job["state"], "name": job["request"]["name"]});
+            match self.told(job) {
+                Ok(job) => Some(json!({
+                    "job_id": job["id"], "asked_at": job["asked_at"], "state": job["state"], "name": job["request"]["name"], "region": job["request"]["input"]["region"],
+                    "result": job["output"], "first_day": job["first_day"], "last_day": job["last_day"],
+                    "days_saved": job["written"], "days": job["days_out"], "error": job["error"], "follow": job["follow"],
+                })),
+                Err(e) if e.to_string() == ELSEWHERE => None,
+                // in an allowed folder that is not there now: said, or the run would seem not to exist
+                Err(e) => Some(json!({"job_id": short["job_id"], "state": short["state"], "name": short["name"], "error": e.to_string()})),
+            }
+        };
         answer(|| snowmappy_jobs::list(&self.jobs).map(|jobs| {
-            let wanted = jobs.into_iter().filter(|job| state.as_deref().is_none_or(|s| job["state"] == s)).filter_map(|job| self.told(job).ok());
-            json!(wanted.take(50).map(|job| json!({
-                "job_id": job["id"], "asked_at": job["asked_at"], "state": job["state"], "name": job["request"]["name"], "region": job["request"]["input"]["region"],
-                "result": job["output"], "first_day": job["first_day"], "last_day": job["last_day"],
-                "days_saved": job["written"], "days": job["days_out"], "error": job["error"], "follow": job["follow"],
-            })).collect::<Vec<_>>())
+            json!(jobs.into_iter().filter(|job| state.as_deref().is_none_or(|s| job["state"] == s)).filter_map(line).take(50).collect::<Vec<_>>())
         }))
     }
 
-    /// A result in numbers: grid, days, size on disk, and for each month its snowiest day (the one with the largest area under snow), `mean` (the mean of the values) and `under_snow_percent` (the share of the area that was under snow, over the days of the month). Then how the gaps were filled, in pixel-days summed over the month: `missing_initial` had no clear view, `filled_spatial` were filled by the snow line correction, `filled_temporal` from the days around, `left_without_value` still have none; missing_initial is counted before leftover MODIS codes above 100 are set aside, so the two fills can add up to more than it. Decodes the days asked for: give a date range for a large result.
+    /// A result in numbers: grid, days, size on disk, and for each month its snowiest day (the one with the largest area under snow), `mean` (the mean of the values) and `under_snow_percent` (the share of the area that was under snow, over the days of the month). Then how the gaps were filled, in pixel-days summed over the month: `missing_initial` had no clear view, `filled_spatial` were filled by the snowline correction, `filled_temporal` from the days around, `left_without_value` still have none; missing_initial is counted before leftover MODIS codes above 100 are set aside, so the two fills can add up to more than it. Decodes the days asked for: give a date range for a large result.
     #[tool(annotations(read_only_hint = true))]
     fn summarize_output(&self, Parameters(ask): Parameters<Summary>) -> CallToolResult {
         answer(|| self.store(&ask.store).and_then(|store| {
@@ -475,7 +528,8 @@ impl Server {
             }
             let mut summary = store.info()?;
             summary["west_south_east_north"] = summary["bounds"].take();
-            for key in ["missing_initial", "filled_spatial", "filled_temporal", "scale", "map_bounds", "bounds"] {
+            // the id is text of the file, which inspect_metadata tells as such
+            for key in ["id", "missing_initial", "filled_spatial", "filled_temporal", "scale", "map_bounds", "bounds"] {
                 summary.as_object_mut().map(|o| o.remove(key));
             }
             unfinished(&store, &mut summary);
@@ -555,25 +609,22 @@ impl ServerHandler for Server {}
 
 async fn serve(args: &[String], worker: Vec<OsString>) -> Res<()> {
     let after = |flag: &str| -> Vec<&String> { args.windows(2).filter(|pair| pair[0] == flag).map(|pair| &pair[1]).collect() };
-    let mut folders: Vec<PathBuf> = after("--allow-dir").into_iter().map(PathBuf::from).collect();
-    if folders.is_empty() {
+    let mut given: Vec<PathBuf> = after("--allow-dir").into_iter().map(PathBuf::from).collect();
+    if given.is_empty() {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).ok_or("no home folder: give --allow-dir")?;
-        folders.push(PathBuf::from(home).join("SnowMapPy"));
-        std::fs::create_dir_all(&folders[0])?;
+        given.push(PathBuf::from(home).join("SnowMapPy"));
+        std::fs::create_dir_all(&given[0])?;
     }
-    // a folder that is gone (deleted, a drive taken out) does not take the others away
-    let mut allowed = Vec::new();
-    for folder in folders {
-        match folder.canonicalize() {
-            Ok(real) => allowed.push(real),
-            Err(e) => eprintln!("snowmappy-mcp: {} is left out: {e}", folder.display()),
-        }
-    }
-    if allowed.is_empty() {
-        return Err("none of the folders given with --allow-dir is there".into());
-    }
+    // a folder that is gone (deleted, a drive taken out) does not take the others away; with none
+    // left the server starts all the same, to say so where the person reads it
+    let real = |folder: PathBuf| {
+        let real = folder.canonicalize().inspect_err(|e| eprintln!("snowmappy-mcp: {} is left out: {e}", folder.display()));
+        (folder.display().to_string(), real.ok())
+    };
+    // an empty name, as a host gives for a setting nobody filled in, is no folder
+    let folders = given.into_iter().filter(|dir| !dir.as_os_str().is_empty()).map(real).collect();
     let jobs = after("--jobs").first().map_or_else(snowmappy_jobs::default_folder, |dir| Ok(PathBuf::from(dir)))?;
-    Server { jobs, allowed, worker }.serve(rmcp::transport::stdio()).await?.waiting().await?;
+    Server { jobs, folders, worker }.serve(rmcp::transport::stdio()).await?.waiting().await?;
     Ok(())
 }
 

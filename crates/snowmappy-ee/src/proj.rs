@@ -30,6 +30,7 @@ struct Api {
     context_create: unsafe extern "C" fn() -> Ctx,
     context_destroy: unsafe extern "C" fn(Ctx) -> Ctx,
     set_search_paths: unsafe extern "C" fn(Ctx, c_int, *const *const c_char),
+    set_enable_network: unsafe extern "C" fn(Ctx, c_int) -> c_int,
     create: unsafe extern "C" fn(Ctx, *const c_char) -> Pj,
     destroy: unsafe extern "C" fn(Pj) -> Pj,
     identify: unsafe extern "C" fn(Ctx, Pj, *const c_char, *const *const c_char, *mut *mut c_int) -> *mut c_void,
@@ -116,6 +117,7 @@ fn load(bin: &Path) -> Res<Api> {
         context_create: f!("proj_context_create"),
         context_destroy: f!("proj_context_destroy"),
         set_search_paths: f!("proj_context_set_search_paths"),
+        set_enable_network: f!("proj_context_set_enable_network"),
         create: f!("proj_create"),
         destroy: f!("proj_destroy"),
         identify: f!("proj_identify"),
@@ -155,6 +157,9 @@ impl<'a> Session<'a> {
         }
         let path = CString::new(data.to_string_lossy().as_bytes())?;
         unsafe { (api.set_search_paths)(ctx, 1, [path.as_ptr()].as_ptr()) };
+        // PROJ_NETWORK=ON, as conda sets it, would let PROJ fetch the grids a region file names, from
+        // any address. Without: nobody is asked, and a region has the same pixels on every computer
+        unsafe { (api.set_enable_network)(ctx, 0) };
         Ok(Session { api, ctx, made: Vec::new() })
     }
     fn keep(&mut self, pj: Pj, what: &str) -> Res<Pj> {
@@ -166,9 +171,9 @@ impl<'a> Session<'a> {
         Ok(pj)
     }
     fn create(&mut self, definition: &str) -> Res<Pj> {
-        let text = CString::new(definition).map_err(|_| "the .prj file of the region is damaged: in QGIS, set the CRS of the layer and export it again")?;
+        let text = CString::new(definition)?;
         let pj = unsafe { (self.api.create)(self.ctx, text.as_ptr()) };
-        self.keep(pj, "the coordinate system of the region file cannot be read")
+        self.keep(pj, "PROJ cannot make a coordinate system")
     }
     fn wkt(&self, pj: Pj, version: c_int) -> Option<String> {
         let options = [c"MULTILINE=NO".as_ptr(), c"OUTPUT_AXIS=AUTO".as_ptr(), null()];
@@ -180,7 +185,7 @@ impl<'a> Session<'a> {
     /// it, keeps the one match of 90 % or more (or the one EPSG match of 90 % or more), and
     /// pyogrio answers `EPSG:code`, or else the WKT 1 (WKT 2 when WKT 1 cannot hold it).
     fn as_gdal_reads(&mut self, prj: &str) -> Res<String> {
-        let crs = self.create(prj.trim())?;
+        let crs = self.create(prj.trim()).map_err(|e| format!("the coordinate system of the region file cannot be read, its .prj file is empty or damaged: in QGIS, set the CRS of the layer and export it again ({e})"))?;
         let mut matches = Vec::new(); // (authority, code, confidence)
         unsafe {
             let mut confidence: *mut c_int = null_mut();

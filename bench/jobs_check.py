@@ -8,18 +8,23 @@ only (on the same library the MCP server calls):
      passes both output checks;
   2. a cancelled job stops with a readable part, reads "cancelled", and after `resume` ends
      with an output that passes both output checks;
-  3. a job whose worker is killed reads "interrupted", and resumes the same way;
+  3. a job whose worker is killed reads "interrupted", and resumes the same way, also when its
+     record does not tell yet of the days it had saved;
   4. two jobs started together never compute at the same time, and both end "done";
   5. bad requests are refused with a message, and nothing is started, also when the result would
      replace one of the inputs; several programs starting runs at the same moment all succeed;
   6. a result belongs to one run at a time: a second run for it is refused while the first waits or
-     computes; an older run resumed onto the result of another, or a run whose turn comes after
-     another result was saved there, fails and changes nothing; a run that replaces a result, stopped
-     before its turn, leaves it as it was, and replaces it once resumed;
+     computes, and so is a stopped one that would go on; an older run resumed onto the result of
+     another, or a run at whose place another result is saved before its turn, before its first days
+     or after them, fails and changes nothing, also when both are results of version 0.0.1, which
+     share one id; a run that replaces a result, stopped before its turn, leaves it as it was, and
+     replaces it once resumed (its record damaged or not), but not the result of a later run;
   7. a result moved or deleted while its run works ends that run as failed, and half a result moved
      away, or with a part missing, is not begun again: back in its place, the run goes on, also when
      its own record was damaged; a record without a request is no job; a result that is open in
-     another program (Windows) is left whole by the run that would replace it;
+     another program (Windows) is left whole by the run that would replace it, and so is one
+     whose run fails before its first days are saved, here on damaged inputs, which it names; a
+     result that a killed run had moved aside is put back, or goes when the new one is there;
   8. `list` gives every job, newest first.
 Exit 0 only if everything passes.
 """
@@ -101,6 +106,14 @@ def move(old: Path, new: Path) -> None:
     raise AssertionError(f"{old} cannot be moved")
 
 
+def saved(out: str) -> int:
+    """The days an unfinished result says it holds: the record of its run may tell of more, or of none yet."""
+    try:
+        return json.loads((tmp / out / "out.zarr" / "zarr.json").read_text())["attributes"].get("snowmappy_days_written", 0)
+    except (OSError, ValueError, KeyError):
+        return 0
+
+
 def tree(out: str) -> dict:
     """Hashes of the files of a result."""
     return {str(p.relative_to(tmp / out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in (tmp / out).rglob("*") if p.is_file()}
@@ -137,16 +150,23 @@ try:
     problems += [] if min(least) >= taken else [f"the time taken starts again: {min(least)} s after {taken} s"]
     step("cancel, then resume", problems or judged(a.long, "cancel"), f"stopped at {part} of {s.get('days_out')} days")
 
-    # 3. kill the worker, then resume
-    job = start(a.long, "kill", *slow)
-    s = wait(job, lambda s: s.get("written", 0) > 0 or ended(s))
-    os.kill(s["pid"], signal.SIGTERM)
-    s = wait(job, lambda s: s["state"] != "computing", seconds=30)
-    problems = [] if s["state"] == "interrupted" else [f"after the kill: {s['state']}"]
-    code, answer = call("resume", job)
-    problems += [] if code == 0 else [f"resume refused: {answer}"]
+    # 3. kill the worker, then resume; then once more, with a record written before the first days were
+    # saved (it is written once a second), as a worker killed right after them leaves it
+    job, killed, problems = start(a.long, "kill", *slow), [], []
+    for behind in (False, True):
+        s = wait(job, lambda s: s["state"] == "computing" and saved("kill") > 0 and s.get("pid", 0) not in killed + [0] or ended(s))
+        os.kill(s["pid"], signal.SIGTERM)
+        killed.append(s["pid"])
+        s = wait(job, lambda s: s["state"] != "computing", seconds=30)
+        problems += [] if s["state"] == "interrupted" else [f"after the kill: {s['state']}"]
+        if behind:
+            record = jobs / job / "status.json"
+            record.write_text(json.dumps(json.loads(record.read_text()) | {"written": 0}))
+        code, answer = call("resume", job)
+        problems += [] if code == 0 else [f"resume refused: {answer}"]
     s = wait(job, lambda s: s["state"] in ("done", "failed", "cancelled"))
     problems += [] if s["state"] == "done" else [f"after resume: {s['state']}: {s.get('error')}"]
+    problems += [] if (jobs / job / "log.txt").read_text().count("started (resume)") == 2 else ["it began again from its first day"]
     step("kill the worker, then resume", problems or judged(a.long, "kill"))
 
     # 4. two jobs at once: one computes, the other waits
@@ -217,24 +237,67 @@ try:
     kept = {out: tree(out) for out in ("late", "plain")}
     replace = start(a.short, "plain", "--overwrite")
     call("cancel", replace)
+    line = [start(a.short, f"line{i}") for i in range(8)]  # of four, the order was right by chance now and then
     release(lock)
     states = {name: wait(job, ended) for name, job in (("shared", first), ("late", late), ("replace", replace))}
+    ends = [wait(job, ended) and (jobs / job / "status.json").stat().st_mtime_ns for job in line]
+    problems += [] if ends == sorted(ends) else ["runs that waited did not go in the order they were asked for"]
     problems += [] if [s["state"] for s in states.values()] == ["done", "failed", "cancelled"] and "Another result was saved" in states["late"]["error"] else [f"ended {[(s['state'], s.get('error')) for s in states.values()]}"]
     problems += [f"{out}: the result there was changed" for out in kept if tree(out) != kept[out]]
+    (jobs / replace / "status.json").write_bytes(bytes(300))  # as a power cut can leave it: its length, without its content
+    problems += [] if not status(replace).get("written") else ["a run counts the days of the result it was to replace as its own"]
     call("resume", replace)
     s = wait(replace, lambda s: s["state"] in ("done", "failed"))
     problems += [] if s["state"] == "done" and tree("plain") != kept["plain"] else [f"the replacing run, resumed: {s['state']} {s.get('error')}"]
+    # a run stopped before its turn, resumed after another run has replaced the result it was to replace
+    lock = hold(jobs / "queue.lock")
+    stale = start(a.short, "plain", "--overwrite")
+    call("cancel", stale)
+    wait(stale, ended)
+    release(lock)
+    s = wait(start(a.short, "plain", "--overwrite"), ended)
+    problems += [] if s["state"] == "done" else [f"the run after it: {s['state']} {s.get('error')}"]
+    kept = tree("plain")
+    call("resume", stale)
+    s = wait(stale, lambda s: s["state"] in ("done", "failed"))
+    problems += [] if s["state"] == "failed" and "Another result was saved" in s["error"] and tree("plain") == kept else [f"a run resumed onto a later result: {s['state']} {s.get('error')}, that result {'kept' if tree('plain') == kept else 'changed'}"]
     # an older run, stopped, resumed after another run has replaced its result
     older = start(a.long, "taken", *slow)
     wait(older, lambda s: s.get("written", 0) > 0 or ended(s))
     call("cancel", older)
     problems += [] if (s := wait(older, ended))["state"] == "cancelled" else [f"the older run: {s['state']}"]
+    lock = hold(jobs / "queue.lock")
     newer = start(a.short, "taken", "--overwrite")
+    code, answer = call("resume", older)
+    problems += [] if code != 0 and "still making this result" in answer and newer in answer else [f"the older run, resumed while another waits to replace its result: {answer}"]
+    release(lock)
     problems += [] if (s := wait(newer, ended))["state"] == "done" else [f"the newer run: {s['state']} {s.get('error')}"]
     kept = tree("taken")
     call("resume", older)
     s = wait(older, lambda s: s["state"] in ("done", "failed"))
-    problems += [] if s["state"] == "failed" and "does not match this run" in s["error"] and tree("taken") == kept else [f"the older run, resumed: {s['state']} {s.get('error')}, the newer result {'kept' if tree('taken') == kept else 'changed'}"]
+    problems += [] if s["state"] == "failed" and "Another result was saved" in s["error"] and tree("taken") == kept else [f"the older run, resumed: {s['state']} {s.get('error')}, the newer result {'kept' if tree('taken') == kept else 'changed'}"]
+    # another program saves its result there: before the turn of a run that replaces one of version
+    # 0.0.1, before the first days of a run, and after them
+    others = {"nearest": BENCH / "golden" / a.short / "nearest_old", "linear": BENCH / "golden" / a.short / "linear_old", "own": tmp / "taken"}
+    for name, first, then in (("waits", "nearest", "linear"), ("begins", "nearest", "own"), ("works", None, "own")):
+        place, new = tmp / name / "out.zarr", tmp / name / "theirs"
+        shutil.copytree(others[then] / "out.zarr", new)
+        theirs = tree(f"{name}/theirs")
+        if first:
+            shutil.copytree(others[first] / "out.zarr", place)
+        lock = hold(jobs / "queue.lock") if name == "waits" else None
+        run, end = start(a.long, name, "--overwrite", *slow), time.monotonic() + 60
+        while not (lock or any(place.parent.glob("*.snowmappy-new-*")) and first or saved(name) and not first) and time.monotonic() < end:
+            time.sleep(0.001)
+        move(place, tmp / name / "before")
+        move(new, place)
+        if lock:
+            release(lock)
+        s = wait(run, ended)
+        # in the instant between the two moves nothing is there: the run may have looked then
+        said = "Another result was saved" in (s.get("error") or "") or name != "waits" and "is no longer there" in (s.get("error") or "")
+        problems += [] if s["state"] == "failed" and said and tree(f"{name}/out.zarr") == theirs else [f"another result saved while a run {name}: {s['state']} {s.get('error')}, that result {'kept' if tree(f'{name}/out.zarr') == theirs else 'changed'}"]
+        others[name] = run
     step("a result belongs to one run", problems or judged(a.short, "shared") + judged(a.short, "plain") + judged(a.short, "taken"))
 
     # 7. results that are gone, and damaged records
@@ -256,7 +319,7 @@ try:
         problems += [] if s["state"] == "failed" and words in s["error"] and not part.exists() else [f"resumed without {part.name}: {s['state']} {s.get('error')}"]
         shutil.rmtree(part, ignore_errors=True)
         move(tmp / "half" / "away", part)
-    (jobs / half / "status.json").write_bytes(bytes(300))  # as a power cut can leave it: its length, without its content
+    (jobs / half / "status.json").write_bytes(bytes(300))
     s = status(half)
     problems += [] if s["state"] == "interrupted" and 0 < s["written"] < s["days_out"] else [f"a damaged record: {s}"]
     call("resume", half)
@@ -275,13 +338,45 @@ try:
             held = start(a.short, "plain", "--overwrite")
             s = wait(held, ended)
         problems += [] if s["state"] == "failed" and "cannot be replaced" in s["error"] and tree("plain") == kept else [f"a result open elsewhere: {s['state']} {s.get('error')}, {'kept' if tree('plain') == kept else 'changed'}"]
+    # a run that took the place of a result and was stopped: the table of that result went with it
+    table = tmp / "shared" / "out_pixel_counters.csv"
+    problems += [] if table.is_file() else ["no table of counters beside a result"]
+    taker = start(a.long, "shared", "--overwrite", *slow)
+    wait(taker, partly)
+    call("cancel", taker)
+    s = wait(taker, ended)
+    problems += [] if s["state"] == "cancelled" and not table.exists() else [f"the table of a result that was replaced: {s['state']}, {'still there' if table.exists() else 'gone'}"]
+    call("resume", taker)
+    s = wait(taker, finished)
+    problems += judged(a.long, "shared") if s["state"] == "done" else [f"the run that took its place, resumed: {s['state']} {s.get('error')}"]
+    # a run that replaces a result and fails before its first days are saved: that result stays
+    kept, bad = tree("plain"), tmp / "bad inputs"
+    shutil.copytree(BENCH / "fixtures" / a.short, bad)
+    for chunk in (bad / "MOD.zarr" / "NDSI_Snow_Cover" / "c").rglob("*"):
+        if chunk.is_file():
+            chunk.write_bytes(b"not a chunk")
+    code, answer = call("start", "--from-cached", str(bad), "--out", str(tmp / "plain"), "--overwrite")
+    assert code == 0, answer
+    s = wait(broken := json.loads(answer)["id"], ended)
+    problems += [] if s["state"] == "failed" and str(bad) in s["error"] and "may be damaged" in s["error"] else [f"damaged inputs: {s['state']} {s.get('error')}"]
+    problems += [] if tree("plain") == kept else ["a run that failed at its start changed the result it was to replace"]
+    # killed while it took the place of that result: it had moved it aside
+    move(tmp / "plain" / "out.zarr", tmp / "plain" / "out.zarr.snowmappy-old-1")
+    call("resume", broken)
+    s = wait(broken, finished)
+    problems += [] if s["state"] == "failed" and tree("plain") == kept else [f"a result moved aside by a killed run: {s['state']} {s.get('error')}, {sorted(p.name for p in (tmp / 'plain').iterdir())}"]
+    # a new run asked for there: the result moved aside is back first, and one that had given way goes
+    for leave in (move, shutil.copytree):
+        leave(tmp / "plain" / "out.zarr", tmp / "plain" / "out.zarr.snowmappy-old-1")
+        code, answer = call("start", "--from-cached", str(BENCH / "fixtures" / a.short), "--out", str(tmp / "plain"))
+        problems += [] if code != 0 and " exists" in answer and tree("plain") == kept else [f"what a killed run left there ({leave.__name__}): {answer}, {sorted(p.name for p in (tmp / 'plain').iterdir())}"]
     step("results that are gone, damaged records", problems, "its run went on from the days that were there")
 
     # 8. the list
     listed = json.loads(call("list")[1])
     ids = [j["id"] for j in listed]
-    failed = {late, older, gone} | ({held} if held else set())
-    problems = [] if len(ids) == 14 + len(failed) and ids == sorted(ids, reverse=True) else [f"list: {ids}"]
+    failed = {late, stale, older, gone, broken, others["waits"], others["begins"], others["works"]} | ({held} if held else set())
+    problems = [] if len(ids) == 24 + len(failed) and ids == sorted(ids, reverse=True) else [f"list: {ids}"]
     problems += [] if all(j["state"] == ("failed" if j["id"] in failed else "done") and j["request"]["out_dir"] for j in listed) else ["a listed job has another state than it ended with, or no request"]
     step("list", problems, f"{len(ids)} jobs")
 finally:

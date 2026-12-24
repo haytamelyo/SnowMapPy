@@ -35,9 +35,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use snowmappy_core::kernels::{Method, Spatial};
 use snowmappy_core::pipeline::{Options, Progress, Source, run as compute};
-use snowmappy_core::store::{Cached, Layout, VAR};
+use snowmappy_core::store::{self, Cached, Layout, VAR};
 pub use snowmappy_core::Res;
-use snowmappy_core::time;
+use snowmappy_core::{meta, time};
 
 const FINISHED: [&str; 3] = ["done", "failed", "cancelled"];
 /// A job that was just started shows as queued for this long before a free lock means "interrupted".
@@ -303,16 +303,33 @@ fn output_of(request: &Value) -> PathBuf {
     Path::new(request["out_dir"].as_str().unwrap_or_default()).join(format!("{}.zarr", request["name"].as_str().unwrap_or_default()))
 }
 
-/// The run whose result is `<out_dir>/<name>.zarr`, however the folder is written (letter case,
-/// separators, links), if it still needs it: it is kept up to date, or waits or computes.
-fn owner(jobs: &Path, out_dir: &str, name: &str) -> Option<Value> {
+/// Refuses a run (`id`; empty when it is not made yet) whose result `<out_dir>/<name>.zarr`, however
+/// the folder is written (letter case, separators, links), is another run's that still needs it: that
+/// one is kept up to date, or waits or computes.
+fn free(jobs: &Path, id: &str, out_dir: &str, name: &str) -> Res<()> {
     let output = |dir: &str, name: &str| fs::canonicalize(dir).ok().map(|d| d.join(format!("{name}.zarr")).to_string_lossy().to_lowercase());
-    let wanted = output(out_dir, name)?;
-    list(jobs).ok()?.into_iter().find(|job| {
+    let Some(wanted) = output(out_dir, name) else { return Ok(()) };
+    let needs = |job: &Value| {
         let r = &job["request"];
-        (r["follow"] == true || ["queued", "computing"].contains(&job["state"].as_str().unwrap_or_default()))
-            && output(r["out_dir"].as_str().unwrap_or_default(), r["name"].as_str().unwrap_or_default()).as_deref() == Some(wanted.as_str())
-    })
+        job["id"] != id
+            && (r["follow"] == true || ["queued", "computing"].contains(&job["state"].as_str().unwrap_or_default()))
+            && output(r["out_dir"].as_str().unwrap_or_default(), r["name"].as_str().unwrap_or_default()).as_ref() == Some(&wanted)
+    };
+    let Some(run) = list(jobs).ok().and_then(|runs| runs.into_iter().find(needs)) else { return Ok(()) };
+    let who = format!("{} ({})", run["request"]["name"].as_str().unwrap_or_default(), run["id"].as_str().unwrap_or_default());
+    Err(match run["request"]["follow"] == true {
+        true => format!("This result is kept up to date by the run {who}: choose another name or folder."),
+        false => format!("The run {who} is still making this result: choose another name or folder, or cancel that run first."),
+    }
+    .into())
+}
+
+/// Whether a run has a result of its own: days of it are saved, or were before the update in work.
+/// Until then what is at its place, `output`, is another's, which it may have been asked to replace.
+/// The status does not tell of the first days when the worker ended right after it had saved them:
+/// they are in the result with the identity `own` then.
+fn begun(status: &Value, own: &Value, output: &Path) -> bool {
+    status["written"].as_u64() > Some(0) || status["last_day"].is_string() || own.is_string() && store::identity(output)[0] == *own && taken(output)
 }
 
 /// Whether something is at the place of a result: anything but a store that holds no day yet.
@@ -415,15 +432,15 @@ pub fn start(jobs: &Path, request: &Value, worker: &[OsString]) -> Res<String> {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock();
     // whatever `overwrite` says (and worded without " exists", which offers to replace it)
-    if let Some(run) = owner(jobs, text(request, "out_dir", "")?, text(request, "name", "out")?) {
-        let who = format!("{} ({})", run["request"]["name"].as_str().unwrap_or_default(), run["id"].as_str().unwrap_or_default());
-        return Err(match run["request"]["follow"] == true {
-            true => format!("This result is kept up to date by the run {who}: choose another name or folder."),
-            false => format!("The run {who} is still making this result: choose another name or folder, or cancel that run first."),
-        }
-        .into());
-    }
-    let request = validate(request)?;
+    let (out_dir, name) = (text(request, "out_dir", "")?, text(request, "name", "out")?);
+    free(jobs, "", out_dir, name)?;
+    // a result that a killed run had moved aside is there again before it is looked at
+    let _ = store::restore(&Path::new(out_dir).join(format!("{name}.zarr")));
+    let mut request = validate(request)?;
+    // Known from here on, whenever its worker ends: the identity its own result will have, and the
+    // one of the result it may replace. What is saved there later is another's.
+    request["result_id"] = json!(meta::uuid4());
+    request["replaces"] = store::identity(&output_of(&request));
     // the output folder, made if missing and written to once: a folder that cannot take the
     // result is said now, not after the download
     let out = Path::new(request["out_dir"].as_str().unwrap_or_default());
@@ -459,15 +476,19 @@ pub fn start(jobs: &Path, request: &Value, worker: &[OsString]) -> Res<String> {
     Ok(id)
 }
 
-/// The content of `status.json`, with the job id and its request. A job whose worker is gone
-/// before the end reads as "interrupted". So does one whose `status.json` is damaged, with the
-/// days its result holds, so that it can go on from them; one without a readable request is no job.
+/// The content of `status.json`, with the job id, its request and the identity of its result. A job
+/// whose worker is gone before the end reads as "interrupted". So does one whose `status.json` is
+/// damaged, with the days its result holds, so that it can go on from them; one without a readable
+/// request is no job.
 pub fn status(jobs: &Path, id: &str) -> Res<Value> {
     let dir = folder(jobs, id)?;
-    let request = read_json(&dir.join("job.json"));
+    let mut request = read_json(&dir.join("job.json"));
     if !request["out_dir"].is_string() || !request["name"].is_string() {
         return Err(format!("no job {id}").into());
     }
+    // what `start` noted there is not part of what was asked for
+    let mut noted = |key: &str| request.as_object_mut().and_then(|asked| asked.remove(key)).unwrap_or_default();
+    let (own, _) = (noted("result_id"), noted("replaces"));
     let read = || -> Res<Value> {
         let text = fs::read(dir.join("status.json")).map_err(|_| format!("no job {id}"))?;
         let status: Value = serde_json::from_slice(&text).unwrap_or_default();
@@ -475,7 +496,8 @@ pub fn status(jobs: &Path, id: &str) -> Res<Value> {
             return Ok(status);
         }
         let output = output_of(&request);
-        let days = results::Store::open(&output).ok().map(|s| s.days());
+        // the days of its own result only: the one it was to replace may still be there
+        let days = results::Store::open(&output).ok().filter(|_| store::identity(&output)[0] == own).map(|s| s.days());
         Ok(json!({"state": "computing", "output": output, "days_out": days.map(|d| d.0), "written": days.map(|d| d.1)}))
     };
     let mut status = read()?;
@@ -497,6 +519,7 @@ pub fn status(jobs: &Path, id: &str) -> Res<Value> {
     }
     status["id"] = json!(id);
     status["request"] = request;
+    status["result_id"] = own;
     if status["request"]["follow"] == true {
         status["follow"] = following(&dir, &status);
     }
@@ -604,6 +627,9 @@ pub fn resume_if(jobs: &Path, id: &str, worker: &[OsString], may_start: &dyn Fn(
     if !["cancelled", "failed", "interrupted"].contains(&state) {
         return Err(format!("job {id} is {state}: only a cancelled, failed or interrupted job can be resumed").into());
     }
+    // a run asked for since then waits to replace this result: it would replace the whole one as well
+    let place = |key: &str| current["request"][key].as_str().unwrap_or_default();
+    free(jobs, id, place("out_dir"), place("name"))?;
     may_start(&current)?;
     requeue(jobs, id, worker, &current)?;
     status(jobs, id)
@@ -651,7 +677,8 @@ pub fn check(jobs: &Path, worker: &[OsString], only: Option<&str>) -> Res<Value>
                 let newest = (latest - lag(request)).min(until.unwrap_or(i64::MAX));
                 // the last day the result holds (its days written); a run that has begun none has
                 // none, whatever it was asked to replace
-                let result = if run["days_out"].is_null() { None } else { results::Store::open(&output_of(request)).ok() };
+                let output = output_of(request);
+                let result = if begun(&run, &run["result_id"], &output) { results::Store::open(&output).ok() } else { None };
                 let held = result.and_then(|s| s.days().1.checked_sub(1).map(|t| s.date(t))).and_then(|d| date(&d, "").ok());
                 // a failed update that already cut the result, or whose failure may pass by
                 // itself, is tried again at once; one whose result is gone waits for a newer day,
@@ -862,7 +889,10 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
     saving.lock()?;
     // the status before this run: its days and counts stay until this run has new ones
     let before = read_json(&dir.join("status.json"));
-    while queue.try_lock().is_err() {
+    // runs that wait go in the order they were asked for, whichever of them finds the queue free
+    let earlier = || list(jobs).is_ok_and(|runs| runs.iter().any(|run| run["state"] == "queued" && run["id"].as_str() < Some(id)));
+    let my_turn = || queue.try_lock().is_ok() && (!earlier() || queue.unlock().is_err());
+    while !my_turn() {
         if dir.join("cancel").exists() {
             let _ = fs::remove_file(dir.join("cancel"));
             let mut status = json!({"state": "cancelled", "heartbeat": time::now()});
@@ -877,8 +907,9 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
     let job: Value = serde_json::from_str(&fs::read_to_string(dir.join("job.json"))?)?;
     let field = |key: &str| job[key].as_str().unwrap_or_default();
     let output = output_of(&job);
-    // a run that never told its days has begun no result: it starts as new
-    let begun = !before["days_out"].is_null();
+    let _ = store::restore(&output); // the result there, if a run was killed while it took its place
+    // a run without a saved day has begun no result: it starts as new
+    let begun = begun(&before, &job["result_id"], &output);
     let resume = resume && begun;
     // the time a run took before it was stopped counts; an update of a complete result has its own
     let earlier = before["elapsed_s"].as_f64().filter(|_| !before["last_day"].is_string()).unwrap_or(0.0);
@@ -953,6 +984,7 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
         crs: field("crs"),
         projection: None,
         roi_name: &roi_name,
+        id: job["result_id"].as_str(),
         var_name: VAR,
         counters_csv: true,
         resume,
@@ -960,16 +992,24 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
         progress: Some(&progress),
     };
     let (out, name) = (Path::new(field("out_dir")), field("name"));
+    // what is at the place is this run's own, or what it was asked to replace; the runs of an earlier
+    // version do not know their own, and the core compares what the results were made with
+    let ours = || -> Res<()> {
+        let there = store::identity(&output);
+        let another = match begun {
+            true => there[0].is_string() && job["result_id"].is_string() && there[0] != job["result_id"],
+            false => taken(&output) && (job["overwrite"] != true || there != job["replaces"]),
+        };
+        if another { Err(store::another(&output).into()) } else { Ok(()) }
+    };
     // the inputs: from Earth Engine (the grid, coordinates and DEM first, then the days while
     // the core computes) or from saved stores
     let source = || -> Res<Box<dyn Source>> {
         // a run that saved days goes on from them: it never downloads the whole series again unasked
-        if (before["last_day"].is_string() || before["written"].as_i64() > Some(0)) && !output.exists() {
+        if begun && !output.exists() {
             return Err(format!("The result is no longer at {}: move it back, then resume this run, or start a new one.", output.display()).into());
         }
-        if !begun && job["overwrite"] != true && taken(&output) {
-            return Err(format!("Another result was saved at {} while this run waited, and it was left as it is: start this run again under another name.", output.display()).into());
-        }
+        ours()?;
         if field("shapefile").is_empty() {
             return Ok(Box::new(Cached::in_dir(Path::new(field("from_cached")), end)?));
         }
@@ -1002,6 +1042,7 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
             cancelled.store(true, Relaxed);
             return Err("cancelled".into());
         }
+        ours()?; // again: connecting can take a while
         match field("dtype") {
             "float32" => compute::<f32>(&*source, out, name, &opt),
             "float64" => compute::<f64>(&*source, out, name, &opt),

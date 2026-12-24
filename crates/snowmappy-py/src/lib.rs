@@ -197,6 +197,7 @@ fn go(py: Python<'_>, source: &dyn Source, raised: &Raised, out_dir: PathBuf, na
         crs: &crs,
         projection: projection.as_ref(),
         roi_name: &roi_name,
+        id: None,
         var_name: &var_name,
         counters_csv: get("counters_csv")?.extract()?,
         resume: get("resume")?.extract()?,

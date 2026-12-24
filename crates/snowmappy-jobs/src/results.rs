@@ -170,9 +170,27 @@ const BLOCK: usize = 64_000_000;
 /// with 32-bit offsets (4.29 GB), and what is left over is room for the directory.
 const TIFF_LIMIT: usize = 4_000_000_000;
 
+/// Most values of a coordinate or a counter: a century of days, or a grid far finer than any here.
+const COLUMN_LIMIT: u64 = 10_000_000;
+/// Most pixels of a grid. The whole world in MODIS pixels has 3.7 times as many.
+const GRID_LIMIT: usize = 1_000_000_000;
+
+/// Said of a result whose files cannot be read.
+fn unreadable(here: &Path, e: impl std::fmt::Display) -> String {
+    let (here, said) = (here.display(), e.to_string());
+    match said.contains("(os error ") {
+        true => format!("{here} cannot be read: check that its drive is connected ({said})"),
+        false => format!("{here} is damaged or was copied only in part: some of its files cannot be read. Copy it again whole, or make the run again ({said})"),
+    }
+}
+
 /// A small array as numbers, whatever integer or float type it is stored in.
 fn column(files: &Arc<FilesystemStore>, root: &Value, name: &str) -> Res<Vec<f64>> {
     let array = Array::open(files.clone(), &format!("/{name}")).map_err(|e| format!("{name}: {e}"))?;
+    // memory is taken for the size the file gives: an absurd one would end the program
+    if array.shape().iter().try_fold(1u64, |n, side| n.checked_mul(*side)).is_none_or(|n| n > COLUMN_LIMIT) {
+        return Err(format!("{name}: its size makes no sense").into());
+    }
     let all = ArraySubset::new_with_shape(array.shape().to_vec());
     Ok(match root["consolidated_metadata"]["metadata"][name]["data_type"].as_str() {
         Some("float64") => array.retrieve_array_subset(&all)?,
@@ -183,7 +201,7 @@ fn column(files: &Arc<FilesystemStore>, root: &Value, name: &str) -> Res<Vec<f64
 }
 
 /// Whether anything in a folder, at any depth, is a link to another place.
-fn linked(folder: &Path) -> bool {
+pub fn linked(folder: &Path) -> bool {
     let leads_out = |e: std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_symlink() || (t.is_dir() && linked(&e.path())));
     std::fs::read_dir(folder).into_iter().flatten().flatten().any(leads_out)
 }
@@ -256,7 +274,10 @@ impl Store {
         let here = path.display();
         let head = path.join("zarr.json");
         let text = std::fs::symlink_metadata(&head).is_ok_and(|m| m.is_file()).then(|| std::fs::read_to_string(&head).ok()).flatten();
-        let text = text.ok_or_else(|| format!("{here} is not a SnowMapPy result: choose the folder a run made, its name ends in .zarr"))?;
+        let text = text.ok_or_else(|| match path.exists() {
+            true => format!("{here} is not a SnowMapPy result: choose the folder a run made, its name ends in .zarr"),
+            false => format!("{here} does not exist: it may have been moved, renamed or deleted, or its drive is not connected. If it was moved, open it in its new place"),
+        })?;
         let root: Value = serde_json::from_str(&text).map_err(|e| format!("{here} is damaged: its zarr.json cannot be read ({e})"))?;
         let nodes = root["consolidated_metadata"]["metadata"].as_object().ok_or(format!("{here}: nothing is saved in it yet"))?;
         // A result may come from anyone: nothing in it leads to another folder or computer, neither
@@ -281,7 +302,8 @@ impl Store {
             return Err(format!("{here} holds a link to another place: it is not opened").into());
         }
         let files = Arc::new(FilesystemStore::new(path).map_err(|e| format!("{here}: {e}"))?);
-        let (lat, lon) = (column(&files, &root, "lat")?, column(&files, &root, "lon")?);
+        let read = |name: &str| column(&files, &root, name).map_err(|e| unreadable(path, e));
+        let (lat, lon) = (read("lat")?, read("lon")?);
         if lat.is_empty() || lon.is_empty() {
             return Err(format!("{here}: the grid is empty").into());
         }
@@ -293,7 +315,7 @@ impl Store {
         let step = [step(&lat, "lat")?, step(&lon, "lon")?];
         let units = nodes.get("time").and_then(|t| t["attributes"]["units"].as_str()).unwrap_or("");
         let (unit, base) = time::parse_cf_units(units).map_err(|_| format!("{here}: the units of its dates are not understood"))?;
-        let days: Vec<i64> = column(&files, &root, "time")?.iter().map(|t| (base + (t * unit as f64).round() as i64).div_euclid(time::DAY)).collect();
+        let days: Vec<i64> = read("time")?.iter().map(|t| (base + (t * unit as f64).round() as i64).div_euclid(time::DAY)).collect();
         if days.is_empty() {
             return Err(format!("{here}: it holds no day").into());
         }
@@ -302,7 +324,22 @@ impl Store {
             return Err(not_ours().into());
         }
         let written = root["attributes"]["snowmappy_days_written"].as_u64().map_or(days.len(), |d| d as usize).min(days.len());
-        let data = Array::open(files.clone(), &format!("/{var}")).map_err(|e| format!("{var}: {e}"))?;
+        let data = Array::open(files.clone(), &format!("/{var}")).map_err(|e| unreadable(path, format!("{var}: {e}")))?;
+        // the values belong to that grid and hold those days (more, while a result that grows takes its new length)
+        let shape = data.shape();
+        if shape.len() != 3 || shape[1..] != [lat.len() as u64, lon.len() as u64] || shape[0] < written as u64 || lat.len() * lon.len() > GRID_LIMIT {
+            return Err(unreadable(path, format!("{var}: its size makes no sense")).into());
+        }
+        // days whose file is gone would read as days without any value. The writer makes one file
+        // for every so many days, also when they hold none
+        let file = &nodes[var]["chunk_grid"]["configuration"]["chunk_shape"];
+        let holds = |axis: usize| file[axis].as_u64().unwrap_or(0) as usize;
+        if nodes[var]["codecs"][0]["name"] == "sharding_indexed" && holds(0) > 0 && holds(1) >= lat.len() && holds(2) >= lon.len() {
+            let mut names = (0..written.div_ceil(holds(0))).map(|n| format!("{var}/c/{n}/0/0"));
+            if let Some(gone) = names.find(|name| !path.join(name).is_file()) {
+                return Err(unreadable(path, format!("{gone} is missing")).into());
+            }
+        }
         Ok(Store { path: path.to_path_buf(), data, files, var: var.clone(), root, lat, lon, step, days, written })
     }
 
@@ -347,7 +384,7 @@ impl Store {
         let counter = |name: &str| column(&self.files, &self.root, name).map(|v| json!(v[..self.written.min(v.len())]));
         let scale: Vec<String> = SCALE.iter().map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect();
         Ok(json!({
-            "variable": self.var, "dtype": self.node()["data_type"],
+            "id": self.root["attributes"]["id"], "variable": self.var, "dtype": self.node()["data_type"],
             "rows": self.lat.len(), "cols": self.lon.len(), "bounds": self.bounds(), "map_bounds": self.map_bounds(),
             "days": self.days.len(), "written": self.written, "first_day": day(0), "last_day": day(self.days.len() - 1),
             "scale": scale,
@@ -444,6 +481,10 @@ impl Store {
 
     /// Stored values of a block as f32, NaN where there is none. Time, rows, columns.
     fn values(&self, ranges: [Range<usize>; 3]) -> Res<Vec<f32>> {
+        self.read(ranges).map_err(|e| unreadable(&self.path, e).into())
+    }
+
+    fn read(&self, ranges: [Range<usize>; 3]) -> Res<Vec<f32>> {
         let block = ArraySubset::new_with_ranges(&ranges.map(|r| r.start as u64..r.end as u64));
         Ok(match self.node()["data_type"].as_str() {
             Some("float16") => self.data.retrieve_array_subset::<Vec<half::f16>>(&block)?.into_iter().map(f32::from).collect(),
@@ -548,6 +589,8 @@ impl Store {
         // both if that would leave grid rows out, fewer of both beyond `max_px`
         let tall = (m_top - m_bottom) / (east - west).to_radians() * cols as f64;
         let scale = (rows as f64 / tall).max(1.0).min(max_px as f64 / tall.max(cols as f64));
+        // up to three times finer where there is room: a grid row is then drawn close to where it lies
+        let scale = scale * (max_px as f64 / (scale * tall.max(cols as f64))).floor().clamp(1.0, 3.0);
         let (width, height) = (((cols as f64 * scale).round() as usize).max(1), ((tall * scale).round() as usize).max(1));
         let north_first = self.lat[0] >= self.lat[rows - 1];
         let mut index = vec![MISSING; width * height];
@@ -856,7 +899,7 @@ impl Store {
         let layout = Layout { chunk: [0, 1, 2].map(|a| inner[a].as_u64().unwrap_or(1) as usize), zstd_level: FSC_ZSTD_LEVEL, time_last: false, grow };
         let times: Vec<i64> = self.days[..n].iter().map(|d| d * time::DAY).collect();
         let (variable, lat_lon) = (variable.as_object().cloned().unwrap_or_default(), (&self.lat[..], &self.lon[..]));
-        let (writer, kept) = Writer::create::<f32>((out, FSC, ["lat", "lon"], lat_lon, &times, layout, (variable, coords, attrs), continued))?;
+        let (mut writer, kept) = Writer::create::<f32>((out, FSC, ["lat", "lon"], lat_lon, &times, layout, (variable, coords, attrs), continued))?;
         // from here a stop leaves a store that says what it holds
         writer.checkpoint(Some(kept))?;
         let days = writer.block_days();
@@ -867,6 +910,7 @@ impl Store {
         }
         writer.sync_days(kept, n)?;
         writer.checkpoint(None)?;
+        writer.settle()?;
         Ok(json!({"file": out, "days": n, "first_day": self.date(0), "last_day": self.date(n - 1), "megabytes": (bytes(out) as f64 / 1e4).round() / 100.0}))
     }
 
