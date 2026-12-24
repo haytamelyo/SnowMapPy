@@ -50,10 +50,9 @@ pub struct Options<'a> {
     pub var_name: &'a str,
     pub counters_csv: bool,
     /// Go on from the last complete block of a store that an earlier run of the same job left
-    /// unfinished (same inputs, options and layout); anything else at the output path is replaced.
-    /// With a layout that grows, a finished store goes on to the new end of the series; a
-    /// store of another job is an error then, and so is a store that grows for any resume
-    /// (`store::Writer::create`).
+    /// unfinished (same inputs, options and layout), or make it if there is none; with a layout
+    /// that grows, a finished store goes on to the new end of the series. The store of another
+    /// job is an error (`store::Writer::create`). Without it, a store at the output path is replaced.
     pub resume: bool,
     /// The state of the output (data, counters, days written) is forced to disk when a block
     /// is finished and this much time has passed since the last time: what a crash can cost
@@ -233,11 +232,11 @@ pub fn run<T: Out>(source: &dyn Source, out_dir: &Path, name: &str, opt: &Option
         });
 
         // Asks the caller whether to go on, with output days 0..o computed; a stop first saves
-        // what is written since `saved`.
+        // what is written since `saved`. With every day saved there is nothing left to stop.
         let go_on = |o: usize, saved: usize, counts: &[Counts]| -> Res<()> {
             let written = if o == n_out { o } else { o / block_days * block_days };
             let now = Progress { ingested: ingested.load(Relaxed), computed: o, written, days_in: n_in, days_out: n_out };
-            if opt.progress.is_none_or(|go_on| go_on(now)) {
+            if opt.progress.is_none_or(|go_on| go_on(now)) || o == n_out {
                 return Ok(());
             }
             if written > saved {

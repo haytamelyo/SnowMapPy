@@ -17,9 +17,10 @@ way QGIS reads them, and compared with what xarray reads from the store:
              every column against numpy (areas and shares as whole pixels, FSC from a line),
              a few columns in their fixed order, and unknown or no columns refused.
   fsc        the fractional snow cover as a Zarr store: float32, the result's coordinates and
-             chunks bit for bit, every value against numpy and against the NetCDF of the same
-             reading, its attributes.
-Then: a store whose rows run from south to north (written here with xarray) gives the same
+             bit for bit, every value against numpy and against the NetCDF of the same
+             reading, its attributes. Saved again from that store, the values keep their name
+             and unit, and a second equation is refused.
+Then: a file takes the place of another only once it is whole, and nothing else is left beside it; a store whose rows run from south to north (written here with xarray) gives the same
 file as its north-first twin; an FSC store of a result that grows is continued for the same
 reading and replaced for another, and replaced for a result that does not grow; days that are
 not there, a float64 store and a place outside the grid are refused, and a refused GeoTIFF
@@ -250,8 +251,26 @@ def check(store: Path, label: str) -> None:
     nc = tmp / f"{store.stem}_all_fsc.nc"
     call("netcdf", str(store), "0", str(n - 1), str(nc), json.dumps(line))
     with xr.open_dataset(nc, engine="scipy") as file:
-        p += [] if same_bits(xr.open_zarr(out, consolidated=True)["fractional_snow_cover"].values, file["fractional_snow_cover"].values) else ["the Zarr store and the NetCDF file differ"]
+        percent = xr.open_zarr(out, consolidated=True)["fractional_snow_cover"].values
+        p += [] if same_bits(percent, file["fractional_snow_cover"].values) else ["the Zarr store and the NetCDF file differ"]
     step(f"{label} FSC as Zarr", p, f"{n} days from a line: against numpy and the NetCDF, coordinates, chunks, attributes")
+
+    # that store, saved again for other programs: percent, not NDSI, and no second equation
+    p = geotiff(out, 0, n - 1, ds, percent)
+    nc, series = tmp / f"{store.stem}_again.nc", tmp / f"{store.stem}_again.csv"
+    said = json.loads(call("netcdf", str(out), "0", str(n - 1), str(nc)))
+    with xr.open_dataset(nc, engine="scipy") as file:
+        v = file["fractional_snow_cover"]
+        p += [] if said["values"] == "fractional_snow_cover_percent" and v.attrs["units"] == "percent" and v.attrs["comment"] and same_bits(v.values, percent) else ["its NetCDF"]
+    call("pixel-csv", str(out), repr(float(ds["lon"].values[1])), repr(float(ds["lat"].values[1])), str(series))
+    p += [] if series.read_text().splitlines()[0] == "date,latitude,longitude,fractional_snow_cover_percent" else ["the column of its pixel CSV"]
+    again = json.dumps(line)
+    for args in (["geotiff", str(out), "0", "0", str(tmp / "no.tif"), again], ["netcdf", str(out), "0", "0", str(tmp / "no.nc"), again], ["region", str(out), again], ["region", str(out), again, str(tmp / "no.csv")],
+                 ["fsc", str(out), again, str(tmp / "no.zarr")], ["picture", str(out), "0", str(tmp / "no.png"), again]):
+        said = call(*args, ok=False)
+        p += [] if "already holds fractional snow cover" in said else [f"{args[0]} with an equation: {said}"]
+    p += [f"{left.name} was left" for left in tmp.glob("no.*")]
+    step(f"{label} FSC store saved again", p, "GeoTIFF, NetCDF, pixel CSV; 6 second equations refused")
 
 
 first = None
@@ -311,6 +330,19 @@ for what, args in refused.items():
     done = subprocess.run([a.bin, *args], capture_output=True, text=True)
     problems += [] if done.returncode != 0 and done.stderr.strip() and not Path(args[-1]).exists() else [f"{what}: {'accepted' if done.returncode == 0 else 'a file was left behind'}"]
 step("refusals", problems, f"{len(refused)} refused, no file left")
+
+# a file is written beside its place and takes it once whole: a reader of the old one keeps it
+# whole, and a save that cannot take the place (on Windows, while the old file is open) changes nothing
+old = tmp / "in_use.tif"
+call("geotiff", str(first), "0", "0", str(old))
+before, problems = old.read_bytes(), []
+with open(old, "rb") as reader:
+    start = reader.read(100)
+    done = subprocess.run([a.bin, "geotiff", str(first), "1", "3", str(old)], capture_output=True, text=True)
+    problems += [] if start + reader.read() == before else ["the file being read changed"]
+problems += [] if (old.read_bytes() == before) == (done.returncode != 0) and (done.returncode == 0 or "open in another program" in done.stderr) else [f"exit {done.returncode}: {done.stderr}"]
+problems += [f"{left.name} was left" for left in tmp.glob("*.part")]
+step("a file in use", problems, "replaced as a whole" if done.returncode == 0 else "refused, unchanged")
 
 shutil.rmtree(tmp, ignore_errors=True)
 sys.exit(1 if failed else 0)

@@ -529,8 +529,6 @@ pub type Create<'a> =
 /// Root attributes present only while a store is being written.
 const STATUS: &str = "snowmappy_status";
 const DAYS_WRITTEN: &str = "snowmappy_days_written";
-/// Root attributes that differ between two runs of the same job.
-const VOLATILE: [&str; 6] = ["id", "history", "date_created", "date_modified", STATUS, DAYS_WRITTEN];
 
 /// Replace a small file in one step: a temporary file, forced to disk, renamed over it. On
 /// Windows the rename fails while a reader has the old file open, so it is tried again.
@@ -563,10 +561,9 @@ fn read(p: &Path) -> Option<Value> {
 
 /// What an earlier run of the same job left at `path`: the days it holds (a finished store
 /// counts as all its days), the length of its series and its root attributes. The same job
-/// means the same data array and the same root attributes apart from the `VOLATILE` ones. For a
-/// store that grows it means the same data array but for its shape and attributes, and the same
-/// parameters (but the end date), region and bounds: a list of what decides the values, so that
-/// a later version of SnowMapPy, with other words in the other attributes, goes on with it.
+/// means the same data array but for its attributes, and the same parameters, region and bounds:
+/// a list of what decides the values, so that a later version of SnowMapPy, with other words in
+/// the other attributes, goes on with it. A store that grows may be longer, to a later end date.
 fn stored(path: &Path, var: &str, array: &Value, attrs: &Map<String, Value>, grow: bool) -> Option<(usize, usize, Value)> {
     // the new metadata goes through text like the stored one, so that numbers compare equal
     let text = |v: &Value| serde_json::from_str::<Value>(&v.to_string()).ok();
@@ -574,13 +571,10 @@ fn stored(path: &Path, var: &str, array: &Value, attrs: &Map<String, Value>, gro
     let (old_attrs, new_attrs) = (&root["attributes"], text(&Value::Object(attrs.clone()))?);
     let decides = |a: &Value| -> Option<Value> {
         let config: Value = serde_json::from_str(a["snowmappy_config"].as_str()?).ok()?;
-        Some(json!([without(&config, &["end_date"])?, a["snowmappy_roi_sha256"], a["geospatial_bounds"]]))
+        Some(json!([without(&config, if grow { &["end_date"] } else { &[] })?, a["snowmappy_roi_sha256"], a["geospatial_bounds"]]))
     };
-    let same = if grow {
-        without(&old, &["shape", "attributes"])? == without(&new, &["shape", "attributes"])? && decides(old_attrs)? == decides(&new_attrs)?
-    } else {
-        old == new && without(old_attrs, &VOLATILE)? == without(&new_attrs, &VOLATILE)?
-    };
+    let may_differ: &[&str] = if grow { &["shape", "attributes"] } else { &["attributes"] };
+    let same = without(&old, may_differ)? == without(&new, may_differ)? && decides(old_attrs)? == decides(&new_attrs)?;
     let length = old["shape"][0].as_u64().unwrap_or(0) as usize;
     same.then(|| (old_attrs[DAYS_WRITTEN].as_u64().map_or(length, |d| d as usize), length, old_attrs.clone()))
 }
@@ -590,10 +584,9 @@ impl Writer {
     /// days, and return it with 0. An existing Zarr store at the path is replaced; anything else
     /// there is an error, so a wrong path never deletes other data. With `resume`, a store left
     /// by an earlier run of the same job is kept instead, and the number of days it holds is
-    /// returned: the next `write_days` starts there. On resume, a store that grows is never
-    /// replaced, nor is any store replaced by one that grows (another job's is an error, unless
-    /// it holds no day yet); continued, it takes the new length and its last `RECHECK` days are
-    /// computed again.
+    /// returned: the next `write_days` starts there. One that grows takes the new length, and its
+    /// last `RECHECK` days are computed again. On resume, another job's store is an error and is
+    /// left as it is.
     pub fn create<T: Out>((path, var, yx, (lat, lon), times, layout, (var_attrs, coord_attrs, mut attrs), resume): Create) -> Res<(Writer, usize)> {
         let [y_attrs, x_attrs, mut t_attrs, crs_attrs] = coord_attrs;
         let shape = [times.len(), lat.len(), lon.len()];
@@ -627,11 +620,10 @@ impl Writer {
             if !path.join("zarr.json").is_file() && !path.join(".zgroup").is_file() {
                 return Err(format!("{} exists and is not a Zarr store; not overwriting it", path.display()).into());
             }
-            // a resume never replaces a store that grows, nor is a store replaced by one that
-            // grows; a root with no attributes yet holds no day, and may go
-            let holds = read(&path.join("zarr.json")).is_some_and(|root| root["attributes"].is_object());
-            if resume && holds && (layout.grow || read(&path.join(var).join("zarr.json")).is_some_and(|a| grows(&a))) {
-                return Err(format!("{}: the result does not match this run; nothing was changed", path.display()).into());
+            // a resume replaces nothing but a store just begun: its root has no attributes yet
+            let begun = path.join("zarr.json").is_file() && read(&path.join("zarr.json")).is_none_or(|root| root["attributes"].is_null());
+            if resume && !begun {
+                return Err(format!("{}: the result does not match this run (another run may have replaced it): nothing was changed", path.display()).into());
             }
             std::fs::remove_dir_all(path)?;
         }
@@ -656,27 +648,23 @@ impl Writer {
         };
         let (level, time_last) = (layout.zstd_level, layout.time_last);
         let w = Writer { store: open_store(path)?, root: path.to_path_buf(), var: var.into(), shape, chunk, shard_blocks, level, time_last, attrs };
-        match found {
-            Some((days, length, _)) if layout.grow => {
-                if length > shape[0] {
-                    return Err(format!("{} holds {length} days and this run {}: nothing was changed", path.display(), shape[0]).into());
-                }
-                // the root says what is kept before anything is cut, so that a stop at any moment
-                // leaves a store that says what it holds
-                let kept = grow_from(days, length, shape[0], chunk[0]);
-                w.checkpoint(Some(kept))?;
-                w.rewind(kept)?;
-                replace(&path.join(var).join("zarr.json"), serde_json::to_string_pretty(&array)?.as_bytes())?;
-                put_time(&w)?;
-                return Ok((w, kept));
+        if let Some((days, length, _)) = found {
+            if length > shape[0] {
+                return Err(format!("{} holds {length} days and this run {}: nothing was changed", path.display(), shape[0]).into());
             }
-            Some((days, _, _)) => {
-                // whole blocks only, unless every day is there
-                let days = if days < shape[0] { days / chunk[0] * chunk[0] } else { shape[0] };
-                w.rewind(days)?;
-                return Ok((w, days));
-            }
-            None => {}
+            // whole blocks only, unless every day is there
+            let kept = match layout.grow {
+                true => grow_from(days, length, shape[0], chunk[0]),
+                false if days < shape[0] => days / chunk[0] * chunk[0],
+                false => shape[0],
+            };
+            // the root says what is kept before anything is cut, so that a stop at any moment
+            // leaves a store that says what it holds
+            w.checkpoint(Some(kept))?;
+            w.rewind(kept)?;
+            replace(&path.join(var).join("zarr.json"), serde_json::to_string_pretty(&array)?.as_bytes())?;
+            put_time(&w)?;
+            return Ok((w, kept));
         }
         std::fs::create_dir_all(path.join(var))?;
         // a root from the first moment: a run stopped right here leaves a store, not an unknown folder

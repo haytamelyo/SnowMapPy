@@ -155,6 +155,9 @@ pub const REGION_COLUMNS: [&str; 12] = [
 /// Area counted for each pixel with snow in `snow_cover_area_km2`: 500 m x 500 m, the nominal
 /// MODIS pixel, whatever the pixel's true area.
 const SNOW_PIXEL_KM2: f64 = 0.25;
+/// The variable of a store of fractional snow cover (`Store::fsc_zarr`), and its name in words.
+const FSC: &str = "fractional_snow_cover";
+const FSC_NAME: &str = "Fractional snow cover from the gap-filled NDSI snow cover";
 /// Fractional snow cover is saved with this zstd level, as the runs save the NDSI.
 const FSC_ZSTD_LEVEL: i32 = 15;
 /// Most values decoded in one read (about 256 MB as float32).
@@ -179,6 +182,24 @@ fn column(files: &Arc<FilesystemStore>, root: &Value, name: &str) -> Res<Vec<f64
 fn bytes(folder: &Path) -> u64 {
     let size = |e: std::fs::DirEntry| if e.path().is_dir() { bytes(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) };
     std::fs::read_dir(folder).into_iter().flatten().flatten().map(size).sum()
+}
+
+/// Write a file beside its place and give it its name once it is whole, then tell its size: a
+/// program that ends meanwhile leaves no cut file that opens as a good one, and a file of that
+/// name stays until the new one takes its place.
+fn whole(out: &Path, write: impl FnOnce(&Path) -> Res<()>) -> Res<u64> {
+    let mut part = out.as_os_str().to_owned();
+    part.push(".part");
+    let done = write(Path::new(&part)).and_then(|()| match std::fs::rename(&part, out) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && out.is_file() => {
+            Err(format!("{} is open in another program: close it there, or choose another name ({e})", out.display()).into())
+        }
+        renamed => Ok(renamed.and_then(|()| std::fs::metadata(out))?.len()),
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
 }
 
 /// The pixel a position falls in, along one axis of pixel centres `c` that are `step` apart.
@@ -233,6 +254,20 @@ impl Store {
 
     fn node(&self) -> &Value {
         &self.root["consolidated_metadata"]["metadata"][&self.var]
+    }
+
+    /// Whether the store holds fractional snow cover (`fsc_zarr`) and not the NDSI of a run.
+    pub fn is_fsc(&self) -> bool {
+        self.var == FSC
+    }
+
+    /// Fractional snow cover is computed from NDSI: from a store that already holds it, it would
+    /// be computed twice.
+    fn refuse_fsc(&self) -> Res<()> {
+        if self.is_fsc() {
+            return Err("this result already holds fractional snow cover: open the result of the run for its NDSI or another equation".into());
+        }
+        Ok(())
     }
 
     /// West, south, east, north: the outer edges of the pixels.
@@ -361,6 +396,7 @@ impl Store {
         }
         let mut grid = self.values([t..t + 1, 0..self.lat.len(), 0..self.lon.len()])?;
         if let Some(snow) = snow {
+            self.refuse_fsc()?;
             grid.iter_mut().for_each(|v| *v = snow.percent(*v));
         }
         Ok(self.draw(&grid, max_px))
@@ -376,6 +412,7 @@ impl Store {
     /// The region day by day (see `Region`), both readings in one pass. Every value written so
     /// far is decoded, at most `BLOCK` at a time. Areas are those of the grid's cells on a sphere.
     pub fn region(&self, snow: Snow) -> Res<Region> {
+        self.refuse_fsc()?;
         let (rows, cols, pixels) = (self.lat.len(), self.lon.len(), self.pixels());
         let cell: Vec<f64> = self.lat.iter().map(|lat| self.step[0] * KM_PER_DEGREE * self.step[1] * KM_PER_DEGREE * lat.to_radians().cos()).collect();
         let mut region = Region {
@@ -498,17 +535,17 @@ impl Store {
     /// What `geotiff` and `netcdf` share: the checks, no half file left behind, the answer.
     fn save(&self, steps: Range<usize>, out: &Path, snow: Option<Snow>, kind: &str, write: fn(&Self, Range<usize>, &Path, Option<Snow>) -> Res<()>) -> Res<Value> {
         self.refuse_float64(kind)?;
+        if snow.is_some() {
+            self.refuse_fsc()?;
+        }
         if steps.is_empty() || steps.end > self.written {
             return Err(format!("nothing to save: the result has {} saved days", self.written).into());
         }
-        let written = write(self, steps.clone(), out, snow).and_then(|()| Ok(std::fs::metadata(out)?.len()));
-        if written.is_err() {
-            let _ = std::fs::remove_file(out); // not half a file
-        }
+        let written = whole(out, |part| write(self, steps.clone(), part, snow))?;
         Ok(json!({
             "file": out, "days": steps.len(), "first_day": self.date(steps.start), "last_day": self.date(steps.end - 1),
-            "megabytes": (written? as f64 / 1e4).round() / 100.0,
-            "values": if snow.is_some() { "fractional_snow_cover_percent" } else { "ndsi_snow_cover" },
+            "megabytes": (written as f64 / 1e4).round() / 100.0,
+            "values": if snow.is_some() || self.is_fsc() { "fractional_snow_cover_percent" } else { "ndsi_snow_cover" },
         }))
     }
 
@@ -564,10 +601,10 @@ impl Store {
             }
         }
         let (rows, cols, days) = (self.lat.len(), self.lon.len(), steps.len());
-        let described = snow.map(|s| s.describe());
-        let (var, long_name, units) = match &described {
-            Some(_) => ("fractional_snow_cover", "Fractional snow cover from the gap-filled NDSI snow cover", "percent"),
-            None => (self.var.as_str(), "Gap-filled MODIS NDSI snow cover", "1"),
+        let described = snow.map(|s| s.describe()).or_else(|| self.node()["attributes"]["comment"].as_str().filter(|_| self.is_fsc()).map(str::to_owned));
+        let (var, long_name, units) = match snow.is_some() || self.is_fsc() {
+            true => (FSC, FSC_NAME, "percent"),
+            false => (self.var.as_str(), "Gap-filled MODIS NDSI snow cover", "1"),
         };
         let mut data_atts = vec![("long_name", Att::Text(long_name)), ("units", Att::Text(units)), ("_FillValue", Att::Float(f32::NAN)), ("grid_mapping", Att::Text("crs"))];
         if let Some(text) = &described {
@@ -653,7 +690,7 @@ impl Store {
                 .collect();
             text += &(line.join(",") + "\n");
         }
-        std::fs::write(out, text)?;
+        whole(out, |part| Ok(std::fs::write(part, text)?))?;
         Ok(json!({"file": out, "days": region.mean.len()}))
     }
 
@@ -665,6 +702,7 @@ impl Store {
     /// (its last days computed again, as an update of the run does); one with another reading,
     /// or of a result that does not grow, is replaced; anything else is refused.
     pub fn fsc_zarr(&self, snow: Snow, out: &Path) -> Res<Value> {
+        self.refuse_fsc()?;
         self.refuse_float64("Zarr store of fractional snow cover")?;
         let (n, here, source) = (self.written, out.display(), &self.root["attributes"]);
         if n == 0 {
@@ -716,7 +754,7 @@ impl Store {
         attrs.insert("history".into(), json!(history));
 
         let variable = json!({
-            "long_name": "Fractional snow cover from the gap-filled NDSI snow cover", "standard_name": "surface_snow_area_fraction",
+            "long_name": FSC_NAME, "standard_name": "surface_snow_area_fraction",
             "units": "percent", "valid_range": [0.0, 100.0], "grid_mapping": "spatial_ref", "coordinates": "spatial_ref",
             "coverage_content_type": "modelResult", "comment": snow.describe(),
         });
@@ -730,7 +768,7 @@ impl Store {
         let layout = Layout { chunk: [0, 1, 2].map(|a| inner[a].as_u64().unwrap_or(1) as usize), zstd_level: FSC_ZSTD_LEVEL, time_last: false, grow };
         let times: Vec<i64> = self.days[..n].iter().map(|d| d * time::DAY).collect();
         let (variable, lat_lon) = (variable.as_object().cloned().unwrap_or_default(), (&self.lat[..], &self.lon[..]));
-        let (writer, kept) = Writer::create::<f32>((out, "fractional_snow_cover", ["lat", "lon"], lat_lon, &times, layout, (variable, coords, attrs), continued))?;
+        let (writer, kept) = Writer::create::<f32>((out, FSC, ["lat", "lon"], lat_lon, &times, layout, (variable, coords, attrs), continued))?;
         // from here a stop leaves a store that says what it holds
         writer.checkpoint(Some(kept))?;
         let days = writer.block_days();
@@ -826,11 +864,11 @@ impl Store {
     pub fn pixel_csv(&self, lon: f64, lat: f64, out: &Path) -> Res<Value> {
         let pixel = self.pixel(lon, lat)?;
         let (lat, lon) = (pixel["lat"].as_f64().unwrap_or(lat), pixel["lon"].as_f64().unwrap_or(lon));
-        let mut text = String::from("date,latitude,longitude,ndsi_snow_cover\n");
+        let mut text = format!("date,latitude,longitude,{}\n", if self.is_fsc() { "fractional_snow_cover_percent" } else { "ndsi_snow_cover" });
         for (t, value) in pixel["values"].as_array().into_iter().flatten().enumerate() {
             text += &format!("{},{lat},{lon},{}\n", self.date(t), value.as_f64().map_or(String::new(), |v| v.to_string()));
         }
-        std::fs::write(out, text)?;
+        whole(out, |part| Ok(std::fs::write(part, text)?))?;
         Ok(json!({"file": out, "days": self.written, "row": pixel["row"], "col": pixel["col"], "lat": lat, "lon": lon}))
     }
 }

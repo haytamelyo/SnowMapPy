@@ -28,8 +28,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -173,8 +173,14 @@ pub fn validate(request: &Value) -> Res<Value> {
                 }
                 b
             };
+            // only days that can have an image count, from the first one's to yesterday's
+            let first = snowmappy_ee::source::first_day();
+            let (a, b) = (a.max(first), if follow { b } else { b.min(today()) });
+            if !follow && b - a < 6 {
+                return Err(format!("there are not 6 days of MODIS images from {start} to {end}: the first is from {}, the newest a few days old", iso(first)).into());
+            }
             // the end date is left out, as in the reference (Earth Engine's filterDate)
-            json!({"source": "earth_engine", "region": region.name, "features": region.features.len(), "first_day": start, "last_day": iso(b - 1), "days": b - a})
+            json!({"source": "earth_engine", "region": region.name, "features": region.features.len(), "first_day": iso(a), "last_day": iso(b - 1), "days": b - a})
         }
         (false, true) => {
             let found = inspect(Path::new(input))?;
@@ -228,6 +234,10 @@ pub fn validate(request: &Value) -> Res<Value> {
     if output.exists() && !overwrite {
         return Err(format!("{} exists: choose another name or set overwrite", output.display()).into());
     }
+    let same_folder = || fs::canonicalize(out_dir).is_ok_and(|dir| fs::canonicalize(input).is_ok_and(|i| i == dir));
+    if !input.is_empty() && ["MOD", "MOD_class", "MYD", "MYD_class", "DEM"].iter().any(|n| n.eq_ignore_ascii_case(name)) && same_folder() {
+        return Err(format!("{} is one of the saved inputs of this run: choose another name or folder", output.display()).into());
+    }
     // full paths: an update may start from another folder
     let mut checked = json!({
         "input": found, "out_dir": std::path::absolute(out_dir)?, "name": name, "method": method, "spatial": spatial,
@@ -254,22 +264,48 @@ fn output_of(request: &Value) -> PathBuf {
     Path::new(request["out_dir"].as_str().unwrap_or_default()).join(format!("{}.zarr", request["name"].as_str().unwrap_or_default()))
 }
 
-/// The name and id of the run kept up to date whose result is `<out_dir>/<name>.zarr`,
-/// however the folder is written (letter case, separators, links).
-fn follower(jobs: &Path, out_dir: &str, name: &str) -> Option<String> {
+/// The run whose result is `<out_dir>/<name>.zarr`, however the folder is written (letter case,
+/// separators, links), if it still needs it: it is kept up to date, or waits or computes.
+fn owner(jobs: &Path, out_dir: &str, name: &str) -> Option<Value> {
     let output = |dir: &str, name: &str| fs::canonicalize(dir).ok().map(|d| d.join(format!("{name}.zarr")).to_string_lossy().to_lowercase());
     let wanted = output(out_dir, name)?;
-    let owner = list(jobs).ok()?.into_iter().find(|job| {
+    list(jobs).ok()?.into_iter().find(|job| {
         let r = &job["request"];
-        r["follow"] == true && output(r["out_dir"].as_str().unwrap_or_default(), r["name"].as_str().unwrap_or_default()).as_deref() == Some(wanted.as_str())
-    })?;
-    Some(format!("{} ({})", owner["request"]["name"].as_str().unwrap_or_default(), owner["id"].as_str().unwrap_or_default()))
+        (r["follow"] == true || ["queued", "computing"].contains(&job["state"].as_str().unwrap_or_default()))
+            && output(r["out_dir"].as_str().unwrap_or_default(), r["name"].as_str().unwrap_or_default()).as_deref() == Some(wanted.as_str())
+    })
+}
+
+/// Whether something is at the place of a result: anything but a store that holds no day yet.
+fn taken(output: &Path) -> bool {
+    let root = read_json(&output.join("zarr.json"));
+    let empty = root.is_object() && (root["attributes"].is_null() || root["attributes"]["snowmappy_days_written"] == 0);
+    output.exists() && !empty
+}
+
+/// The end for the source of a run that goes on with the result it began, `days_out` days long:
+/// the day after the last input day of that series. Earth Engine may have newer images by now, and
+/// with them the series would be another one than the one begun.
+fn begun_end(output: &Path, days_out: &Value) -> Option<i64> {
+    let config: Value = serde_json::from_str(read_json(&output.join("zarr.json"))["attributes"]["snowmappy_config"].as_str()?).ok()?;
+    let day = |key: &str| config[key].as_str().and_then(|d| date(d, key).ok());
+    let (first, last) = (day("start_date")?, day("end_date")?);
+    (days_out.as_i64()? == last - first - 4).then_some(last + 1)
+}
+
+/// Whether a result that was complete once (`before`: the status then) holds those days again, with
+/// `written` days saved: an update first cuts it back to whole blocks.
+fn whole(before: &Value, written: usize) -> bool {
+    let day = |key: &str| before[key].as_str().and_then(|d| date(d, key).ok());
+    !matches!((day("first_day"), day("last_day")), (Some(first), Some(last)) if written as i64 <= last - first)
 }
 
 /// Replace a small file in one step. Another process may be reading it: Windows then refuses
 /// the rename for a moment, so it is tried again.
 fn replace(path: &Path, content: &str) -> Res<()> {
-    let tmp = path.with_extension("tmp");
+    // each write has a file of its own: two programs may resume one run at the same moment
+    static WRITES: AtomicU32 = AtomicU32::new(0);
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Relaxed)));
     fs::write(&tmp, content)?;
     for _ in 0..100 {
         match fs::rename(&tmp, path) {
@@ -277,6 +313,7 @@ fn replace(path: &Path, content: &str) -> Res<()> {
             done => return Ok(done?),
         }
     }
+    let _ = fs::remove_file(&tmp);
     Err(format!("cannot replace {}", path.display()).into())
 }
 
@@ -311,7 +348,13 @@ fn spawn(worker: &[OsString], jobs: &Path, id: &str, resume: bool) -> Res<()> {
         for handle in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
             unsafe { SetHandleInformation(handle, 1, 0) }; // HANDLE_FLAG_INHERIT off
         }
-        cmd.creation_flags(0x0800_0000 | 0x0000_0200); // no console window, its own process group
+        // no console window, its own process group, and out of the job object of a host that ends
+        // its programs with itself (as the MCP SDK for Python does), where that object allows it
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200 | 0x0100_0000);
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200);
     }
     #[cfg(unix)]
     {
@@ -326,26 +369,40 @@ fn spawn(worker: &[OsString], jobs: &Path, id: &str, resume: bool) -> Res<()> {
 /// answers `job-run <jobs> <id>` after its own words: the program calling this, or Python
 /// with the module to run. Returns the job id.
 pub fn start(jobs: &Path, request: &Value, worker: &[OsString]) -> Res<String> {
+    // an assistant may ask for several at once: one after the other, each sees the ones before it
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock();
     // whatever `overwrite` says (and worded without " exists", which offers to replace it)
-    if let Some(owner) = follower(jobs, text(request, "out_dir", "")?, text(request, "name", "out")?) {
-        return Err(format!("This result is kept up to date by the run {owner}: choose another name or folder.").into());
+    if let Some(run) = owner(jobs, text(request, "out_dir", "")?, text(request, "name", "out")?) {
+        let who = format!("{} ({})", run["request"]["name"].as_str().unwrap_or_default(), run["id"].as_str().unwrap_or_default());
+        return Err(match run["request"]["follow"] == true {
+            true => format!("This result is kept up to date by the run {who}: choose another name or folder."),
+            false => format!("The run {who} is still making this result: choose another name or folder, or cancel that run first."),
+        }
+        .into());
     }
     let request = validate(request)?;
     // the output folder, made if missing and written to once: a folder that cannot take the
     // result is said now, not after the download
     let out = Path::new(request["out_dir"].as_str().unwrap_or_default());
-    let probe = out.join(".snowmappy-write-test");
+    let probe = out.join(format!(".snowmappy-write-test-{}", std::process::id()));
     fs::create_dir_all(out)
         .and_then(|_| fs::write(&probe, b""))
         .and_then(|_| fs::remove_file(&probe))
         .map_err(|e| format!("cannot write in {} ({e}): choose another folder for the result", out.display()))?;
-    let now = time::now();
-    let stamp: String = time::iso_datetime(now).chars().filter(char::is_ascii_digit).collect();
-    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.subsec_millis();
-    let id = format!("{}-{}-{millis:03}", &stamp[..8], &stamp[8..14]);
-    let dir = folder(jobs, &id)?;
     fs::create_dir_all(jobs)?;
-    fs::create_dir(&dir).map_err(|e| format!("cannot make the job folder {}: {e}", dir.display()))?;
+    let (id, dir) = loop {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let stamp: String = time::iso_datetime(since.as_secs() as i64).chars().filter(char::is_ascii_digit).collect();
+        let id = format!("{}-{}-{:03}", &stamp[..8], &stamp[8..14], since.subsec_millis());
+        let dir = folder(jobs, &id)?;
+        match fs::create_dir(&dir) {
+            Ok(()) => break (id, dir),
+            // another program took this millisecond
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::thread::sleep(Duration::from_millis(1)),
+            Err(e) => return Err(format!("cannot make the job folder {}: {e}", dir.display()).into()),
+        }
+    };
     fs::write(dir.join("job.json"), serde_json::to_string_pretty(&request)?)?;
     // the region's files, so that a region moved or edited later never stops an update or a resume
     if let Some(shapefile) = request["shapefile"].as_str().map(Path::new) {
@@ -354,7 +411,7 @@ pub fn start(jobs: &Path, request: &Value, worker: &[OsString]) -> Res<String> {
             fs::copy(part, dir.join("region").join(part.file_name().unwrap_or_default()))?;
         }
     }
-    replace(&dir.join("status.json"), &json!({"state": "queued", "heartbeat": now}).to_string())?;
+    replace(&dir.join("status.json"), &json!({"state": "queued", "heartbeat": time::now()}).to_string())?;
     log(&dir, "queued");
     spawn(worker, jobs, &id, false)?;
     Ok(id)
@@ -428,10 +485,10 @@ fn following(dir: &Path, status: &Value) -> Value {
 }
 
 /// What a status keeps of the one before it: the days of the last complete result, the last
-/// known counts until the worker gives new ones, and the last problem with the stores of
-/// fractional snow cover until the next update brings them up to date.
+/// known counts and the time taken until the worker gives new ones, and the last problem with the
+/// stores of fractional snow cover until the next update brings them up to date.
 fn carry(status: &mut Value, before: &Value) {
-    for key in ["first_day", "last_day", "written", "days_out", "fsc_error"] {
+    for key in ["first_day", "last_day", "written", "days_out", "elapsed_s", "fsc_error"] {
         if status[key].is_null() && !before[key].is_null() {
             status[key] = before[key].clone();
         }
@@ -439,7 +496,8 @@ fn carry(status: &mut Value, before: &Value) {
 }
 
 /// Ask a job to stop. Its worker finishes the block in work; what is written stays readable.
-/// A run kept up to date has its updates switched off too (`paused`): no check starts it.
+/// A run kept up to date has its updates switched off too (`paused`): no check starts it. An
+/// update that has cut its result back stops once the days it held are there again.
 pub fn cancel(jobs: &Path, id: &str) -> Res<Value> {
     let current = status(jobs, id)?;
     let dir = folder(jobs, id)?;
@@ -537,8 +595,10 @@ pub fn check(jobs: &Path, worker: &[OsString], only: Option<&str>) -> Res<Value>
             Ok(latest) => {
                 let until = request["until"].as_str().and_then(|u| date(u, "until").ok());
                 let newest = (latest - lag(request)).min(until.unwrap_or(i64::MAX));
-                // the last day the result holds (its days written)
-                let held = results::Store::open(&output_of(request)).ok().and_then(|s| s.days().1.checked_sub(1).map(|t| s.date(t))).and_then(|d| date(&d, "").ok());
+                // the last day the result holds (its days written); a run that has begun none has
+                // none, whatever it was asked to replace
+                let result = if run["days_out"].is_null() { None } else { results::Store::open(&output_of(request)).ok() };
+                let held = result.and_then(|s| s.days().1.checked_sub(1).map(|t| s.date(t))).and_then(|d| date(&d, "").ok());
                 // a failed update that already cut the result, or whose failure may pass by
                 // itself, is tried again at once; one whose result is gone waits for a newer day,
                 // like a done run
@@ -756,19 +816,28 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
     let job: Value = serde_json::from_str(&fs::read_to_string(dir.join("job.json"))?)?;
     let field = |key: &str| job[key].as_str().unwrap_or_default();
     let output = output_of(&job);
+    // a run that never told its days has begun no result: it starts as new
+    let begun = !before["days_out"].is_null();
+    let resume = resume && begun;
+    // the time a run took before it was stopped counts; an update of a complete result has its own
+    let earlier = before["elapsed_s"].as_f64().filter(|_| !before["last_day"].is_string()).unwrap_or(0.0);
     let (start, cancelled, peak) = (Instant::now(), AtomicBool::new(false), Mutex::new(0u64));
     let (written_at, last, known) = (Mutex::new(None::<Instant>), Mutex::new(None::<Progress>), Mutex::new(before.clone()));
+    let from = OnceLock::new(); // the days computed before this worker, for its speed
     let write = |state: &str, p: Option<Progress>, error: Option<&str>| {
         let ram = memory_stats::memory_stats().map_or(0, |m| m.physical_mem as u64);
         let mut peak = peak.lock().unwrap();
         *peak = ram.max(*peak);
         let mut status = json!({
-            "state": state, "heartbeat": time::now(), "elapsed_s": (start.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            "state": state, "heartbeat": time::now(), "elapsed_s": ((earlier + start.elapsed().as_secs_f64()) * 10.0).round() / 10.0,
             "ram_mb": ram >> 20, "peak_ram_mb": *peak >> 20, "pid": std::process::id(), "output": output,
         });
         if let Some(p) = p {
             for (key, days) in [("days_in", p.days_in), ("days_out", p.days_out), ("ingested", p.ingested), ("computed", p.computed), ("written", p.written)] {
                 status[key] = json!(days);
+            }
+            if state == "computing" {
+                status["days_per_s"] = json!((p.computed - from.get_or_init(|| p.computed)) as f64 / start.elapsed().as_secs_f64());
             }
         }
         if let Some(error) = error {
@@ -784,7 +853,7 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
         if at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             *at = Some(Instant::now());
             write("computing", Some(p), None);
-            if dir.join("cancel").exists() {
+            if dir.join("cancel").exists() && whole(&before, p.written) {
                 cancelled.store(true, Relaxed);
             }
         }
@@ -799,9 +868,14 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
     // the copy made at the start; a run made before there were copies reads the region itself
     let copy = dir.join("region").join(original.file_name().unwrap_or_default());
     let shapefile = if copy.is_file() { copy.as_path() } else { original };
-    // a run kept up to date grows, and reaches as far as its source has days, up to `until`
+    // a run kept up to date grows, and reaches as far as its source has days, up to `until`; one
+    // that goes on keeps the series it began
     let follow = job["follow"] == true;
-    let end = follow.then(|| follow_end(job["until"].as_str().and_then(|u| date(u, "until").ok())));
+    let end = match follow {
+        true => Some(follow_end(job["until"].as_str().and_then(|u| date(u, "until").ok()))),
+        false if resume => begun_end(&output, &before["days_out"]),
+        false => None,
+    };
     let opt = Options {
         method: match field("method") {
             "linear" => Method::Linear,
@@ -832,6 +906,9 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
         if before["last_day"].is_string() && !output.exists() {
             return Err(format!("The result is no longer at {}: move it back, then resume this run.", output.display()).into());
         }
+        if !begun && job["overwrite"] != true && taken(&output) {
+            return Err(format!("Another result was saved at {} while this run waited, and it was left as it is: start this run again under another name.", output.display()).into());
+        }
         if field("shapefile").is_empty() {
             return Ok(Box::new(Cached::in_dir(Path::new(field("from_cached")), end)?));
         }
@@ -840,11 +917,36 @@ pub fn run(jobs: &Path, id: &str, resume: bool) -> Res<()> {
         let ask = snowmappy_ee::source::Ask { shapefile, start: field("start"), end: &end };
         Ok(Box::new(snowmappy_ee::source::Earth::open(&ask, snowmappy_ee::connect()?)?))
     };
-    let done = source().and_then(|source| match field("dtype") {
-        "float32" => compute::<f32>(&*source, out, name, &opt),
-        "float64" => compute::<f64>(&*source, out, name, &opt),
-        "uint8" => compute::<u8>(&*source, out, name, &opt),
-        _ => compute::<half::f16>(&*source, out, name, &opt),
+    // nothing is replaced or cut back yet: a stop asked while this connects ends the worker at once
+    let connected = AtomicBool::new(false);
+    let source = std::thread::scope(|s| {
+        let watch = s.spawn(|| {
+            while !connected.load(Relaxed) {
+                if dir.join("cancel").exists() {
+                    let _ = fs::remove_file(dir.join("cancel"));
+                    write("cancelled", None, None);
+                    log(&dir, "cancelled");
+                    std::process::exit(0);
+                }
+                std::thread::park_timeout(Duration::from_millis(250));
+            }
+        });
+        let source = source();
+        connected.store(true, Relaxed);
+        watch.thread().unpark();
+        source
+    });
+    let done = source.and_then(|source| {
+        if dir.join("cancel").exists() {
+            cancelled.store(true, Relaxed);
+            return Err("cancelled".into());
+        }
+        match field("dtype") {
+            "float32" => compute::<f32>(&*source, out, name, &opt),
+            "float64" => compute::<f64>(&*source, out, name, &opt),
+            "uint8" => compute::<u8>(&*source, out, name, &opt),
+            _ => compute::<half::f16>(&*source, out, name, &opt),
+        }
     });
     let last = *last.lock().unwrap();
     match done {
@@ -975,7 +1077,7 @@ pub fn cli(args: &[String]) -> Res<String> {
             pretty(snowmappy_ee::auth::status()?)
         }
         Some("project") => {
-            snowmappy_ee::auth::set_project(arg(1, "the Cloud project id")?)?;
+            snowmappy_ee::choose_project(arg(1, "the Cloud project id")?)?;
             pretty(snowmappy_ee::auth::status()?)
         }
         Some("status") => pretty(status(&jobs()?, id()?)?),
@@ -1066,6 +1168,15 @@ mod tests {
         assert!(!dir.exists());
         assert!(remove(&jobs, "../x").is_err());
         fs::remove_dir_all(&jobs).unwrap();
+    }
+
+    /// An update cuts a complete result back first: a stop waits until its days are there again.
+    #[test]
+    fn a_stop_leaves_no_complete_result_shorter() {
+        let complete = json!({"first_day": "2020-01-04", "last_day": "2020-02-06"}); // 34 days
+        assert!(!whole(&complete, 0) && !whole(&complete, 33));
+        assert!(whole(&complete, 34) && whole(&complete, 40));
+        assert!(whole(&json!({"written": 12}), 0), "a result that was never complete stops at once");
     }
 
     #[test]

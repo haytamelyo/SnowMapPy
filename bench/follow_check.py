@@ -8,8 +8,8 @@ grown and `check` run, as when Earth Engine has new days. Checked:
   1. the first run, then updates across a 32-day block, from a length that is a multiple of 32,
      of one day, and of none (no update, no line); each result holds, byte for byte (data files
      and counters CSV), what a fresh follow run of the same days holds;
-  2. an update cancelled before its first block leaves a readable store of the days it kept,
-     and a second cancelled try keeps as many; the next check finishes it;
+  2. an update cancelled before it begins leaves the result as it was, twice; one stopped after it
+     has begun goes on until the days the result held are there again; the next check finishes it;
   3. a paused run is not updated by `check`; `resume` switches it on and updates it;
   4. a missing result fails its update without a new download, and is not tried again while
      missing; put back, it is not tried again
@@ -34,7 +34,11 @@ grown and `check` run, as when Earth Engine has new days. Checked:
      next update (its last stored days are computed again): the result equals a fresh run;
  12. a run started with relative paths grows when `check` runs from another folder; a store of
      fractional snow cover on a drive that is not there stays in fsc.json, said not reachable;
- 13. an update started while a store of fractional snow cover is saved waits for it, then runs.
+ 13. an update started while a store of fractional snow cover is saved waits for it, then runs;
+ 14. a stopped run that is not kept up to date goes on with the days it began, although its source
+     has more by now and SnowMapPy a newer version;
+ 15. a run kept up to date that replaces a result, stopped before it began, leaves that result as
+     it was, and replaces it once resumed.
 Exit 0 only if everything passes.
 """
 import argparse
@@ -54,6 +58,7 @@ import zarr
 
 import check_metadata
 import compare_outputs
+from locks import hold, release
 
 BENCH = Path(__file__).resolve().parent
 ap = argparse.ArgumentParser()
@@ -105,27 +110,6 @@ def as_fsc(values, snow: dict):
 
 def same_bits(got, want) -> bool:
     return got.dtype == np.float32 and np.array_equal(got, want, equal_nan=True) and np.array_equal(np.signbit(got), np.signbit(want))
-
-
-def hold(lock: Path):
-    """Take the queue lock of a jobs folder, as a computing worker holds it."""
-    f = open(lock, "a+b")
-    if os.name == "nt":
-        import msvcrt
-        f.seek(0)
-        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-    else:
-        import fcntl
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    return f
-
-
-def release(f) -> None:
-    if os.name == "nt":
-        import msvcrt
-        f.seek(0)
-        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-    f.close()
 
 
 results = []
@@ -252,11 +236,9 @@ try:
     shutil.rmtree(B)  # dropped at the next update, which clears the error
     step("FSC store grown with the run", p, f"{len(got)} days after 3 updates")
 
-    # 3. an update cancelled before its first block, twice (the second keeps what the first
-    # kept), then checked again
+    # 3. an update cancelled before it begins, twice: the result stays as it was; then checked again
     grow(201)
-    kept = (size(held) - 8) // 32 * 32
-    p = []
+    untouched, p = tree(out / "M"), []
     for attempt in (1, 2):
         lock = hold(jobs / "queue.lock")  # the worker waits in the queue...
         answer = ok(jobs, "check")
@@ -267,14 +249,11 @@ try:
         (jobs / M / "cancel").touch()  # ...and finds this when it begins
         s = wait(jobs, M)
         p += [] if answer["started"] == [M] and s["state"] == "cancelled" and s.get("last_day") == day(held) else [f"after cancel {attempt}: {answer} {s['state']} {s.get('last_day')}"]
-        attrs = json.loads((out / "M" / "out.zarr" / "zarr.json").read_text())["attributes"]
-        p += [] if attrs.get("snowmappy_status") == "incomplete" and attrs.get("snowmappy_days_written") == kept else [f"cancelled store {attempt} says {attrs.get('snowmappy_status')}, {attrs.get('snowmappy_days_written')} days, not {kept}"]
-    g = zarr.open_group(str(out / "M" / "out.zarr"), mode="r")
-    p += [] if len(g["time"][:]) == len(g["n_missing_initial"][:]) == g["NDSI_Snow_Cover"].shape[0] == size(last(201)) else ["cancelled store unreadable at its new length"]
+        p += [] if tree(out / "M") == untouched else [f"cancel {attempt} changed the result"]
     answer = ok(jobs, "check")
     p += [] if answer["started"] == [M] else [f"check: {answer}"]
     p += updated(wait(jobs, M), 201) + checked(201) + same_as_fresh(201)
-    step("update cancelled before its first block", p, f"{kept} days kept, then {size(held)}")
+    step("update cancelled before it begins", p, f"untouched, then {size(held)} days")
 
     # 13. a store of fractional snow cover is being saved from the result: the update waits for it
     grow(210)
@@ -318,8 +297,28 @@ try:
     step("failed update resumed", updated(wait(jobs, M), 260) + checked(260) + same_as_fresh(260), f"{lines[-1]['days']} days")
     step("update after a resumed one", grown(300), f"{lines[-1]['days']} days")
 
+    # 3b. an update stopped once it has begun: it has cut the result back to whole blocks by then,
+    # and stops only when the days the result held are there again
+    grow(390)
+    before, root = size(held), out / "M" / "out.zarr" / "zarr.json"
+    with open(root, "rb"):  # on Windows the update waits here to replace this file (2 s at most)
+        answer = ok(jobs, "check")
+        end = time.monotonic() + 60
+        while not root.with_name("zarr.tmp").exists() and ok(jobs, "status", M)["state"] in ("queued", "computing") and time.monotonic() < end:
+            time.sleep(0.002)
+        (jobs / M / "cancel").touch()
+    s = wait(jobs, M)
+    now = json.loads(root.read_text())["attributes"].get("snowmappy_days_written", s["written"])
+    p = [] if answer["started"] == [M] and s["state"] in ("cancelled", "done") and now >= before else [f"stopped on the way: {answer} {s['state']}, {now} days left of {before}"]
+    if s["state"] == "cancelled":
+        answer = ok(jobs, "check")
+        p += [] if answer["started"] == [M] else [f"check: {answer}"]
+        s = wait(jobs, M)
+    p += updated(s, 390) + checked(390) + same_as_fresh(390)
+    step("update stopped once it has begun", p, f"{now} days at the stop, {before} before it, {size(held)} in the end")
+
     # 6. a run with until, a result that does not match, then the whole fixture
-    until = 320
+    until = 420
     U = ok(jobs, "start", "--from-cached", str(inp), "--out", str(out / "U"), "--follow", "--until", day(until))["id"]
     X = ok(jobs, "start", "--from-cached", str(inp), "--out", str(out / "X"), "--follow")["id"]
     p = [f"{job}: {s['state']}" for job in (U, X) if (s := wait(jobs, job))["state"] != "done"]
@@ -426,7 +425,42 @@ try:
     entries = [e["out"] for e in json.loads((rel_jobs / Rel / "fsc.json").read_text())]
     error = s["follow"].get("fsc_error")
     step("FSC store on a drive that is not there", [] if entries == [away] and error == f"{away}: not reachable" else [f"fsc.json {entries}, fsc_error {error!r}"], away)
+
+    # 14. a stopped run (not kept up to date) whose source got more days, resumed by a newer version
+    grow(400)
+    own_jobs = tmp / "own-jobs"
+    J = ok(own_jobs, "start", "--from-cached", str(inp), "--out", str(out / "whole"))["id"]
+    p = [] if wait(own_jobs, J)["state"] == "done" else ["the uninterrupted run did not finish"]
+    J = ok(own_jobs, "start", "--from-cached", str(inp), "--out", str(out / "own"), "--threads", "1")["id"]
+    while (s := ok(own_jobs, "status", J))["state"] in ("queued", "computing") and not s.get("written"):
+        time.sleep(0.01)
+    ok(own_jobs, "cancel", J)
+    s = wait(own_jobs, J)
+    part, root = s.get("written", 0), out / "own" / "out.zarr" / "zarr.json"
+    p += [] if s["state"] == "cancelled" and 0 < part < s["days_out"] else [f"not stopped on the way: {s['state']}, {part} of {s.get('days_out')}"]
+    meta = json.loads(root.read_text())
+    meta["attributes"]["product_version"] = meta["attributes"]["snowmappy_version"] = "0.9.9"
+    root.write_text(json.dumps(meta, indent=2), newline="\n")
+    grow(401)
+    ok(own_jobs, "resume", J)
+    s = wait(own_jobs, J)
+    p += [] if s["state"] == "done" and json.loads(root.read_text())["attributes"]["id"] == meta["attributes"]["id"] else [f"resumed: {s['state']} {s.get('error')}; the same store: {json.loads(root.read_text())['attributes']['id'] == meta['attributes']['id']}"]
+    p += [] if data(out / "own", "out") == data(out / "whole", "out") else ["not the result of an uninterrupted run"]
+    step("a stopped run goes on with its own days", p, f"stopped at {part} of {s.get('days_out')} days")
+
+    # 15. a run kept up to date that replaces a result, stopped before it began, then resumed
+    untouched = tree(out / "whole")
+    lock = hold(own_jobs / "queue.lock")
+    J = ok(own_jobs, "start", "--from-cached", str(inp), "--out", str(out / "whole"), "--follow", "--overwrite")["id"]
+    (own_jobs / J / "cancel").touch()
+    release(lock)
+    s = wait(own_jobs, J)
+    p = [] if s["state"] == "cancelled" and tree(out / "whole") == untouched else [f"stopped before it began: {s['state']}, the result there {'kept' if tree(out / 'whole') == untouched else 'changed'}"]
+    ok(own_jobs, "resume", J)
+    s = wait(own_jobs, J)
+    p += [] if s["state"] == "done" and s.get("last_day") == day(last(401)) and json.loads((out / "whole" / "out.zarr" / "zarr.json").read_text())["attributes"]["id"] not in untouched else [f"resumed: {s['state']} {s.get('error')}"]
+    step("a run kept up to date that replaces a result", p + same_as_fresh(401, out / "whole"))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
-sys.exit(0 if all(results) and len(results) == 21 else 1)
+sys.exit(0 if all(results) and len(results) == 24 else 1)

@@ -10,11 +10,17 @@ only (on the same library the MCP server calls):
      with an output that passes both output checks;
   3. a job whose worker is killed reads "interrupted", and resumes the same way;
   4. two jobs started together never compute at the same time, and both end "done";
-  5. bad requests are refused with a message, and nothing is started;
-  6. `list` gives every job, newest first.
+  5. bad requests are refused with a message, and nothing is started, also when the result would
+     replace one of the inputs; several programs starting runs at the same moment all succeed;
+  6. a result belongs to one run at a time: a second run for it is refused while the first waits or
+     computes; an older run resumed onto the result of another, or a run whose turn comes after
+     another result was saved there, fails and changes nothing; a run that replaces a result, stopped
+     before its turn, leaves it as it was, and replaces it once resumed;
+  7. `list` gives every job, newest first.
 Exit 0 only if everything passes.
 """
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -27,6 +33,7 @@ from pathlib import Path
 
 import check_metadata
 import compare_outputs
+from locks import hold, release
 
 BENCH = Path(__file__).resolve().parent
 ap = argparse.ArgumentParser()
@@ -79,6 +86,11 @@ def judged(fixture: str, out: str, combo: str = "nearest_old") -> list:
     return problems + check_metadata.check(*check_metadata.read(tmp / out / "out.zarr"))
 
 
+def tree(out: str) -> dict:
+    """Hashes of the files of a result."""
+    return {str(p.relative_to(tmp / out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in (tmp / out).rglob("*") if p.is_file()}
+
+
 results = []
 
 
@@ -101,12 +113,13 @@ try:
     wait(job, lambda s: s.get("written", 0) > 0 or ended(s))
     call("cancel", job)
     s = wait(job, ended)
-    part = s.get("written", 0)
+    part, taken, least = s.get("written", 0), s["elapsed_s"], []
     problems = [] if s["state"] == "cancelled" and 0 < part < s["days_out"] else [f"after cancel: {s['state']}, {part} of {s.get('days_out')} days"]
     code, answer = call("resume", job)
     problems += [] if code == 0 else [f"resume refused: {answer}"]
-    s = wait(job, lambda s: s["state"] == "done" or (ended(s) and s["state"] != "cancelled"))
+    s = wait(job, lambda s: least.append(s.get("elapsed_s", 0)) or s["state"] == "done" or (ended(s) and s["state"] != "cancelled"))
     problems += [] if s["state"] == "done" else [f"after resume: {s['state']}: {s.get('error')}"]
+    problems += [] if min(least) >= taken else [f"the time taken starts again: {min(least)} s after {taken} s"]
     step("cancel, then resume", problems or judged(a.long, "cancel"), f"stopped at {part} of {s.get('days_out')} days")
 
     # 3. kill the worker, then resume
@@ -140,6 +153,7 @@ try:
 
     # 5. bad requests
     fixture, problems = str(BENCH / "fixtures" / a.short), []
+    shutil.copytree(fixture, tmp / "inputs")
     before = len(json.loads(call("list")[1]))
     for why, args in [
         ("unknown method", ["--from-cached", fixture, "--out", str(tmp / "bad"), "--method", "spline"]),
@@ -150,6 +164,7 @@ try:
         ("no input", ["--out", str(tmp / "bad")]),
         ("input without stores", ["--from-cached", str(tmp), "--out", str(tmp / "bad")]),
         ("output exists", ["--from-cached", fixture, "--out", str(tmp / "plain")]),
+        ("output over an input", ["--from-cached", str(tmp / "inputs"), "--out", str(tmp / "inputs"), "--name", "MOD", "--overwrite"]),
     ]:
         code, answer = call("start", *args)
         problems += [] if code != 0 and answer else [f"{why}: accepted"]
@@ -158,15 +173,55 @@ try:
     problems += [] if code != 0 and "done" in answer else ["a finished job was resumed"]
     code, answer = call("status", "..")
     problems += [] if code != 0 else ["a path was taken as a job id"]
+    problems += [] if (tmp / "inputs" / "MOD.zarr").is_dir() else ["an input was removed"]
+    # five programs at once, into one folder: a run each
+    many = [subprocess.Popen([a.bin, "start", "--from-cached", fixture, "--out", str(tmp / "many"), "--name", f"run{i}", "--jobs", str(jobs)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i in range(5)]
+    said = [(p.communicate(), p.returncode) for p in many]
+    started = {json.loads(answer)["id"] for (answer, _), code in said if code == 0}
+    problems += [] if len(started) == 5 else [f"five runs started at once: {[e for (_, e), code in said if code]}"]
+    problems += [] if all(wait(job, ended)["state"] == "done" for job in started) else ["a run of the five did not finish"]
     step("bad requests are refused", problems)
 
-    # 6. the list
+    # 6. a result belongs to one run at a time
+    lock = hold(jobs / "queue.lock")  # what is started now waits
+    first, problems = start(a.short, "shared"), []
+    for more in ([], ["--overwrite"]):
+        code, answer = call("start", "--from-cached", fixture, "--out", str(tmp / "shared"), *more)
+        problems += [] if code != 0 and "still making this result" in answer and first in answer else [f"a second run for the same result {more}: {answer}"]
+    # a result saved there while this one waits, as by another program
+    late = start(a.short, "late")
+    shutil.copytree(tmp / "plain" / "out.zarr", tmp / "late" / "out.zarr")
+    kept = {out: tree(out) for out in ("late", "plain")}
+    replace = start(a.short, "plain", "--overwrite")
+    call("cancel", replace)
+    release(lock)
+    states = {name: wait(job, ended) for name, job in (("shared", first), ("late", late), ("replace", replace))}
+    problems += [] if [s["state"] for s in states.values()] == ["done", "failed", "cancelled"] and "Another result was saved" in states["late"]["error"] else [f"ended {[(s['state'], s.get('error')) for s in states.values()]}"]
+    problems += [f"{out}: the result there was changed" for out in kept if tree(out) != kept[out]]
+    call("resume", replace)
+    s = wait(replace, lambda s: s["state"] in ("done", "failed"))
+    problems += [] if s["state"] == "done" and tree("plain") != kept["plain"] else [f"the replacing run, resumed: {s['state']} {s.get('error')}"]
+    # an older run, stopped, resumed after another run has replaced its result
+    older = start(a.long, "taken", *slow)
+    wait(older, lambda s: s.get("written", 0) > 0 or ended(s))
+    call("cancel", older)
+    problems += [] if (s := wait(older, ended))["state"] == "cancelled" else [f"the older run: {s['state']}"]
+    newer = start(a.short, "taken", "--overwrite")
+    problems += [] if (s := wait(newer, ended))["state"] == "done" else [f"the newer run: {s['state']} {s.get('error')}"]
+    kept = tree("taken")
+    call("resume", older)
+    s = wait(older, lambda s: s["state"] in ("done", "failed"))
+    problems += [] if s["state"] == "failed" and "does not match this run" in s["error"] and tree("taken") == kept else [f"the older run, resumed: {s['state']} {s.get('error')}, the newer result {'kept' if tree('taken') == kept else 'changed'}"]
+    step("a result belongs to one run", problems or judged(a.short, "shared") + judged(a.short, "plain") + judged(a.short, "taken"))
+
+    # 7. the list
     listed = json.loads(call("list")[1])
     ids = [j["id"] for j in listed]
-    problems = [] if len(ids) == 5 and ids == sorted(ids, reverse=True) else [f"list: {ids}"]
-    problems += [] if all(j["state"] == "done" and j["request"]["out_dir"] for j in listed) else ["a listed job is not done, or has no request"]
+    problems = [] if len(ids) == 15 and ids == sorted(ids, reverse=True) else [f"list: {ids}"]
+    failed = {late, older}
+    problems += [] if all(j["state"] == ("failed" if j["id"] in failed else "done") and j["request"]["out_dir"] for j in listed) else ["a listed job has another state than it ended with, or no request"]
     step("list", problems, f"{len(ids)} jobs")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
-sys.exit(0 if all(results) and len(results) == 6 else 1)
+sys.exit(0 if all(results) and len(results) == 7 else 1)
