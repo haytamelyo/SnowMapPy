@@ -27,8 +27,11 @@ const TERRA: &str = "MODIS/061/MOD10A1";
 const AQUA: &str = "MODIS/061/MYD10A1";
 const DEM: &str = "USGS/SRTMGL1_003";
 const BANDS: [&str; 2] = ["NDSI_Snow_Cover", "NDSI_Snow_Cover_Class"];
-const FIRST_DAY: (i64, i64, i64) = (2000, 2, 24);
 const AQUA_FIRST_DAY: (i64, i64, i64) = (2002, 7, 4);
+/// The day of the first MODIS image, in days since 1970-01-01.
+pub fn first_day() -> i64 {
+    days_from_civil(2000, 2, 24)
+}
 /// xee's mask value, and what it becomes in float32
 const MASK: i64 = 2147483647;
 const MASKED: f32 = 2147483648.0;
@@ -171,7 +174,7 @@ impl Earth {
         if start > end {
             return Err(format!("the first day ({}) is after the last ({})", ask.start, ask.end).into());
         }
-        start = start.max(days_from_civil(FIRST_DAY.0, FIRST_DAY.1, FIRST_DAY.2));
+        start = start.max(first_day());
 
         // 1. the latest Terra image, and the bounds of the region as the server computes them
         let features: Vec<Value> = region
@@ -213,11 +216,10 @@ impl Earth {
         // the reference clamps the end to the latest image's date, which filterDate then excludes
         end = end.min(latest_day);
         if start > end {
-            return Err(format!("no MODIS image yet for these dates: the latest is from {}", iso_date(latest_day * DAY)).into());
+            return Err(format!("no MODIS image for these dates: Earth Engine has them from {} to {}", iso_date(first_day() * DAY), iso_date(latest_day * DAY)).into());
         }
         if end - start < 6 {
-            let first = days_from_civil(FIRST_DAY.0, FIRST_DAY.1, FIRST_DAY.2);
-            let why = if start == first { " (MODIS begins on 2000-02-24)" } else if end == latest_day { " (the latest MODIS image is from then)" } else { "" };
+            let why = if start == first_day() { " (MODIS begins on 2000-02-24)" } else if end == latest_day { " (the latest MODIS image is from then)" } else { "" };
             return Err(format!("the dates must span at least 6 days for the 6-day window, here {} to {}{why}", iso_date(start * DAY), iso_date(end * DAY)).into());
         }
         let ring = first[1]["coordinates"][0].as_array().ok_or("Earth Engine gave no bounds for the region")?;

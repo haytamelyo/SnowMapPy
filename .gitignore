@@ -169,3 +169,4 @@ target/
 
 # Debug symbols of the Python extension (maturin develop)
 *.pdb
+

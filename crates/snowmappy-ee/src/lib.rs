@@ -9,6 +9,7 @@ pub mod rest;
 pub mod shp;
 pub mod source;
 pub mod tiff;
+mod web;
 
 use snowmappy_core::Res;
 

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use snowmappy_core::Res;
 
 use crate::auth::Tokens;
+use crate::web;
 
 /// The project's default quota is 40 requests in flight (Earth Engine quotas, read 2026-12-08);
 /// staying under it leaves room for the person's other work.
@@ -14,6 +15,12 @@ const MAX_IN_FLIGHT: usize = 24;
 const START_IN_FLIGHT: usize = 12;
 /// Retries of one request, waiting 0.5 s, 1 s, 2 s ... plus a random part (as xee does).
 const RETRIES: u32 = 7;
+
+/// Whether an address is a port of this computer: http://127.0.0.1:8080/v1, and not
+/// http://127.0.0.1:80@example.org/v1, which is another computer's.
+fn here(url: &str) -> bool {
+    url.strip_prefix("http://127.0.0.1:").and_then(|rest| rest.split('/').next()).is_some_and(|port| port.parse::<u16>().is_ok())
+}
 
 pub struct Client {
     base: String,
@@ -28,7 +35,7 @@ impl Client {
     pub fn new(project: &str, tokens: Box<dyn Tokens>) -> Res<Client> {
         let base = match std::env::var("SNOWMAPPY_EE_URL") {
             // a test server on this computer; tokens are never sent anywhere else
-            Ok(url) if url.starts_with("http://127.0.0.1:") => url,
+            Ok(url) if here(&url) => url,
             Ok(_) => return Err("SNOWMAPPY_EE_URL may only point to a test server on 127.0.0.1".into()),
             Err(_) => "https://earthengine-highvolume.googleapis.com/v1".into(),
         };
@@ -37,7 +44,7 @@ impl Client {
 
     /// A client of the API at `base`: Google's, or a test server on 127.0.0.1.
     pub fn at(base: &str, project: &str, tokens: Box<dyn Tokens>) -> Res<Client> {
-        if !(base.starts_with("https://earthengine") || base.starts_with("http://127.0.0.1:")) {
+        if !(base.starts_with("https://earthengine") || here(base)) {
             return Err("Earth Engine requests go to Google or to a test server on 127.0.0.1 only".into());
         }
         Ok(Client { base: base.to_owned(), project: project.to_owned(), tokens, gate: Mutex::new((0, START_IN_FLIGHT, 0)), freed: Condvar::new() })
@@ -87,22 +94,30 @@ impl Client {
         let body = body.to_string();
         let mut refused = false;
         for attempt in 0..=RETRIES {
-            self.enter();
-            let token = match self.tokens.token() {
-                Ok(t) => t,
-                Err(e) => {
-                    self.leave(false);
-                    return Err(e);
+            let sent = loop {
+                self.enter();
+                let token = match self.tokens.token() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.leave(false);
+                        return Err(e);
+                    }
+                };
+                let sent = web::post(&url)
+                    .timeout(Duration::from_secs(300))
+                    .set("Authorization", &format!("Bearer {token}"))
+                    // the project that is checked and charged: without it, the one the sign-in's
+                    // client belongs to, whatever the address says
+                    .set("X-Goog-User-Project", &self.project)
+                    .set("Content-Type", "application/json")
+                    .send_string(&body);
+                if refused || !matches!(sent, Err(ureq::Error::Status(401, _))) {
+                    break sent;
                 }
+                self.leave(false);
+                refused = true; // an access token past its time: at once with a new one, and only one
+                self.tokens.expire();
             };
-            let sent = ureq::post(&url)
-                .timeout(Duration::from_secs(300))
-                .set("Authorization", &format!("Bearer {token}"))
-                // the project that is checked and charged: without it, the one the sign-in's
-                // client belongs to, whatever the address says
-                .set("X-Goog-User-Project", &self.project)
-                .set("Content-Type", "application/json")
-                .send_string(&body);
             let (retry, message) = match sent {
                 Ok(r) => {
                     let mut bytes = Vec::new();
@@ -110,18 +125,13 @@ impl Client {
                     self.leave(false);
                     match read {
                         Ok(_) => return Ok(bytes),
-                        Err(e) => (true, format!("the answer was cut off ({e})")),
+                        Err(e) => (true, format!("cannot reach Earth Engine (its answer was cut off: {e}): check the internet connection, then resume the run")),
                     }
                 }
                 Err(ureq::Error::Status(code, r)) => {
                     self.leave(code == 429);
                     let text = r.into_string().unwrap_or_default();
                     let said = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_owned)).unwrap_or(text);
-                    if code == 401 && !refused {
-                        refused = true; // an access token past its time: one more try with a new one
-                        self.tokens.expire();
-                        continue;
-                    }
                     let busy = matches!(code, 429 | 500 | 502 | 503 | 504);
                     (busy, explain(code, &self.redact(&said))) // before explain() shortens it
                 }

@@ -63,7 +63,7 @@ fn folder() -> Option<(PathBuf, PathBuf)> {
     let dirs = std::env::var_os("SNOWMAPPY_PROJ_DIR").map(PathBuf::from).into_iter().chain(near);
     let wheel = |d: &Path, libs: PathBuf| (libs, d.join("pyproj").join("proj_dir").join("share").join("proj"));
     dirs.flat_map(|d| [(d.join("bin"), d.join("share")), wheel(&d, d.join("pyproj.libs")), wheel(&d, d.join("pyproj").join(".dylibs"))])
-        .find(|(_, share)| share.join("proj.db").is_file())
+        .find(|(libs, share)| libs.is_dir() && share.join("proj.db").is_file())
 }
 
 fn load(bin: &Path) -> Res<Api> {

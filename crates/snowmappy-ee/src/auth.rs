@@ -2,10 +2,11 @@
 //! Google's page in their own browser; the program gets a code back on a one-time local address,
 //! proven with PKCE, and exchanges it for tokens.
 //!
-//! What is kept, and where: the refresh token, the email address, the chosen Cloud project and the
-//! person's own OAuth client if they gave one (`use_client`), in the system's credential store (Windows Credential Manager, macOS Keychain, the kernel keyring on Linux,
-//! which is emptied at a restart), never in a file. Access tokens live in memory for their
-//! hour. The scope is `earthengine.readonly` (plus `openid email` to show who is signed in):
+//! What is kept, and where: the refresh token, the email address, the chosen Cloud project, the id
+//! of the OAuth client the sign-in was made with, and the person's own client if they gave one
+//! (`use_client`), in the system's credential store (Windows Credential Manager, macOS Keychain,
+//! the kernel keyring on Linux, which is emptied at a restart), never in a file. Access tokens
+//! live in memory for their hour. The scope is `earthengine.readonly` (plus `openid email` to show who is signed in):
 //! enough to read pixels, not to write or delete anything in the person's Earth Engine assets.
 //!
 //! A program that already has a sign-in lends it instead (`lend`): the Python package does so
@@ -21,6 +22,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use snowmappy_core::Res;
+
+use crate::web;
 
 const SERVICE: &str = "SnowMapPy Earth Engine";
 const EARTH_ENGINE: &str = "https://www.googleapis.com/auth/earthengine.readonly";
@@ -38,7 +41,7 @@ pub(crate) fn client() -> Res<(String, String)> {
     let set = |v: Option<String>| v.filter(|v| !v.is_empty());
     let pair = |id, secret| set(id).zip(set(secret));
     let var = |name| std::env::var(name).ok();
-    let own = own_client();
+    let own = own_client()?;
     let own = pair(own["id"].as_str().map(str::to_owned), own["secret"].as_str().map(str::to_owned));
     let built = pair(option_env!("SNOWMAPPY_OAUTH_CLIENT_ID").map(str::to_owned), option_env!("SNOWMAPPY_OAUTH_CLIENT_SECRET").map(str::to_owned));
     match pair(var("SNOWMAPPY_OAUTH_CLIENT_ID"), var("SNOWMAPPY_OAUTH_CLIENT_SECRET")).or(own).or(built) {
@@ -48,8 +51,20 @@ pub(crate) fn client() -> Res<(String, String)> {
 }
 
 /// The person's own OAuth client: its `id`, `secret` and `project`; null without one.
-fn own_client() -> Value {
-    stored("client").ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+fn own_client() -> Res<Value> {
+    Ok(stored("client")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null))
+}
+
+/// Who signed in last: their `email`, their Cloud `project`, and the id of the `client` the sign-in
+/// was made with. It outlives a sign-in that Google ends, until the person signs out.
+fn kept() -> Res<Value> {
+    Ok(stored("account")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({})))
+}
+
+/// Whether the sign-in kept here is this client's: Google takes a token only from the client it gave
+/// it to. The client changes with the person's own (`use_client`) and may change with a new version.
+fn made_with(kept: &Value, client: &str) -> bool {
+    kept["client"].as_str().is_none_or(|made_with| made_with == client)
 }
 
 /// Sign in from now on with the person's own OAuth client, given as the text of the file Google's
@@ -79,7 +94,7 @@ fn read_client(text: &str) -> Res<Value> {
 /// The sign-in of the program around this one.
 pub trait Lender: Send + Sync {
     /// The sign-in as it is now: its Cloud project, if one is chosen, and its tokens. None when
-    /// no one is signed in. Sends no request.
+    /// no one is signed in, which it may ask Google.
     fn sign_in(&self) -> Res<Option<(Option<String>, Box<dyn Tokens>)>>;
 }
 
@@ -95,9 +110,9 @@ pub fn lent() -> bool {
     LENDER.get().is_some()
 }
 
-/// Whether someone can be signed in here at all.
+/// Whether someone can be signed in here at all (a credential store that refuses is told by `status`).
 pub fn configured() -> bool {
-    lent() || client().is_ok()
+    lent() || own_client().is_err() || client().is_ok()
 }
 
 /// The project and the tokens the requests of this process go out with.
@@ -130,27 +145,30 @@ fn forget(name: &str) -> Res<()> {
 }
 
 /// Who is signed in, which project their requests go to, and whether the client is their own
-/// (then with the project it was made in). Nothing secret.
+/// (then with the project it was made in). Once a sign-in has ended by itself, who it was and
+/// their project are still told, so that they can sign in again or sign out. Nothing secret.
 pub fn status() -> Res<Value> {
     if let Some(lender) = LENDER.get() {
         let held = lender.sign_in()?;
         return Ok(json!({"configured": true, "signed_in": held.is_some(), "email": null, "project": held.and_then(|(project, _)| project), "own_client": false, "client_project": null}));
     }
-    let account: Value = stored("account")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
-    let signed_in = stored("refresh")?.is_some();
-    let own = own_client();
+    let (account, own) = (kept()?, own_client()?);
+    let client = client().ok();
     Ok(json!({
-        "configured": configured(),
-        "signed_in": signed_in,
-        "email": if signed_in { account["email"].clone() } else { Value::Null },
-        "project": if signed_in { account["project"].clone() } else { Value::Null },
+        "configured": client.is_some(),
+        "signed_in": stored("refresh")?.is_some() && client.is_none_or(|(id, _)| made_with(&account, &id)),
+        "email": account["email"],
+        "project": account["project"],
         "own_client": !own.is_null(),
         "client_project": own["project"],
     }))
 }
 
 pub(crate) fn valid_project(project: &str) -> Res<()> {
-    if !project.is_empty() && project.len() <= 63 && project.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+    let plain = |part: &str, more: &str| !part.is_empty() && part.len() <= 63 && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || more.contains(c));
+    // old projects of an organisation have its domain in front: example.org:my-snow-project
+    let (domain, id) = project.split_once(':').unwrap_or(("-", project));
+    if plain(domain, "-.") && plain(id, "-") {
         Ok(())
     } else {
         Err("a Cloud project id has lowercase letters, digits and dashes only, like my-snow-project".into())
@@ -160,14 +178,16 @@ pub(crate) fn valid_project(project: &str) -> Res<()> {
 /// The Cloud project requests are made under. Kept with the account, never in a run folder.
 pub fn set_project(project: &str) -> Res<()> {
     valid_project(project)?;
-    let mut account: Value = stored("account")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+    if stored("refresh")?.is_none() {
+        return Err(NOT_SIGNED_IN.into()); // signed out while the project was being tried
+    }
+    let mut account = kept()?;
     account["project"] = json!(project);
     Ok(entry("account")?.set_password(&account.to_string())?)
 }
 
 pub fn project() -> Res<String> {
-    let account: Value = stored("account")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
-    account["project"].as_str().map(str::to_owned).ok_or_else(|| NO_PROJECT.into())
+    kept()?["project"].as_str().map(str::to_owned).ok_or_else(|| NO_PROJECT.into())
 }
 
 /// Sign in: opens Google's page through `open` (the caller passes the system browser), waits for
@@ -191,7 +211,7 @@ pub fn sign_in(open: impl Fn(&str) -> Res<()>, cancel: &AtomicBool) -> Res<Value
     open(&url)?;
 
     let deadline = Instant::now() + Duration::from_secs(600);
-    let query = loop {
+    let (mut browser, query) = loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("sign-in cancelled".into());
         }
@@ -210,33 +230,43 @@ pub fn sign_in(open: impl Fn(&str) -> Res<()>, cancel: &AtomicBool) -> Res<Value
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue; // a favicon or another tab: keep waiting
                 };
-                let q = q.to_owned();
-                let ok = param(&q, "code").is_some() && param(&q, "state").as_deref() == Some(state.as_str());
-                let page = if ok { "Signed in. You can close this tab and go back to SnowMapPy." } else { "Sign-in did not complete. Go back to SnowMapPy and try again." };
-                let body = format!("<!doctype html><meta charset=utf-8><title>SnowMapPy</title><body style=\"font:16px system-ui;margin:3em\">{page}</body>");
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                break q;
+                break (stream, q.to_owned());
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => return Err(e.into()),
         }
     };
-    if param(&query, "state").as_deref() != Some(state.as_str()) {
+    let done = keep(&query, &state, &verifier, &redirect, (&id, &secret));
+    let page = if done.is_ok() { "Signed in. You can close this tab and go back to SnowMapPy." } else { "You are not signed in. Close this tab and go back to SnowMapPy: it says why." };
+    let body = format!("<!doctype html><meta charset=utf-8><title>SnowMapPy</title><body style=\"font:16px system-ui;margin:3em\">{page}</body>");
+    let _ = write!(browser, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    done?;
+    status()
+}
+
+/// Check the answer of Google's page (`query`), exchange its code for the sign-in, and store that.
+fn keep(query: &str, state: &str, verifier: &str, redirect: &str, (id, secret): (&str, &str)) -> Res<()> {
+    if param(query, "state").as_deref() != Some(state) {
         return Err("the answer to the sign-in did not come from this request; nothing was stored".into());
     }
-    let code = param(&query, "code").ok_or_else(|| refusal(&param(&query, "error").unwrap_or_default()))?;
-    let answer = post_form(TOKEN, &[("code", &code), ("client_id", &id), ("client_secret", &secret), ("redirect_uri", &redirect), ("grant_type", "authorization_code"), ("code_verifier", &verifier)])?;
+    let code = param(query, "code").ok_or_else(|| refusal(&param(query, "error").unwrap_or_default()))?;
+    let answer = post_form(TOKEN, &[("code", &code), ("client_id", id), ("client_secret", secret), ("redirect_uri", redirect), ("grant_type", "authorization_code"), ("code_verifier", verifier)])?;
     let refresh = answer["refresh_token"].as_str().ok_or("Google gave no refresh token")?;
     if !granted(&answer) {
         revoke(refresh);
         return Err("SnowMapPy was not given access to Earth Engine, so you are not signed in: try again, and tick the Earth Engine box on Google's page".into());
     }
     let email = answer["id_token"].as_str().and_then(|t| t.split('.').nth(1)).and_then(|p| B64.decode(p.trim_end_matches('=')).ok()).and_then(|j| serde_json::from_slice::<Value>(&j).ok()).map(|c| c["email"].clone()).unwrap_or(Value::Null);
-    entry("refresh")?.set_password(refresh)?;
-    let mut account: Value = stored("account")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
-    account["email"] = email;
+    let account = signed_in_as(kept()?, email, id);
+    forget("refresh")?; // so that no token is ever beside another sign-in's account
     entry("account")?.set_password(&account.to_string())?;
-    status()
+    Ok(entry("refresh")?.set_password(refresh)?)
+}
+
+/// The account of a new sign-in: the last one's project stays only if it is the same person.
+fn signed_in_as(last: Value, email: Value, client: &str) -> Value {
+    let project = if last["email"] == email { last["project"].clone() } else { Value::Null };
+    json!({"email": email, "project": project, "client": client})
 }
 
 /// Whether the person gave access to Earth Engine: Google's page can show a box for it, which may
@@ -267,7 +297,7 @@ pub fn sign_out() -> Res<()> {
 
 /// Ask Google to forget a grant, once: offline, it is forgotten here all the same.
 fn revoke(token: &str) {
-    let _ = ureq::post(REVOKE).timeout(Duration::from_secs(10)).send_form(&[("token", token)]);
+    let _ = web::post(REVOKE).timeout(Duration::from_secs(10)).send_form(&[("token", token)]);
 }
 
 /// Hands out access tokens, refreshing them from the stored refresh token when they are near
@@ -278,10 +308,15 @@ pub trait Tokens: Send + Sync {
     fn expire(&self);
 }
 
-/// What a refused refresh says: Google ends a sign-in when it is withdrawn, and after 7 days for
-/// a client still in testing. The token is of no use then and is forgotten; the project stays for
-/// the next sign-in.
+/// What a refused refresh says: Google ends a sign-in when it is withdrawn, after 7 days for a
+/// client still in testing, and with its client (Google deletes one that nobody uses for six
+/// months). The token is of no use then and is forgotten.
 pub const SIGN_IN_ENDED: &str = "the Earth Engine sign-in has ended: sign in again, then resume the run";
+
+/// Whether Google's refusal of a refresh ends the sign-in: the token, or the client it belongs to, is gone.
+fn ends_sign_in(refusal: &str) -> bool {
+    ["invalid_grant", "invalid_client", "deleted_client", "unauthorized_client"].iter().any(|error| refusal.contains(error))
+}
 
 #[derive(Default)]
 pub struct Account(Mutex<Option<(String, Instant)>>);
@@ -296,9 +331,12 @@ impl Tokens for Account {
         }
         let (id, secret) = client()?;
         let refresh = stored("refresh")?.ok_or(NOT_SIGNED_IN)?;
+        if !made_with(&kept()?, &id) {
+            return Err(SIGN_IN_ENDED.into()); // not forgotten: this may be an older program, still running after an update
+        }
         let answer = post_form(TOKEN, &[("refresh_token", &refresh), ("client_id", &id), ("client_secret", &secret), ("grant_type", "refresh_token")])
             .map_err(|e| {
-                if !e.to_string().contains("invalid_grant") {
+                if !ends_sign_in(&e.to_string()) {
                     return e;
                 }
                 // unless the person signed in again meanwhile
@@ -317,22 +355,25 @@ impl Tokens for Account {
     }
 }
 
-/// A form to Google's sign-in service, tried again over a short loss of connection (1, 2, 4, 8 s).
+/// A form to Google's sign-in service, tried again while it is busy or away for a moment (1, 2, 4, 8 s).
 fn post_form(url: &str, form: &[(&str, &str)]) -> Res<Value> {
-    for wait in [1, 2, 4, 8, 0] {
-        match ureq::post(url).timeout(Duration::from_secs(60)).send_form(form) {
-            Ok(r) => return Ok(r.into_json()?),
+    let mut problem = String::new();
+    for wait in [0, 1, 2, 4, 8] {
+        std::thread::sleep(Duration::from_secs(wait));
+        problem = match web::post(url).timeout(Duration::from_secs(60)).send_form(form) {
+            Ok(r) => match r.into_json() {
+                Ok(answer) => return Ok(answer),
+                Err(e) => format!("the answer was cut off: {e}"),
+            },
+            Err(ureq::Error::Status(code, _)) if code == 429 || code >= 500 => format!("it answered {code}"),
             // Google's error says what went wrong (invalid_grant and so on); it holds no secret
-            Err(ureq::Error::Status(code, r)) if code < 500 || wait == 0 => {
+            Err(ureq::Error::Status(code, r)) => {
                 return Err(format!("Google refused ({code}: {})", r.into_string().unwrap_or_default().chars().take(300).collect::<String>()).into());
             }
-            Err(ureq::Error::Transport(e)) if wait == 0 => {
-                return Err(format!("cannot reach Google ({}): check the internet connection", e.kind()).into());
-            }
-            Err(_) => std::thread::sleep(Duration::from_secs(wait)),
-        }
+            Err(ureq::Error::Transport(e)) => e.kind().to_string(),
+        };
     }
-    unreachable!()
+    Err(format!("cannot reach Google ({problem}): check the internet connection, or try again in a few minutes").into())
 }
 
 fn enc(s: &str) -> String {
@@ -350,7 +391,7 @@ fn dec(s: &str) -> String {
     while i < b.len() {
         match b[i] {
             b'%' if i + 2 < b.len() => {
-                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap_or(b'?'));
+                out.push(s.get(i + 1..i + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok()).unwrap_or(b'?'));
                 i += 3;
             }
             b'+' => {
@@ -377,6 +418,51 @@ mod tests {
         assert!(granted(&json!({})), "no list: all that were asked for");
         assert!(!granted(&json!({"scope": "openid https://www.googleapis.com/auth/userinfo.email"})), "the box was left empty");
         assert!(!granted(&json!({"scope": ""})));
+    }
+
+    /// The next version of a program may come with another client, and Google deletes unused ones.
+    #[test]
+    fn a_sign_in_ends_with_its_client() {
+        let kept = signed_in_as(json!({}), json!("a@example.org"), "beta");
+        assert!(made_with(&kept, "beta") && !made_with(&kept, "release"));
+        assert!(made_with(&json!({"email": "a@example.org"}), "beta"), "one from before clients were noted");
+        for refusal in [r#"Google refused (400: {"error": "invalid_grant"})"#, r#"Google refused (401: {"error": "invalid_client"})"#, r#"Google refused (401: {"error": "unauthorized_client"})"#] {
+            assert!(ends_sign_in(refusal), "{refusal}");
+        }
+        assert!(!ends_sign_in("cannot reach Google (it answered 503)") && !ends_sign_in(r#"Google refused (400: {"error": "invalid_request"})"#));
+    }
+
+    #[test]
+    fn the_project_stays_with_the_person() {
+        let last = json!({"email": "a@example.org", "project": "snow-1", "client": "beta"});
+        assert_eq!(signed_in_as(last.clone(), json!("a@example.org"), "release")["project"], "snow-1");
+        assert!(signed_in_as(last, json!("b@example.org"), "release")["project"].is_null());
+    }
+
+    #[test]
+    fn a_busy_sign_in_service_is_asked_again() {
+        let service = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", service.local_addr().unwrap());
+        let answers = std::thread::spawn(move || {
+            for (status, body) in [("429 Too Many Requests", ""), ("200 OK", r#"{"access_token": "t"}"#)] {
+                let (mut stream, _) = service.accept().unwrap();
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"grant_type=refresh_token") {
+                    let mut part = [0u8; 4096];
+                    let n = stream.read(&mut part).unwrap();
+                    asked.extend_from_slice(&part[..n]);
+                }
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        assert_eq!(post_form(&address, &[("grant_type", "refresh_token")]).unwrap()["access_token"], "t");
+        answers.join().unwrap();
+    }
+
+    #[test]
+    fn a_strange_address_is_read_without_harm() {
+        assert_eq!(dec("a%20b+c%C3%A9"), "a b cé");
+        assert_eq!(dec("%€%4"), "?\u{fffd}%4"); // a letter cut in two, half a code
     }
 
     #[test]
