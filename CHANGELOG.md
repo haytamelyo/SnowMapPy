@@ -19,7 +19,7 @@ computed, how much memory that takes, and how they are stored and described.
 - The gap-filling runs in a compiled core written in Rust, shipped inside the wheel. On
   already-downloaded synthetic inputs of 256 x 256 pixels, `modis_time_series_cloud` is 5 times
   (120 days) to 35 times (1,920 days) faster than in 0.0.1, and the core alone 56 to 115 times
-  (37 and 82 times on two real regions). With a download, most of the time goes to Earth Engine.
+  (about 40 times on two real regions). With a download, most of the time goes to Earth Engine.
 - Each day is downloaded once and processed while the download continues. Memory holds one
   batch of input days at a time (at most 64), so it no longer grows with the length of the time
   series (about 430 MB for 1,920 synthetic days of 256 x 256 pixels, where 0.0.1 needed 2.3 GB).
@@ -36,9 +36,16 @@ computed, how much memory that takes, and how they are stored and described.
   typed attributes, a `history`, a unique `id`, the software version and the references of the
   paper and the datasets.
 - The returned dataset is the saved store, opened lazily and presented as float64 with dimensions
-  `(lat, lon, time)`, as before. With `nearest` the values are the same as 0.0.1 returned. With
-  `linear` and `cubic`, 0.0.1 returned float64 values before the float16 rounding of the saved
-  file; 1.0.0 returns the saved values (a difference of at most about 0.03).
+  `(lat, lon, time)`, as before. Its values are read when they are used: if another run has
+  replaced the store by then, or it was written again, reading them raises an error (give each run
+  its own `file_name`). **`.load()` gives the in-memory dataset of 0.0.1**, a copy of its own: call
+  it before you change values in place, save the dataset over its own store, or use what does not
+  take dask arrays (`.item()`, `interpolate_na`). With `nearest` the values are the same as 0.0.1
+  returned. With `linear` and `cubic`, 0.0.1 returned float64 values before the float16 rounding of
+  the saved file; 1.0.0 returns the saved values (a difference of at most about 0.03).
+- The output is written while it is computed, in a folder beside its place
+  (`<file_name>.part-` and eight characters), and takes that place once it is complete. As in
+  0.0.1, a run that fails leaves an earlier result of the same name as it was.
 - `save_original_data=True` streams the original data to Zarr and the gap-filling reads those
   copies, so nothing is downloaded twice.
 - `import SnowMapPy` no longer loads Numba, rasterio or geopandas; the helpers of 0.0.1 load on
@@ -63,7 +70,8 @@ computed, how much memory that takes, and how they are stored and described.
   metadata), inside the folders it is given.
 - Prebuilt wheels for Windows x64, Linux x86_64 and aarch64, and macOS on Intel and Apple
   silicon, for Python 3.11 to 3.14. Other systems build from the source distribution with Rust.
-- `CITATION.cff`.
+- `CITATION.cff`, and `THIRD-PARTY-NOTICES.txt` with the licences of the packages compiled into the
+  core.
 
 ### Fixed
 

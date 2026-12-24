@@ -45,6 +45,9 @@ jobs:
           cargo test --release -p snowmappy-core -p snowmappy-ee -p snowmappy-jobs -p snowmappy-mcp
           cargo build --release -p snowmappy-core -p snowmappy-jobs -p snowmappy-mcp
 
+      - name: The licence notices of the wheels name every package compiled in
+        run: python crates/snowmappy-py/notices.py --check
+
       - name: Two environments (the reference never shares one with the new package)
         run: |
           if [ "$RUNNER_OS" = Windows ]; then bin=Scripts; else bin=bin; fi

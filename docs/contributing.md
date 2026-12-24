@@ -257,7 +257,7 @@ We are committed to providing a welcoming and inclusive environment for all cont
 
 ## Questions?
 
-- Open a [Discussion](https://github.com/haytamelyo/SnowMapPy/discussions) on GitHub
+- Open an [issue](https://github.com/haytamelyo/SnowMapPy/issues) on GitHub
 - Email the maintainers
 
 ---

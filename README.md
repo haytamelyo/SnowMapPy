@@ -32,13 +32,13 @@ A Python package for gap-filling daily MODIS NDSI (Normalized Difference Snow In
 The package name, `import SnowMapPy`, the `snowmappy` command, the parameters and defaults of `process_modis_ndsi_cloud` and `modis_time_series_cloud`, and every command-line flag of 0.0.1 are unchanged. **Output values are identical, bit for bit, to SnowMapPy 0.0.1**: the same float16 numbers, missing pixels (NaN) in the same places and the same pixel counters, for every combination of the three interpolation methods and the three spatial corrections. This was checked on synthetic test sets and on real basins downloaded from Earth Engine.
 
 - **Compiled core.** The gap-filling runs in a compiled core written in Rust, shipped inside the wheel. Numba is no longer used on the main path (it stays installed for the 0.0.1 helpers, except on Intel Macs with Python 3.14, for which Numba has no release).
-- **Faster.** On cached (already downloaded) synthetic inputs, through the Python function: 5 times faster than 0.0.1 at 120 days and 35 times faster at 1,920 days on a 256 x 256 px grid; 27 times faster on 1024 x 1024 px over 365 days. On two real regions already downloaded, the compiled core alone is 37 times (908 x 1325 px, 120 days) and 82 times (281 x 477 px, 365 days) faster than 0.0.1. With a real Earth Engine download most of the time is the download itself, so the overall gain depends on the region and the connection.
+- **Faster.** On cached (already downloaded) synthetic inputs, through the Python function: 5 times faster than 0.0.1 at 120 days and 35 times faster at 1,920 days on a 256 x 256 px grid; 27 times faster on 1024 x 1024 px over 365 days. On two real regions already downloaded, the compiled core alone is about 40 times faster than 0.0.1 (908 x 1325 px over 120 days, and 281 x 477 px over 365 days). With a real Earth Engine download most of the time is the download itself, so the overall gain depends on the region and the connection.
 - **Flat memory.** Each day is downloaded once and processed while the download goes on. Memory does not grow with the length of the time series.
 - **Smaller store, fewer files.** Zarr v3 with the data in shard files, zstd compression and checksums. On three real outputs (one year and two four-month periods, up to 908 x 1,325 px), the store is 45 to 76 % smaller than 0.0.1's and holds 18 files instead of 126 to 369.
 - **New dimension order in the store**: `(time, lat, lon)`, or `(time, y, x)` for a projected CRS (0.0.1: `(lat, lon, time)`, with the names `lat` and `lon` also for a projected CRS). The dataset returned by the functions keeps `(lat, lon, time)` and the names `lat` and `lon`.
 - **Pixel counters in the store**, next to the data. The CSV is still written on request.
 - **CF-1.13 and ACDD-1.3 metadata**, with the wrong labels of 0.0.1 fixed.
-- **Returned dataset**: the data of the saved store, read lazily, so what you analyse is what is on disk. With `linear` and `cubic` these are the saved float16 values, where 0.0.1 returned the values before rounding (a difference of at most about 0.03).
+- **Returned dataset**: the data of the saved store, read lazily, so what you analyse is what is on disk. With `linear` and `cubic` these are the saved float16 values, where 0.0.1 returned the values before rounding (a difference of at most about 0.03). `.load()` gives the in-memory dataset of 0.0.1, to change in place or to save over its own store.
 - **Opt-in `uint8` output** for `nearest` (`output_dtype="uint8"`, `--output-dtype uint8`).
 - **`snowmappy mcp`**: an MCP server, so an AI assistant that supports MCP can start and follow runs and read their results (summaries, preview images, pixel series, metadata).
 - `save_original_data=True` (`--save-original`) saves the downloaded data and gap-fills from those copies, so nothing is downloaded twice.
@@ -362,7 +362,7 @@ The output is a **Zarr v3** store, `<file_name>.zarr`:
 |-----------|--------|
 | Streaming | Each day is downloaded once and processed while the download goes on |
 | Bounded window | Memory holds one batch of input days at a time (at most 64), never the whole time series |
-| Writing while computing | The output is written while the computation runs |
+| Writing while computing | The output is written while the computation runs, beside its place, and takes it once complete: a run that fails leaves an earlier result as it was |
 | Server-side reprojection | Earth Engine reprojects the data before transfer |
 | Lazy result | The returned dataset is read from the store on demand (Dask) |
 
@@ -429,7 +429,7 @@ def process_modis_ndsi_cloud(
 
 **Returns:** a tuple `(xr.Dataset, dict)`:
 
-- the dataset holds `NDSI_Snow_Cover` read lazily (Dask) from the saved store, as float64 with dimensions `(lat, lon, time)` (the names `lat` and `lon` are kept for a projected CRS). The counters are not in it: open the store to read them. With `nearest` the values are those 0.0.1 returned; with `linear` and `cubic`, 0.0.1 returned the float64 values before the float16 rounding of the saved file, and 1.0.0 returns the saved values (a difference of at most about 0.03).
+- the dataset holds `NDSI_Snow_Cover` read lazily (Dask) from the saved store, as float64 with dimensions `(lat, lon, time)` (the names `lat` and `lon` are kept for a projected CRS). The counters are not in it: open the store to read them. Call `.load()` before you change values in place or save the dataset over its own store. With `nearest` the values are those 0.0.1 returned; with `linear` and `cubic`, 0.0.1 returned the float64 values before the float16 rounding of the saved file, and 1.0.0 returns the saved values (a difference of at most about 0.03).
 - the counters dictionary has the keys `date`, `original_nan_count`, `spatial_filled_count` and `temporal_filled_count`, one value per day, as in 0.0.1. Its lists are empty unless `save_pixel_counters=True`.
 
 **Raises:** `ValueError` before any download for an unknown method or output type, and for `uint8` with `linear` or `cubic`.
@@ -611,7 +611,7 @@ Bousbaa, M., et al. (2024). An accurate snow cover product for the Moroccan Atla
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+MIT License - see [LICENSE](LICENSE) for details. The licences of the packages compiled into the core are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 The output stores carry the data licence `CC-BY-4.0` in their `license` attribute.
 
