@@ -164,7 +164,7 @@ for name in a.fixtures:
             tag, out = f"{method}_{spatial}", tmp / f"new_{method}_{spatial}"
             ds, counters = call(datasets(fixture), out, method, spatial)
             info, arrays = describe(ds, counters)
-            want, want_arrays = json.loads((ref / f"{tag}.json").read_text()), np.load(ref / f"{tag}.npz")
+            want, want_arrays = json.loads((ref / f"{tag}.json").read_text()), dict(np.load(ref / f"{tag}.npz"))
             problems += [f"{tag}: {p}" for p in judged(golden / tag, out)[:1]]
             problems += [f"{tag}: returned {k} {info[k] if k != 'counters' else 'differ'}, reference {want[k] if k != 'counters' else ''}"
                          for k in ("dims", "dtype", "time", "counters") if info[k] != want[k]]

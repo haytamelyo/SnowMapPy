@@ -135,7 +135,7 @@ for name in a.fixtures:
         for method, spatial in COMBOS:
             tag, out = f"{method}_{spatial}", tmp / f"new_{method}_{spatial}"
             info, arrays = describe(*call(fixture, out, method, spatial, a.crs))
-            want, want_arrays = json.loads((ref / f"{tag}.json").read_text()), np.load(ref / f"{tag}.npz")
+            want, want_arrays = json.loads((ref / f"{tag}.json").read_text()), dict(np.load(ref / f"{tag}.npz"))
             problems += [f"{tag}: {p}" for p in judged(ref / tag, out)[:1]]
             problems += [f"{tag}: returned {k} differ" for k in ("dims", "dtype", "time", "counters") if info[k] != want[k]]
             saved = xr.open_zarr(ref / tag / "out.zarr")[VAR].transpose("lat", "lon", "time").values.astype(np.float64)
