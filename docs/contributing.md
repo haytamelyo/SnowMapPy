@@ -178,14 +178,12 @@ python bench/docs_examples.py
 
 ### Commit Messages
 
-Follow conventional commits:
+Start the subject with the part that changed, then say what changed. Give the reason in the body when it is not obvious, in lines of at most 72 characters:
 
 ```
-feat: add cubic interpolation method
-fix: handle edge case in DEM loading
-docs: update installation instructions
-test: add tests for spatial correction
-refactor: simplify memory tracking
+Core: skip chunks that hold no value
+MCP server: refuse inputs saved in a projected system
+Docs: update the installation instructions
 ```
 
 ### Pull Requests
