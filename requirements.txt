@@ -1,14 +1,17 @@
 # SnowMapPy - Requirements
-# Install with: pip install -r requirements.txt
-# Or install the package directly: pip install SnowMapPy
+# The same list as the dependencies in pyproject.toml. Installing the package is simpler:
+#   pip install SnowMapPy
+# This file installs only the dependencies: pip install -r requirements.txt
 
 # Core Scientific Computing
 numpy>=1.24.0,<3.0.0
 scipy>=1.10.0,<2.0.0
 pandas>=2.0.0,<3.0.0
-numba>=0.58.0,<1.0.0
+numba>=0.58.0,<1.0.0; platform_system != 'Darwin' or platform_machine != 'x86_64'
+# Numba 0.62 is the last with wheels for Intel Macs (Python 3.10 to 3.13)
+numba>=0.58.0,<0.63; platform_system == 'Darwin' and platform_machine == 'x86_64' and python_version < '3.14'
 
-# Parallel Computing & Lazy Loading (v2.1 - Memory Optimization)
+# Parallel Computing & Lazy Loading
 dask[array]>=2024.1.0
 
 # Geospatial Processing
@@ -19,17 +22,18 @@ pyproj>=3.6.0,<4.0.0
 shapely>=2.0.0,<3.0.0
 affine>=2.4.0
 
-# Data Handling and Storage
-xarray>=2024.1.0
-zarr>=2.16.0,<4.0.0
-numcodecs>=0.12.0,<1.0.0
+# Data Handling and Storage (the store is Zarr v3 with shards)
+xarray>=2025.1.1
+zarr>=3.0.8,<4.0.0
+numcodecs>=0.14.0,<1.0.0
 
 # Google Earth Engine
-earthengine-api>=0.1.380
+earthengine-api>=0.1.400
+# cryptography (through google-auth) has no Intel Mac wheels from 49 on
+cryptography<49; platform_system == 'Darwin' and platform_machine == 'x86_64'
 geemap>=0.32.0
-xee>=0.0.15
+xee>=0.0.15,<0.1
 
 # CLI and Progress
 tqdm>=4.66.0
 questionary>=2.0.0
-pyfiglet>=1.0.0

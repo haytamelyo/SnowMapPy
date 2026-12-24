@@ -1,70 +1,52 @@
-# GitHub Actions Workflow for MkDocs Documentation
-# Automatically builds and deploys documentation to GitHub Pages
-# Triggers on pushes to main branch and manual dispatch
+# Builds the documentation site on pull requests and publishes it on pushes to main, to the
+# gh-pages branch that https://haytamelyo.github.io/SnowMapPy is served from.
 
-name: Deploy Documentation
+name: Documentation
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
     paths:
       - 'docs/**'
       - 'mkdocs.yml'
-      - 'SnowMapPy/**/*.py'
+      - 'requirements-docs.txt'
+      - 'CHANGELOG.md'
       - '.github/workflows/docs.yml'
   pull_request:
-    branches:
-      - main
+    paths:
+      - 'docs/**'
+      - 'mkdocs.yml'
+      - 'requirements-docs.txt'
+      - 'CHANGELOG.md'
+      - '.github/workflows/docs.yml'
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
+
+# one publish at a time; a newer push to main waits for the one before
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build Documentation
+  docs:
+    name: Build and publish
     runs-on: ubuntu-latest
-    
+    permissions:
+      contents: write  # mkdocs gh-deploy pushes the built site to gh-pages
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          fetch-depth: 0  # Full history for git-revision-date-localized plugin
-      
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: 'pip'
-      
-      - name: Install Dependencies
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-docs.txt
+      - run: pip install -r requirements-docs.txt
+      - run: mkdocs build --strict
+      - name: Publish
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
-          pip install --upgrade pip
-          pip install -r requirements-docs.txt
-          pip install -e .  # Install package for API docs
-      
-      - name: Build Documentation
-        run: mkdocs build --strict
-      
-      - name: Upload Artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: site/
-
-  deploy:
-    name: Deploy to GitHub Pages
-    needs: build
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+          git config user.name "github-actions[bot]"
+          git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          mkdocs gh-deploy --force

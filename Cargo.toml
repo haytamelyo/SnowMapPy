@@ -1,0 +1,5 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# the Python bindings need an interpreter to link against: built by maturin, not by a plain `cargo build`
+default-members = ["crates/snowmappy-core"]

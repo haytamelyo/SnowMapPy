@@ -1,0 +1,17 @@
+[package]
+name = "snowmappy-mcp"
+version = "1.0.0"
+edition = "2024"
+description = "SnowMapPy MCP server: lets an AI assistant start, follow and inspect gap-filling runs"
+license = "MIT"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+rmcp = { version = "3.12", features = ["server", "macros", "transport-io", "schemars"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snowmappy-core = { path = "../snowmappy-core" }
+snowmappy-ee = { path = "../snowmappy-ee" }
+snowmappy-jobs = { path = "../snowmappy-jobs" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }

@@ -121,6 +121,8 @@ site/
 *.nc
 *.tif
 *.tiff
+# a real Earth Engine answer, the input of a unit test of crates/snowmappy-ee/src/tiff.rs
+!crates/snowmappy-ee/tests/ee_tile.tif
 *.shp
 *.dbf
 *.shx
@@ -155,3 +157,16 @@ service_account*.json
 # md files (only for developpers, not for users)
 # =============================================================================
 DEVELOPMENT.md
+# Benchmark data and reference venv (large, machine-specific)
+bench/fixtures/
+bench/golden/
+bench/results/
+.venv-ref/
+.reference-src/
+
+# Rust build output
+target/
+
+# Debug symbols of the Python extension (maturin develop)
+*.pdb
+

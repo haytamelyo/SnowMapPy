@@ -1,0 +1,562 @@
+{
+ "Collection": {
+  "arguments": [
+   {
+    "name": "features",
+    "optional": false,
+    "type": "List<Element>"
+   }
+  ],
+  "returns": "FeatureCollection"
+ },
+ "Collection.filter": {
+  "arguments": [
+   {
+    "name": "collection",
+    "optional": false,
+    "type": "FeatureCollection"
+   },
+   {
+    "name": "filter",
+    "optional": false,
+    "type": "Object"
+   }
+  ],
+  "returns": "FeatureCollection"
+ },
+ "Collection.first": {
+  "arguments": [
+   {
+    "name": "collection",
+    "optional": false,
+    "type": "FeatureCollection"
+   }
+  ],
+  "returns": "Element"
+ },
+ "Collection.geometry": {
+  "arguments": [
+   {
+    "name": "collection",
+    "optional": false,
+    "type": "FeatureCollection"
+   },
+   {
+    "name": "maxError",
+    "optional": true,
+    "type": "ErrorMargin"
+   }
+  ],
+  "returns": "Geometry"
+ },
+ "Collection.limit": {
+  "arguments": [
+   {
+    "name": "collection",
+    "optional": false,
+    "type": "FeatureCollection"
+   },
+   {
+    "name": "limit",
+    "optional": true,
+    "type": "Integer"
+   },
+   {
+    "name": "key",
+    "optional": true,
+    "type": "String"
+   },
+   {
+    "name": "ascending",
+    "optional": true,
+    "type": "Boolean"
+   }
+  ],
+  "returns": "FeatureCollection"
+ },
+ "Collection.reduceColumns": {
+  "arguments": [
+   {
+    "name": "collection",
+    "optional": false,
+    "type": "FeatureCollection"
+   },
+   {
+    "name": "reducer",
+    "optional": false,
+    "type": "Reducer"
+   },
+   {
+    "name": "selectors",
+    "optional": false,
+    "type": "List<String>"
+   },
+   {
+    "name": "weightSelectors",
+    "optional": true,
+    "type": "List<String>"
+   }
+  ],
+  "returns": "Dictionary<Object>"
+ },
+ "Date": {
+  "arguments": [
+   {
+    "name": "value",
+    "optional": false,
+    "type": "Object"
+   },
+   {
+    "name": "timeZone",
+    "optional": true,
+    "type": "String"
+   }
+  ],
+  "returns": "Date"
+ },
+ "DateRange": {
+  "arguments": [
+   {
+    "name": "start",
+    "optional": false,
+    "type": "Object"
+   },
+   {
+    "name": "end",
+    "optional": true,
+    "type": "Object"
+   },
+   {
+    "name": "timeZone",
+    "optional": true,
+    "type": "String"
+   }
+  ],
+  "returns": "DateRange"
+ },
+ "Dictionary.get": {
+  "arguments": [
+   {
+    "name": "dictionary",
+    "optional": false,
+    "type": "Dictionary<Object>"
+   },
+   {
+    "name": "key",
+    "optional": false,
+    "type": "String"
+   },
+   {
+    "name": "defaultValue",
+    "optional": true,
+    "type": "Object"
+   }
+  ],
+  "returns": "Object"
+ },
+ "Element.get": {
+  "arguments": [
+   {
+    "name": "object",
+    "optional": false,
+    "type": "Element"
+   },
+   {
+    "name": "property",
+    "optional": false,
+    "type": "String"
+   }
+  ],
+  "returns": "<any>"
+ },
+ "ErrorMargin": {
+  "arguments": [
+   {
+    "name": "value",
+    "optional": true,
+    "type": "Float"
+   },
+   {
+    "name": "unit",
+    "optional": true,
+    "type": "String"
+   }
+  ],
+  "returns": "ErrorMargin"
+ },
+ "Feature": {
+  "arguments": [
+   {
+    "name": "geometry",
+    "optional": true,
+    "type": "Geometry"
+   },
+   {
+    "name": "metadata",
+    "optional": true,
+    "type": "Dictionary<Object>"
+   },
+   {
+    "name": "geometryKey",
+    "optional": true,
+    "type": "String"
+   }
+  ],
+  "returns": "Feature"
+ },
+ "Filter.dateRangeContains": {
+  "arguments": [
+   {
+    "name": "leftField",
+    "optional": true,
+    "type": "String"
+   },
+   {
+    "name": "rightValue",
+    "optional": true,
+    "type": "Object"
+   },
+   {
+    "name": "rightField",
+    "optional": true,
+    "type": "String"
+   },
+   {
+    "name": "leftValue",
+    "optional": true,
+    "type": "Object"
+   }
+  ],
+  "returns": "Filter"
+ },
+ "Geometry.bounds": {
+  "arguments": [
+   {
+    "name": "geometry",
+    "optional": false,
+    "type": "Geometry"
+   },
+   {
+    "name": "maxError",
+    "optional": true,
+    "type": "ErrorMargin"
+   },
+   {
+    "name": "proj",
+    "optional": true,
+    "type": "Projection"
+   }
+  ],
+  "returns": "Geometry"
+ },
+ "GeometryConstructors.MultiPolygon": {
+  "arguments": [
+   {
+    "name": "coordinates",
+    "optional": false,
+    "type": "List<Object>"
+   },
+   {
+    "name": "crs",
+    "optional": true,
+    "type": "Projection"
+   },
+   {
+    "name": "geodesic",
+    "optional": true,
+    "type": "Boolean"
+   },
+   {
+    "name": "maxError",
+    "optional": true,
+    "type": "ErrorMargin"
+   },
+   {
+    "name": "evenOdd",
+    "optional": true,
+    "type": "Boolean"
+   }
+  ],
+  "returns": "Geometry"
+ },
+ "GeometryConstructors.Polygon": {
+  "arguments": [
+   {
+    "name": "coordinates",
+    "optional": false,
+    "type": "List<Object>"
+   },
+   {
+    "name": "crs",
+    "optional": true,
+    "type": "Projection"
+   },
+   {
+    "name": "geodesic",
+    "optional": true,
+    "type": "Boolean"
+   },
+   {
+    "name": "maxError",
+    "optional": true,
+    "type": "ErrorMargin"
+   },
+   {
+    "name": "evenOdd",
+    "optional": true,
+    "type": "Boolean"
+   }
+  ],
+  "returns": "Geometry"
+ },
+ "Image.add": {
+  "arguments": [
+   {
+    "name": "image1",
+    "optional": false,
+    "type": "Image<unknown bands>"
+   },
+   {
+    "name": "image2",
+    "optional": false,
+    "type": "Image<unknown bands>"
+   }
+  ],
+  "returns": "Image<unknown bands>"
+ },
+ "Image.constant": {
+  "arguments": [
+   {
+    "name": "value",
+    "optional": false,
+    "type": "Object"
+   }
+  ],
+  "returns": "Image<unknown bands>"
+ },
+ "Image.load": {
+  "arguments": [
+   {
+    "name": "id",
+    "optional": false,
+    "type": "String"
+   },
+   {
+    "name": "version",
+    "optional": true,
+    "type": "Long"
+   }
+  ],
+  "returns": "Image<unknown bands>"
+ },
+ "Image.multiply": {
+  "arguments": [
+   {
+    "name": "image1",
+    "optional": false,
+    "type": "Image<unknown bands>"
+   },
+   {
+    "name": "image2",
+    "optional": false,
+    "type": "Image<unknown bands>"
+   }
+  ],
+  "returns": "Image<unknown bands>"
+ },
+ "Image.pixelCoordinates": {
+  "arguments": [
+   {
+    "name": "projection",
+    "optional": false,
+    "type": "Projection"
+   }
+  ],
+  "returns": "Image<unknown bands>"
+ },
+ "Image.projection": {
+  "arguments": [
+   {
+    "name": "image",
+    "optional": false,
+    "type": "Image<unknown bands>"
+   }
+  ],
+  "returns": "Projection"
+ },
+ "Image.remap": {
+  "arguments": [
+   {
+    "name": "image",
+    "optional": false,
+    "type": "Image<unknown bands>"
+   },
+   {
+    "name": "from",
+    "optional": false,
+    "type": "List<Object>"
+   },
+   {
+    "name": "to",
+    "optional": false,
+    "type": "List<Object>"
+   },
+   {
+    "name": "defaultValue",
+    "optional": true,
+    "type": "Object"
+   },
+   {
+    "name": "bandName",
+    "optional": true,
+    "type": "String"
+   }
+  ],
+  "returns": "Image<unknown bands>"
+ },
+ "Image.select": {
+  "arguments": [
+   {
+    "name": "input",
+    "optional": false,
+    "type": "Image<unknown bands>"
+   },
+   {
+    "name": "bandSelectors",
+    "optional": false,
+    "type": "List<Object>"
+   },
+   {
+    "name": "newNames",
+    "optional": true,
+    "type": "List<String>"
+   }
+  ],
+  "returns": "Image<unknown bands>"
+ },
+ "Image.toUint16": {
+  "arguments": [
+   {
+    "name": "value",
+    "optional": false,
+    "type": "Image<unknown bands>"
+   }
+  ],
+  "returns": "Image<unknown bands>"
+ },
+ "Image.unmask": {
+  "arguments": [
+   {
+    "name": "input",
+    "optional": false,
+    "type": "Image<unknown bands>"
+   },
+   {
+    "name": "value",
+    "optional": true,
+    "type": "Image<unknown bands>"
+   },
+   {
+    "name": "sameFootprint",
+    "optional": true,
+    "type": "Boolean"
+   }
+  ],
+  "returns": "Image<unknown bands>"
+ },
+ "ImageCollection.fromImages": {
+  "arguments": [
+   {
+    "name": "images",
+    "optional": false,
+    "type": "List<Image<unknown bands>>"
+   }
+  ],
+  "returns": "ImageCollection"
+ },
+ "ImageCollection.load": {
+  "arguments": [
+   {
+    "name": "id",
+    "optional": false,
+    "type": "String"
+   },
+   {
+    "name": "version",
+    "optional": true,
+    "type": "Long"
+   }
+  ],
+  "returns": "ImageCollection"
+ },
+ "ImageCollection.toBands": {
+  "arguments": [
+   {
+    "name": "collection",
+    "optional": false,
+    "type": "ImageCollection"
+   }
+  ],
+  "returns": "Image<unknown bands>"
+ },
+ "Projection": {
+  "arguments": [
+   {
+    "name": "crs",
+    "optional": false,
+    "type": "Object"
+   },
+   {
+    "name": "transform",
+    "optional": true,
+    "type": "List<Object>"
+   },
+   {
+    "name": "transformWkt",
+    "optional": true,
+    "type": "String"
+   }
+  ],
+  "returns": "Projection"
+ },
+ "Projection.nominalScale": {
+  "arguments": [
+   {
+    "name": "proj",
+    "optional": false,
+    "type": "Projection"
+   }
+  ],
+  "returns": "Float"
+ },
+ "Reducer.repeat": {
+  "arguments": [
+   {
+    "name": "reducer",
+    "optional": false,
+    "type": "Reducer"
+   },
+   {
+    "name": "count",
+    "optional": false,
+    "type": "Integer"
+   }
+  ],
+  "returns": "Reducer"
+ },
+ "Reducer.toList": {
+  "arguments": [
+   {
+    "name": "tupleSize",
+    "optional": true,
+    "type": "Integer"
+   },
+   {
+    "name": "numOptional",
+    "optional": true,
+    "type": "Integer"
+   }
+  ],
+  "returns": "Reducer"
+ }
+}

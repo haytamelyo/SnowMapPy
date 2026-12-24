@@ -1,0 +1,58 @@
+cff-version: 1.2.0
+message: "If you use SnowMapPy, please cite the paper below and the version of the software you used."
+title: "SnowMapPy: MODIS Snow Cover Processing for Google Earth Engine"
+type: software
+version: 1.0.0
+license: MIT
+repository-code: "https://github.com/haytamelyo/SnowMapPy"
+url: "https://haytamelyo.github.io/SnowMapPy"
+abstract: >-
+  SnowMapPy gap-fills daily MODIS NDSI snow cover (Terra MOD10A1 and Aqua MYD10A1, from Google
+  Earth Engine) with a 6-day moving window, an elevation-based spatial correction and temporal
+  interpolation, and writes the time series as a Zarr store with CF and ACDD metadata.
+keywords:
+  - MODIS
+  - NDSI
+  - snow cover
+  - gap-filling
+  - Google Earth Engine
+  - remote sensing
+  - hydrology
+authors:
+  - given-names: Haytam
+    family-names: Elyoussfi
+    email: haytam.elyoussfi@um6p.ma
+    affiliation: Mohammed VI Polytechnic University (UM6P)
+  - given-names: Hatim
+    family-names: Bechri
+    email: hatim.bechri@uqtr.ca
+    affiliation: Université du Québec à Trois-Rivières (UQTR)
+  - given-names: Mostafa
+    family-names: Bousbaa
+    email: Mostafa.bousbaa@um6p.ma
+    affiliation: Mohammed VI Polytechnic University (UM6P)
+preferred-citation:
+  type: article
+  title: "SnowMapPy: An automated GEE Python tool for snow cover mapping and monitoring in the Moroccan Atlas Mountains"
+  journal: SoftwareX
+  volume: 35
+  start: 103006
+  year: 2026
+  doi: 10.1016/j.softx.2026.103006
+  authors:
+    - given-names: Haytam
+      family-names: Elyoussfi
+    - given-names: Hatim
+      family-names: Bechri
+    - given-names: Mostafa
+      family-names: Bousbaa
+    - given-names: Salwa
+      family-names: Belaqziz
+    - given-names: Eric A.
+      family-names: Sproles
+    - given-names: Siham
+      family-names: Acharki
+    - given-names: Abdelghani
+      family-names: Chehbouni
+    - given-names: Abdelghani
+      family-names: Boudhar

@@ -1,0 +1,139 @@
+# Build the core, the Python package, the job runner and the MCP server on Windows, Linux and
+# macOS, and hold them to SnowMapPy 0.0.1 (haytamelyo/SnowMapPy @ 5e13e83): output values bit
+# for bit, metadata as bench/check_metadata.py requires. release.yml builds the release wheels.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  parity:
+    name: Build and parity (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      # the versions the reference was published with (it pins nothing itself)
+      PIP_CONSTRAINT: bench/reference-constraints.txt
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Core tests, core program, job runner, MCP server
+        run: |
+          cargo test --release -p snowmappy-core -p snowmappy-ee -p snowmappy-jobs -p snowmappy-mcp
+          cargo build --release -p snowmappy-core -p snowmappy-jobs -p snowmappy-mcp
+
+      - name: The licence notices of the wheels name every package compiled in
+        run: python crates/snowmappy-py/notices.py --check
+
+      - name: Two environments (the reference never shares one with the new package)
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then bin=Scripts; else bin=bin; fi
+          echo "REF=.venv-ref/$bin/python" >> "$GITHUB_ENV"
+          echo "NEW=.venv/$bin/python" >> "$GITHUB_ENV"
+          python -m venv .venv-ref
+          python -m venv .venv
+          .venv-ref/$bin/python -m pip install "git+https://github.com/haytamelyo/SnowMapPy@5e13e83" psutil
+          git clone https://github.com/haytamelyo/SnowMapPy .reference-src
+          git -C .reference-src checkout 5e13e83
+          .venv/$bin/python -m pip install maturin psutil pillow  # pillow: bench/results_check.py reads the PNGs
+          .venv/$bin/maturin develop --release
+
+      - name: Fixtures and golden outputs, made by the reference
+        run: |
+          $REF bench/make_fixtures.py synthetic --name synth_small --size 17x23 --days 12 --seed 1
+          $REF bench/make_fixtures.py synthetic --name synth_terra --size 80x90 --days 40 --seed 5 --no-aqua
+          $REF bench/make_fixtures.py synthetic --name synth_edge --size 150x200 --days 60 --seed 3 --edge
+          $REF bench/make_fixtures.py synthetic --name synth_odd --size 300x413 --days 75 --seed 7
+          $REF bench/make_fixtures.py synthetic --name synth256_480 --size 256x256 --days 480 --combos nearest_old
+
+      - name: Values and metadata of the core (every option, several thread counts)
+        run: $NEW bench/parity_all.py synth_small synth_terra synth_edge synth_odd | tail -n 8
+
+      - name: The once-per-day formulation equals the reference loop
+        run: $NEW bench/oracle_equivalence.py
+
+      - name: Python functions and command line
+        run: $NEW bench/api_check.py synth_small synth_terra synth_edge --ref-python $REF
+
+      - name: Projected coordinate system
+        run: $NEW bench/crs_check.py --ref-python $REF
+
+      - name: uint8 output
+        run: $NEW bench/uint8_check.py synth_small synth_terra synth_odd
+
+      - name: Interrupted runs resume to the same bytes
+        run: $NEW bench/resume_check.py synth_odd
+
+      - name: Job runner (start, cancel, kill, resume, queue)
+        run: $NEW bench/jobs_check.py --short synth_small --long synth256_480 --long-threads 1
+
+      - name: Runs kept up to date grow to the bytes of a fresh run
+        run: $NEW bench/follow_check.py --fixture synth256_480
+
+      - name: Reading a result back (summary, pixel series, pictures) equals xarray
+        run: $NEW bench/results_check.py --fixtures synth_small synth_odd
+
+      - name: Saving a result as GeoTIFF and CSV, read back with GDAL
+        run: $NEW bench/export_check.py --fixtures synth_small synth_odd
+
+      - name: MCP server, spoken to as an assistant's host does (tools, refusals, cancel, resume)
+        run: $NEW bench/mcp_check.py --short synth_odd --long synth256_480
+
+      - name: The same server from the Python package (snowmappy mcp)
+        run: $NEW bench/mcp_check.py --short synth_odd --long synth256_480 --server "$(dirname $NEW)/snowmappy" mcp
+
+  wheels:
+    name: Wheel (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      # one abi3 wheel per system serves every Python from 3.11 on
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist
+          manylinux: auto
+      - name: The wheel installs and runs in a clean environment
+        shell: bash
+        run: |
+          python -m venv clean
+          if [ "$RUNNER_OS" = Windows ]; then bin=Scripts; else bin=bin; fi
+          clean/$bin/python -m pip install dist/*.whl
+          clean/$bin/snowmappy --version
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            | clean/$bin/snowmappy mcp --allow-dir . | grep -q '"name":"snowmappy"'
+          clean/$bin/python -c "import SnowMapPy; print(SnowMapPy.__version__)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
