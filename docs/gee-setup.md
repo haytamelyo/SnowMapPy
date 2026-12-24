@@ -75,7 +75,7 @@ SnowMapPy needs the ID of a Google Cloud project registered for Earth Engine, no
 
 ### Step 4: Register the Project for Earth Engine
 
-Register the project for Earth Engine use (noncommercial or commercial) on the [Earth Engine registration page](https://code.earthengine.google.com/register), choosing the project you created. A project that is not registered is refused by Earth Engine.
+Register the project for Earth Engine use (noncommercial or commercial) on the [Earth Engine registration page](https://console.cloud.google.com/earth-engine/configuration), choosing the project you created. A project that is not registered is refused by Earth Engine.
 
 ---
 
@@ -199,7 +199,7 @@ It returns `False` and prints the reason when the project cannot be used.
 
     1. Verify the project ID (not the display name) in Google Cloud Console
     2. Ensure you have access to the project
-    3. Check that the project is active (not deleted) and [registered for Earth Engine](https://code.earthengine.google.com/register)
+    3. Check that the project is active (not deleted) and [registered for Earth Engine](https://console.cloud.google.com/earth-engine/configuration)
 
 ??? failure "Quota exceeded"
     

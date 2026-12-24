@@ -2,8 +2,8 @@
 //! Google's page in their own browser; the program gets a code back on a one-time local address,
 //! proven with PKCE, and exchanges it for tokens.
 //!
-//! What is kept, and where: the refresh token and the chosen Cloud project, in the system's
-//! credential store (Windows Credential Manager, macOS Keychain, the kernel keyring on Linux,
+//! What is kept, and where: the refresh token, the email address, the chosen Cloud project and the
+//! person's own OAuth client if they gave one (`use_client`), in the system's credential store (Windows Credential Manager, macOS Keychain, the kernel keyring on Linux,
 //! which is emptied at a restart), never in a file. Access tokens live in memory for their
 //! hour. The scope is `earthengine.readonly` (plus `openid email` to show who is signed in):
 //! enough to read pixels, not to write or delete anything in the person's Earth Engine assets.
@@ -27,15 +27,52 @@ const EARTH_ENGINE: &str = "https://www.googleapis.com/auth/earthengine.readonly
 const AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const REVOKE: &str = "https://oauth2.googleapis.com/revoke";
+/// What a request without a sign-in says.
+pub const NOT_SIGNED_IN: &str = "not signed in to Earth Engine";
 const NO_PROJECT: &str = "no Cloud project is chosen for the Earth Engine downloads";
 
-/// The OAuth client of this build. For an installed app the "secret" is not secret (Google's
-/// own words); it is still taken from the build's environment rather than the source.
+/// The OAuth client of the sign-in: the environment's, else the person's own (`use_client`), else
+/// this build's. For an installed app the "secret" is not secret (Google's own words); it is
+/// still taken from the build's environment rather than the source.
 pub(crate) fn client() -> Res<(String, String)> {
-    let get = |name: &str, built: Option<&'static str>| std::env::var(name).ok().or(built.map(str::to_owned)).filter(|v| !v.is_empty());
-    match (get("SNOWMAPPY_OAUTH_CLIENT_ID", option_env!("SNOWMAPPY_OAUTH_CLIENT_ID")), get("SNOWMAPPY_OAUTH_CLIENT_SECRET", option_env!("SNOWMAPPY_OAUTH_CLIENT_SECRET"))) {
-        (Some(id), Some(secret)) => Ok((id, secret)),
-        _ => Err("this build of SnowMapPy has no Google sign-in, so it cannot download from Earth Engine (SNOWMAPPY_OAUTH_CLIENT_ID or SNOWMAPPY_OAUTH_CLIENT_SECRET is missing or empty): runs can read inputs saved on disk instead".into()),
+    let set = |v: Option<String>| v.filter(|v| !v.is_empty());
+    let pair = |id, secret| set(id).zip(set(secret));
+    let var = |name| std::env::var(name).ok();
+    let own = own_client();
+    let own = pair(own["id"].as_str().map(str::to_owned), own["secret"].as_str().map(str::to_owned));
+    let built = pair(option_env!("SNOWMAPPY_OAUTH_CLIENT_ID").map(str::to_owned), option_env!("SNOWMAPPY_OAUTH_CLIENT_SECRET").map(str::to_owned));
+    match pair(var("SNOWMAPPY_OAUTH_CLIENT_ID"), var("SNOWMAPPY_OAUTH_CLIENT_SECRET")).or(own).or(built) {
+        Some(client) => Ok(client),
+        None => Err("this build of SnowMapPy has no Google sign-in, so it cannot download from Earth Engine (SNOWMAPPY_OAUTH_CLIENT_ID or SNOWMAPPY_OAUTH_CLIENT_SECRET is missing or empty): runs can read inputs saved on disk instead".into()),
+    }
+}
+
+/// The person's own OAuth client: its `id`, `secret` and `project`; null without one.
+fn own_client() -> Value {
+    stored("client").ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+}
+
+/// Sign in from now on with the person's own OAuth client, given as the text of the file Google's
+/// console makes for a Desktop app; None: with this build's again. A sign-in belongs to its
+/// client, so the one held now ends.
+pub fn use_client(file: Option<&str>) -> Res<()> {
+    let client = file.map(read_client).transpose()?; // a wrong file changes nothing
+    sign_out()?;
+    match client {
+        Some(client) => Ok(entry("client")?.set_password(&client.to_string())?),
+        None => forget("client"),
+    }
+}
+
+fn read_client(text: &str) -> Res<Value> {
+    let file: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    if file["web"].is_object() {
+        return Err("this file is for a web application: on Google's page, choose Desktop app, then download the file again".into());
+    }
+    let client = &file["installed"];
+    match (client["client_id"].as_str(), client["client_secret"].as_str()) {
+        (Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => Ok(json!({"id": id, "secret": secret, "project": client["project_id"]})),
+        _ => Err("this is not the sign-in file Google makes for a Desktop app (its name starts with client_secret and ends with .json)".into()),
     }
 }
 
@@ -69,7 +106,7 @@ pub(crate) fn account() -> Res<(String, Box<dyn Tokens>)> {
         client()?; // a build without the sign-in says so before anything else
         return Ok((project()?, Box::new(Account::default())));
     };
-    let (project, tokens) = lender.sign_in()?.ok_or("not signed in to Earth Engine")?;
+    let (project, tokens) = lender.sign_in()?.ok_or(NOT_SIGNED_IN)?;
     Ok((project.ok_or(NO_PROJECT)?, tokens))
 }
 
@@ -85,28 +122,44 @@ fn stored(name: &str) -> Res<Option<String>> {
     }
 }
 
-/// Who is signed in and which project their requests go to. Nothing secret.
+fn forget(name: &str) -> Res<()> {
+    match entry(name)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("cannot write to the system's credential store: {e}").into()),
+    }
+}
+
+/// Who is signed in, which project their requests go to, and whether the client is their own
+/// (then with the project it was made in). Nothing secret.
 pub fn status() -> Res<Value> {
     if let Some(lender) = LENDER.get() {
         let held = lender.sign_in()?;
-        return Ok(json!({"configured": true, "signed_in": held.is_some(), "email": null, "project": held.and_then(|(project, _)| project)}));
+        return Ok(json!({"configured": true, "signed_in": held.is_some(), "email": null, "project": held.and_then(|(project, _)| project), "own_client": false, "client_project": null}));
     }
     let account: Value = stored("account")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
     let signed_in = stored("refresh")?.is_some();
+    let own = own_client();
     Ok(json!({
         "configured": configured(),
         "signed_in": signed_in,
         "email": if signed_in { account["email"].clone() } else { Value::Null },
         "project": if signed_in { account["project"].clone() } else { Value::Null },
+        "own_client": !own.is_null(),
+        "client_project": own["project"],
     }))
+}
+
+pub(crate) fn valid_project(project: &str) -> Res<()> {
+    if !project.is_empty() && project.len() <= 63 && project.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        Ok(())
+    } else {
+        Err("a Cloud project id has lowercase letters, digits and dashes only, like my-snow-project".into())
+    }
 }
 
 /// The Cloud project requests are made under. Kept with the account, never in a run folder.
 pub fn set_project(project: &str) -> Res<()> {
-    let ok = !project.is_empty() && project.len() <= 63 && project.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if !ok {
-        return Err("a Cloud project id has lowercase letters, digits and dashes only, like my-snow-project".into());
-    }
+    valid_project(project)?;
     let mut account: Value = stored("account")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
     account["project"] = json!(project);
     Ok(entry("account")?.set_password(&account.to_string())?)
@@ -175,6 +228,7 @@ pub fn sign_in(open: impl Fn(&str) -> Res<()>, cancel: &AtomicBool) -> Res<Value
     let answer = post_form(TOKEN, &[("code", &code), ("client_id", &id), ("client_secret", &secret), ("redirect_uri", &redirect), ("grant_type", "authorization_code"), ("code_verifier", &verifier)])?;
     let refresh = answer["refresh_token"].as_str().ok_or("Google gave no refresh token")?;
     if !granted(&answer) {
+        revoke(refresh);
         return Err("SnowMapPy was not given access to Earth Engine, so you are not signed in: try again, and tick the Earth Engine box on Google's page".into());
     }
     let email = answer["id_token"].as_str().and_then(|t| t.split('.').nth(1)).and_then(|p| B64.decode(p.trim_end_matches('=')).ok()).and_then(|j| serde_json::from_slice::<Value>(&j).ok()).map(|c| c["email"].clone()).unwrap_or(Value::Null);
@@ -200,13 +254,20 @@ fn refusal(error: &str) -> String {
     }
 }
 
-/// Sign out: Google forgets the grant, and this computer forgets the token. The project choice stays.
+/// Sign out: this computer forgets the token, the email address and the project, and Google the grant.
 pub fn sign_out() -> Res<()> {
-    if let Some(refresh) = stored("refresh")? {
-        let _ = post_form(REVOKE, &[("token", &refresh)]); // offline: still forget it here
-        entry("refresh")?.delete_credential()?;
+    let refresh = stored("refresh")?;
+    forget("refresh")?;
+    forget("account")?;
+    if let Some(refresh) = refresh {
+        revoke(&refresh);
     }
     Ok(())
+}
+
+/// Ask Google to forget a grant, once: offline, it is forgotten here all the same.
+fn revoke(token: &str) {
+    let _ = ureq::post(REVOKE).timeout(Duration::from_secs(10)).send_form(&[("token", token)]);
 }
 
 /// Hands out access tokens, refreshing them from the stored refresh token when they are near
@@ -218,7 +279,8 @@ pub trait Tokens: Send + Sync {
 }
 
 /// What a refused refresh says: Google ends a sign-in when it is withdrawn, and after 7 days for
-/// a client still in testing. The stored token stays (a new sign-in replaces it).
+/// a client still in testing. The token is of no use then and is forgotten; the project stays for
+/// the next sign-in.
 pub const SIGN_IN_ENDED: &str = "the Earth Engine sign-in has ended: sign in again, then resume the run";
 
 #[derive(Default)]
@@ -233,9 +295,18 @@ impl Tokens for Account {
             return Ok(token.clone());
         }
         let (id, secret) = client()?;
-        let refresh = stored("refresh")?.ok_or("not signed in to Earth Engine")?;
+        let refresh = stored("refresh")?.ok_or(NOT_SIGNED_IN)?;
         let answer = post_form(TOKEN, &[("refresh_token", &refresh), ("client_id", &id), ("client_secret", &secret), ("grant_type", "refresh_token")])
-            .map_err(|e| if e.to_string().contains("invalid_grant") { SIGN_IN_ENDED.into() } else { e })?;
+            .map_err(|e| {
+                if !e.to_string().contains("invalid_grant") {
+                    return e;
+                }
+                // unless the person signed in again meanwhile
+                if stored("refresh").ok().flatten().as_ref() == Some(&refresh) {
+                    let _ = forget("refresh");
+                }
+                SIGN_IN_ENDED.into()
+            })?;
         let token = answer["access_token"].as_str().ok_or("Google gave no access token")?.to_owned();
         let life = answer["expires_in"].as_u64().unwrap_or(3600).saturating_sub(300);
         *held = Some((token.clone(), Instant::now() + Duration::from_secs(life)));
@@ -306,5 +377,15 @@ mod tests {
         assert!(granted(&json!({})), "no list: all that were asked for");
         assert!(!granted(&json!({"scope": "openid https://www.googleapis.com/auth/userinfo.email"})), "the box was left empty");
         assert!(!granted(&json!({"scope": ""})));
+    }
+
+    #[test]
+    fn a_client_file_is_read_or_refused_in_words() {
+        let file = |kind: &str| json!({kind: {"client_id": "1-a.apps.googleusercontent.com", "project_id": "snow-1", "client_secret": "s", "redirect_uris": ["http://localhost"]}}).to_string();
+        assert_eq!(read_client(&file("installed")).unwrap(), json!({"id": "1-a.apps.googleusercontent.com", "secret": "s", "project": "snow-1"}));
+        assert!(read_client(&file("web")).unwrap_err().to_string().contains("Desktop app, then download"));
+        for wrong in ["", "{}", "not JSON", r#"{"type": "service_account"}"#, r#"{"installed": {"client_id": "1-a"}}"#] {
+            assert!(read_client(wrong).unwrap_err().to_string().contains("not the sign-in file"), "{wrong}");
+        }
     }
 }

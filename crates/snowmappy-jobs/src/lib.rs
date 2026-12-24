@@ -591,14 +591,15 @@ fn earth_latest() -> Result<i64, (&'static str, String)> {
     };
     match ask() {
         Ok(Some(day)) => Ok(day),
-        Ok(None) => Err(("signin", "not signed in to Earth Engine".into())),
+        Ok(None) => Err(("signin", snowmappy_ee::auth::NOT_SIGNED_IN.into())),
         Err(e) => Err((kind(&e.to_string()), e.to_string())),
     }
 }
 
-/// The kind of an Earth Engine failure: `signin` (Google ended the sign-in), `offline` or `other`.
+/// The kind of an Earth Engine failure: `signin` (Google ended the sign-in, or there is none),
+/// `offline` or `other`.
 fn kind(error: &str) -> &'static str {
-    if error.contains(snowmappy_ee::auth::SIGN_IN_ENDED) {
+    if [snowmappy_ee::auth::SIGN_IN_ENDED, snowmappy_ee::auth::NOT_SIGNED_IN].iter().any(|s| error.contains(s)) {
         "signin"
     } else if error.contains("cannot reach") {
         "offline"
