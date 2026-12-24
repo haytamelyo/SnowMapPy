@@ -41,7 +41,7 @@ print(f"{result.sizes['time']} days of gap-filled snow cover")
 !!! info "What's happening?"
     
     1. SnowMapPy initializes Earth Engine with your project, using the credentials saved by `earthengine authenticate`
-    2. It checks the dates: MODIS Terra starts on 2000-02-24 and Aqua on 2002-07-04 (before that, Terra is used alone); dates outside the available range are adjusted
+    2. It checks the dates: MODIS Terra runs from 2000-02-24 to 2026-12-01 and Aqua starts on 2002-07-04 (where one of them has no images, the other is used alone); dates outside the available range are adjusted
     3. Earth Engine prepares MODIS Terra and Aqua snow cover with their quality classes, and the SRTM elevation model, reprojected on the server to `crs` (default `EPSG:4326`) and limited to the extent of the study area; SnowMapPy then clips them to the study area polygon
     4. Each day is downloaded once and gap-filled while the download goes on: quality control, Terra/Aqua fusion, 6-day window, spatial correction and temporal interpolation, in the compiled core
     5. The result is written to `output/study_area_NDSI.zarr` and returned

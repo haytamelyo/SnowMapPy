@@ -159,10 +159,14 @@ pub fn global(r: &Run) -> Map<String, Value> {
     roi.update((r.lon.len() as u64).to_le_bytes());
     roi.update(r.outside.iter().map(|&o| !o as u8).collect::<Vec<_>>());
     let roi_sha256: String = roi.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    let (sensors, source) = if r.aqua {
-        ("MODIS Terra (MOD10A1) and Aqua (MYD10A1)", "MODIS/061/MOD10A1, MODIS/061/MYD10A1 and USGS/SRTMGL1_003 via Google Earth Engine")
-    } else {
-        ("MODIS Terra (MOD10A1) only (no Aqua data for this period)", "MODIS/061/MOD10A1 and USGS/SRTMGL1_003 via Google Earth Engine")
+    // the input days: 3 before the first output day to 2 after the last. Terra ended among or before them?
+    let ended = |day: i64| day.div_euclid(time::DAY) > time::TERRA_LAST;
+    let both = "MODIS/061/MOD10A1, MODIS/061/MYD10A1 and USGS/SRTMGL1_003 via Google Earth Engine";
+    let (sensors, source, platform) = match r.aqua {
+        false => ("MODIS Terra (MOD10A1) only (no Aqua data for this period)", "MODIS/061/MOD10A1 and USGS/SRTMGL1_003 via Google Earth Engine", "Terra"),
+        true if ended(first - 3 * time::DAY) => ("MODIS Aqua (MYD10A1) only (Terra ended on 2026-12-01)", "MODIS/061/MYD10A1 and USGS/SRTMGL1_003 via Google Earth Engine", "Aqua"),
+        true if ended(last + 2 * time::DAY) => ("MODIS Terra (MOD10A1) and Aqua (MYD10A1), after 2026-12-01 from Aqua alone (Terra ended)", both, "Terra, Aqua"),
+        true => ("MODIS Terra (MOD10A1) and Aqua (MYD10A1)", both, "Terra, Aqua"),
     };
     let config = json!({
         "interpolation_method": r.method.name(), "spatial_correction_method": r.spatial.name(),
@@ -190,7 +194,7 @@ pub fn global(r: &Run) -> Map<String, Value> {
         "product_version": VERSION,
         "processing_level": "L3 gap-filled",
         "source": source,
-        "platform": if r.aqua { "Terra, Aqua" } else { "Terra" },
+        "platform": platform,
         "platform_vocabulary": "GCMD Platform Keywords",
         "instrument": "MODIS",
         "instrument_vocabulary": "GCMD Instrument Keywords",

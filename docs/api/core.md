@@ -47,7 +47,7 @@ def process_modis_ndsi_cloud(
 | `project_name` | `str` | *required* | Google Cloud project registered for Earth Engine. Sign in first with `earthengine authenticate` |
 | `shapefile_path` | `str` | *required* | Shapefile of the study area. The data are clipped to its first geometry |
 | `start_date` | `str` | *required* | Start date, `YYYY-MM-DD`. A date before 2000-02-24 (first Terra image) is moved to 2000-02-24 |
-| `end_date` | `str` | *required* | End date, `YYYY-MM-DD`. A date after the latest Terra image on Earth Engine is moved to that image's date |
+| `end_date` | `str` | *required* | End date, `YYYY-MM-DD`. A date after the latest image on Earth Engine is moved to that image's date |
 | `output_path` | `str` | *required* | Folder for the output store and the other files |
 | `file_name` | `str` or `None` | `None` | Name of the output store, without `.zarr`. `None` gives `<shapefile name>_NDSI` |
 | `crs` | `str` | `"EPSG:4326"` | CRS of the output grid. Earth Engine reprojects the data on its servers |
@@ -61,7 +61,8 @@ def process_modis_ndsi_cloud(
 | `verbose` | `bool` | `True` | Print the run settings and a progress bar |
 | `output_dtype` | `str` | `"float16"` | Stored type: `"float16"`, `"float32"` or `"float64"`; `"uint8"` with `"nearest"` only |
 
-Aqua data start on 2002-07-04: before that day the run uses Terra only.
+Aqua data start on 2002-07-04: before that day the run uses Terra only. Terra data end on 2026-12-01:
+after that day the run uses Aqua only.
 
 ### Returns
 

@@ -53,6 +53,7 @@ _fix_proj_path()
 
 import ee
 import geemap
+import pandas as pd
 import xarray as xr
 import geopandas as gpd
 from .auth import initialize_earth_engine
@@ -116,6 +117,9 @@ def load_modis_cloud_data(project_name, shapefile_path, start_date, end_date, cr
     Fetches Terra (MOD10A1) and Aqua (MYD10A1) daily snow products,
     along with SRTM DEM data for the specified study area.
     
+    Terra's last day was 2026-12-01. The later days of the Terra datasets are
+    there without values, so that the gap-filling takes these days from Aqua alone.
+    
     Parameters
     ----------
     project_name : str
@@ -140,7 +144,10 @@ def load_modis_cloud_data(project_name, shapefile_path, start_date, end_date, cr
     """
     import gc
     import dask.array as da
-    from ..core.utils import validate_modis_date_range, check_aqua_availability
+    import numpy as np
+    from ..core.utils import MODIS_TERRA_LAST_AVAILABLE_DATE, validate_modis_date_range, check_aqua_availability
+    
+    terra_last = np.datetime64(MODIS_TERRA_LAST_AVAILABLE_DATE)
     
     # MEMORY OPTIMIZATION: Load directly in target CRS from GEE
     # GEE handles reprojection on the server side - no local memory needed!
@@ -212,10 +219,13 @@ def load_modis_cloud_data(project_name, shapefile_path, start_date, end_date, cr
     
     srtm = ee.Image("USGS/SRTMGL1_003")
     
+    # A period after Terra's last day has images of Aqua alone (on the same grid)
+    terra_available = np.datetime64(pd.Timestamp(start_date)) <= terra_last
+    
     # Get scale based on MODIS native resolution (~500m)
     # For projected CRS: use meters; for geographic: use degrees
     if is_geographic:
-        scale = terra.first().projection().nominalScale().getInfo()
+        scale = (terra if terra_available else aqua).first().projection().nominalScale().getInfo()
         scale_value = scale * 0.00001  # Convert to degrees
     else:
         # For projected CRS (e.g., UTM), use MODIS native scale in meters (~500m)
@@ -224,8 +234,9 @@ def load_modis_cloud_data(project_name, shapefile_path, start_date, end_date, cr
     geometry = roi.geometry()
     
     # Load data from GEE server
-    print_info("Loading Terra data from Earth Engine...")
-    ds_terra = xr.open_dataset(terra, engine='ee', crs=target_crs, scale=scale_value, geometry=geometry)
+    if terra_available:
+        print_info("Loading Terra data from Earth Engine...")
+        ds_terra = xr.open_dataset(terra, engine='ee', crs=target_crs, scale=scale_value, geometry=geometry)
     
     # Load Aqua data only if available for this date range
     if aqua_available:
@@ -233,6 +244,8 @@ def load_modis_cloud_data(project_name, shapefile_path, start_date, end_date, cr
         ds_aqua = xr.open_dataset(aqua, engine='ee', crs=target_crs, scale=scale_value, geometry=geometry)
     else:
         ds_aqua = None
+    if not terra_available:
+        ds_terra = ds_aqua.isel(time=slice(0, 0))  # Terra's grid, without a day
     
     print_info("Loading DEM data from Earth Engine...")
     ds_dem = xr.open_dataset(ee.ImageCollection(srtm), engine='ee', crs=target_crs, scale=scale_value, geometry=geometry)
@@ -305,6 +318,17 @@ def load_modis_cloud_data(project_name, shapefile_path, start_date, end_date, cr
     if ds_aqua_value is not None:
         ds_aqua_value = ds_aqua_value.chunk(chunk_dict)
         ds_aqua_class = ds_aqua_class.chunk(chunk_dict)
+        
+        # the days after Terra's last one: Aqua's, on which Terra is given without values
+        def with_later_days(of_terra, of_aqua):
+            later = of_aqua.sel(time=of_aqua['time'] > np.append(of_terra['time'].values, terra_last).max())
+            if not later.sizes['time']:
+                return of_terra
+            parts = [part for part in (of_terra, xr.full_like(later, np.nan)) if part.sizes['time']]
+            return xr.concat(parts, dim='time', data_vars='minimal', coords='minimal', compat='override', join='override').chunk(chunk_dict)
+        
+        ds_terra_value = with_later_days(ds_terra_value, ds_aqua_value)
+        ds_terra_class = with_later_days(ds_terra_class, ds_aqua_class)
     
     # Set spatial dimensions and CRS (data is already in target_crs from GEE)
     ds_terra_value = ds_terra_value.rio.set_spatial_dims(x_dim="lon", y_dim="lat", inplace=False)

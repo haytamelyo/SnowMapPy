@@ -9,6 +9,11 @@
 //! coordinates, then rows from north to south. What is not copied: how days are grouped into
 //! requests (each band is computed on its own on the server, so the grouping cannot change a
 //! pixel); comparing real downloads with the reference's covers it all the same.
+//!
+//! One thing goes further than the reference, whose days end with Terra's: after Terra's last
+//! day (1 December 2026) the series goes on with Aqua's images. To the core these are days
+//! without a Terra image, which the reference fills from Aqua too; before July 2002 it is the
+//! other way round. No day the reference can give changes.
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -16,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use serde_json::{Value, json};
 use snowmappy_core::pipeline::Source;
-use snowmappy_core::time::{DAY, days_from_civil, iso_date};
+use snowmappy_core::time::{DAY, TERRA_LAST, days_from_civil, iso_date};
 use snowmappy_core::{Res, kernels, roi};
 
 use crate::rest::expr::{c, call, list, root};
@@ -28,7 +33,7 @@ const AQUA: &str = "MODIS/061/MYD10A1";
 const DEM: &str = "USGS/SRTMGL1_003";
 pub const NO_ELEVATION: &str = "there is no elevation for this region: SnowMapPy uses SRTM, which covers the land from 56° S to 60° N. Choose a region inside these latitudes";
 const BANDS: [&str; 2] = ["NDSI_Snow_Cover", "NDSI_Snow_Cover_Class"];
-const AQUA_FIRST_DAY: (i64, i64, i64) = (2002, 7, 4);
+const AQUA_FIRST: i64 = days_from_civil(2002, 7, 4);
 /// The day of the first MODIS image, in days since 1970-01-01.
 pub fn first_day() -> i64 {
     days_from_civil(2000, 2, 24)
@@ -90,6 +95,7 @@ pub struct Earth {
     client: Arc<Client>,
     terra: Sensor,
     aqua: Option<Sensor>,
+    /// the days of the series: those of Terra's images, then those of Aqua's after Terra's last day
     secs: Vec<i64>,
     lat: Vec<f64>, // north to south
     lon: Vec<f64>,
@@ -150,21 +156,26 @@ fn packed(id: &str) -> Value {
     call("Image.toUint16", &[("value", call("Image.add", &[("image1", fill(select(image, &[BANDS[0]]), SNOW_NONE)), ("image2", flag)]))])
 }
 
-/// `system:time_start` of the newest Terra image, in milliseconds. Not filtered by date: on an
-/// empty collection `Element.get` fails instead of giving nothing.
-fn latest() -> Value {
-    let newest = call("Collection.limit", &[("collection", call("ImageCollection.load", &[("id", c(json!(TERRA)))])), ("key", c(json!("system:time_start"))), ("ascending", c(json!(false)))]);
+/// `system:time_start` of the newest image of a collection, in milliseconds. Not filtered by date:
+/// on an empty collection `Element.get` fails instead of giving nothing.
+fn newest(id: &str) -> Value {
+    let newest = call("Collection.limit", &[("collection", call("ImageCollection.load", &[("id", c(json!(id)))])), ("key", c(json!("system:time_start"))), ("ascending", c(json!(false)))]);
     call("Element.get", &[("object", call("Collection.first", &[("collection", newest)])), ("property", c(json!("system:time_start")))])
 }
 
-fn day_of(ms: &Value) -> Res<i64> {
-    Ok(ms.as_i64().ok_or("Earth Engine gave no latest MODIS date")?.div_euclid(DAY * 1000))
+/// The latest day of the series, from the `newest` of Terra and of Aqua: that of Terra, as in the
+/// reference, and once Terra has ended that of Aqua.
+fn latest(terra: &Value, aqua: &Value) -> Res<i64> {
+    let day = |ms: &Value| ms.as_i64().map(|ms| ms.div_euclid(DAY * 1000)).ok_or("Earth Engine gave no latest MODIS date");
+    let (terra, aqua) = (day(terra)?, day(aqua)?);
+    Ok(if terra < TERRA_LAST { terra } else { terra.max(aqua) })
 }
 
-/// The day of the newest Terra image in Earth Engine (days since 1970-01-01), in one small
-/// request. A run ends before it, as in the reference: its last output day is 3 days earlier.
+/// The day of the newest image in Earth Engine (days since 1970-01-01), in one small request.
+/// A run ends before it, as in the reference: its last output day is 3 days earlier.
 pub fn latest_day(client: &Client) -> Res<i64> {
-    day_of(&client.value(root(latest()))?)
+    let both = client.value(root(list(vec![newest(TERRA), newest(AQUA)])))?;
+    latest(&both[0], &both[1])
 }
 
 impl Earth {
@@ -177,7 +188,7 @@ impl Earth {
         }
         start = start.max(first_day());
 
-        // 1. the latest Terra image, and the bounds of the region as the server computes them
+        // 1. the latest images, and the bounds of the region as the server computes them
         let features: Vec<Value> = region
             .ee_geometries()
             .into_iter()
@@ -189,31 +200,30 @@ impl Earth {
             .collect();
         let geometry = call("Collection.geometry", &[("collection", call("Collection", &[("features", list(features))]))]);
         let bounds = call("Geometry.bounds", &[("geometry", geometry), ("maxError", call("ErrorMargin", &[("value", c(json!(1)))]))]);
-        let latest_and_bounds = root(list(vec![latest(), bounds]));
+        let latest_and_bounds = root(list(vec![newest(TERRA), newest(AQUA), bounds]));
 
         // 2. the images of the dates and the scale, asked at the same time as step 1: the end is
         // clamped once the latest date is known, and the images from that day on are dropped then
-        let aqua_first = days_from_civil(AQUA_FIRST_DAY.0, AQUA_FIRST_DAY.1, AQUA_FIRST_DAY.2);
-        let aqua_range = (end >= aqua_first).then(|| (start.max(aqua_first), end));
+        let aqua_coll = (end >= AQUA_FIRST).then(|| collection(AQUA, start.max(AQUA_FIRST), end));
         let props = |coll: Value| {
             let reducer = call("Reducer.repeat", &[("reducer", call("Reducer.toList", &[])), ("count", c(json!(2)))]);
             let table = call("Collection.reduceColumns", &[("collection", coll), ("reducer", reducer), ("selectors", c(json!(["system:id", "system:time_start"])))]);
             call("Dictionary.get", &[("dictionary", table), ("key", c(json!("list")))])
         };
         let terra_coll = collection(TERRA, start, end);
-        let scale = call("Image.projection", &[("image", select(call("Collection.first", &[("collection", terra_coll.clone())]), &BANDS))]);
+        // the images of both satellites lie on one grid: after Terra's last day it is read from Aqua's
+        let gridded = aqua_coll.as_ref().filter(|_| start > TERRA_LAST).unwrap_or(&terra_coll).clone();
+        let scale = call("Image.projection", &[("image", select(call("Collection.first", &[("collection", gridded)]), &BANDS))]);
         let scale = call("Projection.nominalScale", &[("proj", scale)]);
         let mut asks = vec![props(terra_coll), scale];
-        if let Some((a0, a1)) = aqua_range {
-            asks.push(props(collection(AQUA, a0, a1)));
-        }
+        asks.extend(aqua_coll.map(props));
         let (first, second) = std::thread::scope(|s| {
             let first = s.spawn(|| client.value(latest_and_bounds));
             let second = client.value(root(list(asks)));
             (first.join().unwrap(), second)
         });
         let first = first?;
-        let latest_day = day_of(&first[0])?;
+        let latest_day = latest(&first[0], &first[1])?;
         // the reference clamps the end to the latest image's date, which filterDate then excludes
         end = end.min(latest_day);
         if start > end {
@@ -223,7 +233,7 @@ impl Earth {
             let why = if start == first_day() { " (MODIS begins on 2000-02-24)" } else if end == latest_day { " (the latest MODIS image is from then)" } else { "" };
             return Err(format!("the dates must span at least 6 days for the 6-day window, here {} to {}{why}", iso_date(start * DAY), iso_date(end * DAY)).into());
         }
-        let ring = first[1]["coordinates"][0].as_array().ok_or("Earth Engine gave no bounds for the region")?;
+        let ring = first[2]["coordinates"][0].as_array().ok_or("Earth Engine gave no bounds for the region")?;
         let xy: Vec<[f64; 2]> = ring.iter().filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?])).collect();
         let fold = |i: usize, f: fn(f64, f64) -> f64| xy.iter().map(|p| p[i]).reduce(f).unwrap_or(f64::NAN);
         let (x_min, y_min, x_max, y_max) = (fold(0, f64::min), fold(1, f64::min), fold(0, f64::max), fold(1, f64::max));
@@ -238,11 +248,19 @@ impl Earth {
             let keep = ms.iter().take_while(|m| m.div_euclid(DAY * 1000) < end).count();
             Ok((Sensor { ids: ids[..keep].to_vec(), days: ms[..keep].iter().map(|m| m.div_euclid(DAY * 1000)).collect() }, ms[..keep].to_vec()))
         };
-        let (terra, ms) = sensor(&second[0])?;
-        if terra.ids.is_empty() {
-            return Err("no Terra image for these dates".into());
+        let (terra, mut ms) = sensor(&second[0])?;
+        let mut aqua = None;
+        if second.get(2).is_some() {
+            let (images, times) = sensor(&second[2])?;
+            // the days of the series after Terra's last one: those of Aqua's images
+            let last = terra.days.last().map_or(TERRA_LAST, |day| TERRA_LAST.max(*day));
+            ms.extend(images.days.iter().zip(times).filter(|(day, _)| **day > last).map(|(_, ms)| ms));
+            aqua = Some(images).filter(|s| !s.ids.is_empty());
         }
-        let aqua = if aqua_range.is_some() { Some(sensor(&second[2])?.0).filter(|s| !s.ids.is_empty()) } else { None };
+        let days: Vec<i64> = ms.iter().map(|m| m.div_euclid(DAY * 1000)).collect();
+        if days.is_empty() {
+            return Err("no MODIS image for these dates".into());
+        }
         let scale = second[1].as_f64().ok_or("Earth Engine gave no scale")? * 0.00001;
 
         // 3. the grid, its coordinates and the DEM, every request at once. xee's tiles are 512 wide
@@ -320,14 +338,15 @@ impl Earth {
         // 8 days a request was the fastest over a year of a real basin (4: 14 s, 8: 12 s, 16: 12 s, 48: 17 s)
         let days_per_request = (REQUEST_BYTES / (tile[0] * tile[1] * 2)).clamp(1, 8);
         let window_days = (WINDOW_BYTES / (nx * ny * (8 + 2 * (AHEAD + 1)))).clamp(1, 48);
-        let n = terra.days.len();
+        // the series begins with the days of Terra's images: the first `n_terra` are theirs
+        let (n, n_terra) = (days.len(), terra.days.len());
         let windows = (0..n)
             .step_by(window_days)
             .map(|i| {
-                let first = terra.days[i];
-                let end = if i + window_days < n { terra.days[i + window_days] } else { first.max(terra.days[n - 1] + 1) };
+                let first = days[i];
+                let end = if i + window_days < n { days[i + window_days] } else { first.max(days[n - 1] + 1) };
                 let aqua = aqua.as_ref().map(|a| (0..a.days.len()).filter(|&k| a.days[k] >= first && a.days[k] < end).collect()).unwrap_or_default();
-                Window { first, terra: i..(i + window_days).min(n), aqua }
+                Window { first, terra: i.min(n_terra)..(i + window_days).min(n_terra), aqua }
             })
             .collect();
         Ok(Earth {
@@ -351,7 +370,7 @@ impl Earth {
     }
 
     pub fn days(&self) -> (i64, i64) {
-        (self.terra.days[0], *self.terra.days.last().unwrap())
+        (self.secs[0].div_euclid(DAY), self.secs[self.secs.len() - 1].div_euclid(DAY))
     }
 
     /// Queue the downloads of the windows from `w0` on, a few ahead of the one being computed,
@@ -583,6 +602,9 @@ impl Source for Earth {
                 }
             }
             frames.par_iter_mut().zip(by_frame).for_each(|(frame, slots)| {
+                if slots.first().is_none_or(|&slot| slot >= n_terra) {
+                    frame.fill(f64::NAN); // no Terra image: this frame still holds another day
+                }
                 for slot in slots {
                     let src = &values[slot * npx..(slot + 1) * npx];
                     // NaN outside the region: on the MODIS grid's own mask (in `values`) and,

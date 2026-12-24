@@ -295,7 +295,7 @@ SRTM DEM ───────────────────────�
 
 In order:
 
-1. **Each input day, once:** pixels outside the study area (where the DEM is missing) and pixels whose class is masked (see below) are set to missing. Terra and Aqua are merged: Aqua is used only where Terra is missing and Aqua is not. Before 2002-07-04 there is no Aqua data and Terra is used alone.
+1. **Each input day, once:** pixels outside the study area (where the DEM is missing) and pixels whose class is masked (see below) are set to missing. Terra and Aqua are merged: Aqua is used only where Terra is missing and Aqua is not. Before 2002-07-04 there is no Aqua data and Terra is used alone; after 2026-12-01, Terra's last day, Aqua is.
 2. **Each output day, from the merged days of its window:**
     1. spatial correction of the current day (1000 m elevation threshold);
     2. values above 100 are set to missing in all 6 days of the window;
@@ -494,8 +494,10 @@ All other public names of 0.0.1 (for example `load_modis_cloud_data`, `initializ
 ### Date Range
 
 MODIS data availability:
-- **Terra**: February 24, 2000 - present
-- **Aqua**: July 4, 2002 - present (before that, Terra is used alone)
+- **Terra**: February 24, 2000 - December 1, 2026, when NASA [ended its data collection](https://science.nasa.gov/blogs/science-news/2026/11/17/nasas-terra-mission-to-end/)
+- **Aqua**: July 4, 2002 - present
+
+Where one of them has no images, the other is used alone.
 
 Dates outside availability are automatically adjusted.
 

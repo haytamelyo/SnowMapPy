@@ -51,7 +51,7 @@ For each pixel on day `t`:
 
     The window needs 3 days before and 2 days after each output day, so the first 3 and the last 2 days of the input series are used only as padding: the output starts on the 4th day of the input series and ends 2 days before its last day. No extra days are downloaded for this padding.
 
-    The input series runs from the first to the last Terra image. With `process_modis_ndsi_cloud` and the `snowmappy` command, those are the images from `start_date` to the day before `end_date` (the Earth Engine date filter excludes the end date). For example, `start_date="2020-01-01"` and `end_date="2020-12-31"` give maps from 2020-01-04 to 2020-12-28 (when Terra has images on 2020-01-01 and 2020-12-30). To get maps from day A to day B, set `start_date` to A minus 3 days and `end_date` to B plus 3 days.
+    The input series runs from the first to the last Terra image, and after Terra's last day (2026-12-01) to the last Aqua image. With `process_modis_ndsi_cloud` and the `snowmappy` command, those are the images from `start_date` to the day before `end_date` (the Earth Engine date filter excludes the end date). For example, `start_date="2020-01-01"` and `end_date="2020-12-31"` give maps from 2020-01-04 to 2020-12-28 (when Terra has images on 2020-01-01 and 2020-12-30). To get maps from day A to day B, set `start_date` to A minus 3 days and `end_date` to B plus 3 days.
 
 ---
 
@@ -59,10 +59,10 @@ For each pixel on day `t`:
 
 MODIS flies on two satellites:
 
-| Satellite | Overpass | Product | Earth Engine collection | Data from |
-|-----------|----------|---------|-------------------------|-----------|
-| **Terra** | Morning | MOD10A1 | `MODIS/061/MOD10A1` | 2000-02-24 |
-| **Aqua** | Afternoon | MYD10A1 | `MODIS/061/MYD10A1` | 2002-07-04 |
+| Satellite | Overpass | Product | Earth Engine collection | Data |
+|-----------|----------|---------|-------------------------|------|
+| **Terra** | Morning | MOD10A1 | `MODIS/061/MOD10A1` | 2000-02-24 to 2026-12-01 |
+| **Aqua** | Afternoon | MYD10A1 | `MODIS/061/MYD10A1` | From 2002-07-04 |
 
 SnowMapPy merges them into one map per day, matching the two products by calendar date:
 
@@ -80,6 +80,12 @@ for each pixel and day:
     Terra is the primary source, as in the published method: Aqua never replaces a valid Terra value, it only fills Terra's gaps. The output records the rule as `snowmappy_merge_rule = "terra_first_aqua_fills_gaps"`.
 
     Before 2002-07-04 there are no Aqua images. A run over that period uses Terra alone, and the output says so (`snowmappy_aqua_available = false`, and the `summary` and `platform` attributes name Terra only).
+
+!!! note "After Terra"
+
+    NASA [ended Terra's data collection](https://science.nasa.gov/blogs/science-news/2026/11/17/nasas-terra-mission-to-end/) on 2026-12-01, and Aqua goes on. The days after it are made from Aqua alone, in the way every day without a Terra image always was: Aqua fills what Terra misses. The version of the published paper (0.0.1) stops with Terra: these days are new in 1.0.0, and all earlier days keep its values, bit for bit.
+
+    One satellite sees less through the clouds than two, so more of these days is filled than observed: compare `n_missing_initial` before and after. The `summary` of the output says from which day on Aqua is alone, and `platform` names Aqua only when Terra has no day in the run.
 
 ---
 

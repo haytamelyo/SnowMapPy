@@ -57,6 +57,7 @@ __getattr__, __all__ = lazy(__name__, {
         'check_aqua_availability',
         'MODIS_FIRST_AVAILABLE_DATE',
         'MODIS_TERRA_FIRST_AVAILABLE_DATE',
+        'MODIS_TERRA_LAST_AVAILABLE_DATE',
         'MODIS_AQUA_FIRST_AVAILABLE_DATE',
         'prompt_user_date_adjustment',
         'calculate_optimal_chunks',

@@ -61,8 +61,11 @@ computed, how much memory that takes, and how they are stored and described.
 - Pixel counters inside the store: `n_pixels_roi`, `n_missing_initial`, `n_filled_spatial` and
   `n_filled_temporal`. The CSV of 0.0.1 is still written on request, with the same columns.
 - `output_dtype="uint8"` and `--output-dtype` (opt-in, `nearest` only): whole numbers 0 to 100 and
-  255 for a missing pixel, read back as NaN by xarray; about a fifth smaller than float16. float16
-  stays the default.
+  255 for a missing pixel, read back as NaN by xarray; the same values, in a store 10 to 16 %
+  smaller than float16's on three real outputs. float16 stays the default.
+- The days after Terra's last one. NASA ended Terra's data collection on 2026-12-01, and 0.0.1 stops
+  there. 1.0.0 goes on with Aqua alone, as it uses Terra alone before Aqua's first images, and the
+  `summary` of the output says from which day on. The days 0.0.1 can give keep its values.
 - `--export-counters-csv`, another name for `--save-counters`.
 - `snowmappy mcp`: a Model Context Protocol server, so an AI assistant can start and follow
   runs, from Earth Engine (with the sign-in of `earthengine authenticate`) or from inputs saved

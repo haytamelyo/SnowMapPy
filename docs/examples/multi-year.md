@@ -12,8 +12,10 @@ This example demonstrates how to:
 2. Combine yearly datasets
 3. Analyze long-term trends
 
-MODIS Terra data start on 2000-02-24 and Aqua data on 2002-07-04. Earlier start dates are moved to
-2000-02-24, and before 2002-07-04 the gap-filling uses Terra alone.
+MODIS Terra data run from 2000-02-24 to 2026-12-01, and Aqua data start on 2002-07-04. Earlier start
+dates are moved to 2000-02-24. Before 2002-07-04 the gap-filling uses Terra alone, and after 2026-12-01
+Aqua alone. Keep that in mind when you look for a trend: one satellite sees less through the clouds than
+two, so on those days more of the map is filled than observed.
 
 ---
 

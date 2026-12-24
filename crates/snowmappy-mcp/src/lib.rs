@@ -55,7 +55,7 @@ struct Server {
 struct Job {
     /// Full path of the region: a .shp file with its .shx, .dbf and .prj, in any coordinate system. MODIS is downloaded from Earth Engine for it, which needs an Earth Engine sign-in (see auth_status).
     shapefile: Option<String>,
-    /// First day of the inputs, like 2019-09-01: 3 days before the first day wanted in the result (MODIS starts on 2000-02-24).
+    /// First day of the inputs, like 2019-09-01: 3 days before the first day wanted in the result (MODIS starts on 2000-02-24; after 2026-12-01, Terra's last day, the days come from Aqua alone).
     start: Option<String>,
     /// Day after the last day of the inputs, like 2020-09-01 (left out): 3 days after the last day wanted in the result. At least 6 days after `start`. Not with `follow`.
     end: Option<String>,
@@ -358,8 +358,8 @@ impl Server {
     #[tool(annotations(read_only_hint = true))]
     fn describe_options(&self) -> CallToolResult {
         answer(|| Ok(json!({
-            "what_it_does": "Fills the cloud gaps of daily MODIS NDSI snow cover (Terra MOD10A1 merged with Aqua MYD10A1) with a 6-day moving window: a snow line correction in space, then interpolation over time. The result is one Zarr store.",
-            "inputs": "A region (a shapefile in any coordinate system, with its .prj) and dates (start, end; the end is left out): MODIS Terra and Aqua and the SRTM elevation are downloaded from Earth Engine while the run computes, which needs an Earth Engine sign-in (auth_status says whether it is ready). Or from_cached: a folder of inputs saved by the SnowMapPy Python package (snowmappy ... --save-original, with the default --crs EPSG:4326), which needs no sign-in.",
+            "what_it_does": "Fills the cloud gaps of daily MODIS NDSI snow cover (Terra MOD10A1 merged with Aqua MYD10A1) with a 6-day moving window: a snowline correction in space, then interpolation over time. The result is one Zarr store.",
+            "inputs": "A region (a shapefile in any coordinate system, with its .prj) and dates (start, end; the end is left out): MODIS Terra (2000-02-24 to 2026-12-01) and Aqua (from 2002-07-04) and the SRTM elevation are downloaded from Earth Engine while the run computes; where one satellite has no images, the other is used alone. The download needs an Earth Engine sign-in (auth_status says whether it is ready). Or from_cached: a folder of inputs saved by the SnowMapPy Python package (snowmappy ... --save-original, with the default --crs EPSG:4326), which needs no sign-in.",
             "method": {"nearest": "the latest clear day before it in the window, or the first clear day after it if there is none before (default; values stay whole numbers)", "linear": "a straight line between clear days", "cubic": "a curve through clear days"},
             "spatial": {"elevation_mean": "a pixel without a clear view becomes full snow if it lies above the mean elevation of the day's full-snow pixels; skipped on a day when no pixel lies above 1000 m, when 60% or more of those pixels have no clear view, or when 10 or fewer pixels show full snow (default)", "neighbor_based": "a pixel without a clear view at 1000 m or higher becomes full snow if it lies above the mean elevation of the full-snow pixels within two pixels of it", "none": "no snow line correction"},
             "dtype": {"float16": "default, the type of the published version", "uint8": "10 to 16 % smaller, same values; only with nearest"},

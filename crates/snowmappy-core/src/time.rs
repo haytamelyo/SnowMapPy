@@ -2,8 +2,12 @@
 
 pub const DAY: i64 = 86_400;
 
+/// Terra's last day, 1 December 2026, in days since 1970-01-01. NASA ended its data collection
+/// then: the days after it have images of Aqua alone.
+pub const TERRA_LAST: i64 = days_from_civil(2026, 12, 1);
+
 /// Days since 1970-01-01 of a civil date.
-pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;

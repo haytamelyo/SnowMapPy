@@ -89,8 +89,9 @@ print(interpolate_temporal(data, nanmask, method="linear"))  # [[[10. 20. 30. 30
 |------|-------------|
 | `MODIS_FIRST_AVAILABLE_DATE` | `"2000-02-24"`, the first MODIS Terra day |
 | `MODIS_TERRA_FIRST_AVAILABLE_DATE` | **core only.** `"2000-02-24"` |
+| `MODIS_TERRA_LAST_AVAILABLE_DATE` | **core only.** `"2026-12-01"`, the last MODIS Terra day |
 | `MODIS_AQUA_FIRST_AVAILABLE_DATE` | **core only.** `"2002-07-04"`, the first MODIS Aqua day |
-| `validate_modis_date_range(start_date, end_date, project_name=None, verbose=True)` | Return `(start_date, end_date, adjusted)`. A start before 2000-02-24 is moved to 2000-02-24; with `project_name`, an end after the latest Terra image on Earth Engine is moved to that image's date. Raises `ValueError` for a date that cannot be read, a start after the end, or, after the adjustments, an end less than 6 days after the start |
+| `validate_modis_date_range(start_date, end_date, project_name=None, verbose=True)` | Return `(start_date, end_date, adjusted)`. A start before 2000-02-24 is moved to 2000-02-24; with `project_name`, an end after the latest image on Earth Engine is moved to that image's date. Raises `ValueError` for a date that cannot be read, a start after the end, or, after the adjustments, an end less than 6 days after the start |
 | `check_aqua_availability(start_date, end_date)` | **core only.** Return a dict with `aqua_available`, `aqua_start_date`, `aqua_end_date` and `reason` for the range |
 | `prompt_user_date_adjustment(original_date, adjusted_date, date_type='end')` | Ask on the terminal whether to continue with an adjusted date; `True` to continue |
 | `generate_time_series(mod_dates, daysbefore, daysafter)` | Return `(series, movwind, currentday_ind)`: the daily `pandas.DatetimeIndex` from the first to the last date, `range(-daysbefore, daysafter + 1)`, and the index of day 0 in it |

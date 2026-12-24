@@ -72,7 +72,7 @@ snowmappy -p PROJECT -s SHAPEFILE --start DATE --end DATE -o OUTPUT [options]
 | `--end END` | End date (`YYYY-MM-DD`) |
 | `-o`, `--output OUTPUT` | Output directory |
 
-`--start` and `--end` have no short form. MODIS Terra data begin on 2000-02-24 and Aqua data on 2002-07-04. If the start date is earlier than 2000-02-24, or the end date is later than the latest available image, the dates are adjusted. Before 2002-07-04 the run uses Terra only.
+`--start` and `--end` have no short form. MODIS Terra data run from 2000-02-24 to 2026-12-01, and Aqua data begin on 2002-07-04. If the start date is earlier than 2000-02-24, or the end date is later than the latest available image, the dates are adjusted. Before 2002-07-04 the run uses Terra only, and after 2026-12-01 Aqua only.
 
 #### Optional Options
 

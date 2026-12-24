@@ -20,15 +20,16 @@ pub trait Source: Sync {
     /// Elevation in metres, row-major (lat, lon); NaN outside the region of interest.
     fn dem(&self) -> Res<Vec<f64>>;
     /// Start of every Terra image in epoch seconds, ascending. The daily series runs from the
-    /// first to the last; days are matched by calendar date.
+    /// first to the last; days are matched by calendar date. After Terra's last day
+    /// (`time::TERRA_LAST`) a source may go on with the days of Aqua's images.
     fn terra_times(&self) -> &[i64];
     fn has_aqua(&self) -> bool;
     /// Terra images to ask for per call of `fill`.
     fn window(&self) -> usize;
     /// Put the masked values of calendar days `first..first + frames.len()` (days since
     /// 1970-01-01) into `frames`, row-major (lat, lon): Terra (`kernels::masked`), then Aqua
-    /// where Terra is NaN (`kernels::merge`). Every pixel of a day that has a Terra image must be
-    /// written; frames of days without one arrive filled with NaN. `outside[p]` marks pixels
+    /// where Terra is NaN (`kernels::merge`). Every pixel of a day of `terra_times` must be
+    /// written; frames of the other days arrive filled with NaN. `outside[p]` marks pixels
     /// outside the region of interest. Parallel work goes to `pool`; waiting must not.
     fn fill(&self, first: i64, frames: &mut [Vec<f64>], outside: &[bool], pool: &rayon::ThreadPool) -> Res<()>;
 }

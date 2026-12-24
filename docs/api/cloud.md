@@ -74,7 +74,7 @@ def load_modis_cloud_data(project_name, shapefile_path, start_date, end_date, cr
 | `project_name` | `str` | *required* | Google Cloud project registered for Earth Engine |
 | `shapefile_path` | `str` | *required* | Shapefile of the study area |
 | `start_date` | `str` | *required* | Start date, `YYYY-MM-DD`; a date before 2000-02-24 is moved to 2000-02-24 |
-| `end_date` | `str` | *required* | End date, `YYYY-MM-DD`; a date after the latest Terra image is moved to that image's date |
+| `end_date` | `str` | *required* | End date, `YYYY-MM-DD`; a date after the latest image is moved to that image's date |
 | `crs` | `str` | `"EPSG:4326"` | CRS of the grid; Earth Engine reprojects the data on its servers |
 
 ### Returns
@@ -92,6 +92,9 @@ A tuple `(terra_value, aqua_value, terra_class, aqua_class, dem, roi_gdf)`:
 
 The spatial dimensions are named `lat` and `lon`, also for a projected CRS (where they hold y and x),
 and `lat` runs from north to south. The datasets are clipped to the first geometry of the shapefile.
+
+Terra's last day was 2026-12-01. The later days are in the Terra datasets too, without values, so that
+the gap-filling takes them from Aqua alone (see [the algorithm](../user-guide/algorithm.md)).
 
 ### Raises
 
@@ -276,10 +279,10 @@ their dates, and the counters dictionary (empty lists unless `save_pixel_counter
 
 ### MODIS Snow Cover Products
 
-| Product | Satellite | Earth Engine collection | Bands used | First day |
-|---------|-----------|-------------------------|------------|-----------|
-| MOD10A1 | Terra | `MODIS/061/MOD10A1` | `NDSI_Snow_Cover`, `NDSI_Snow_Cover_Class` | 2000-02-24 |
-| MYD10A1 | Aqua | `MODIS/061/MYD10A1` | `NDSI_Snow_Cover`, `NDSI_Snow_Cover_Class` | 2002-07-04 |
+| Product | Satellite | Earth Engine collection | Bands used | Days |
+|---------|-----------|-------------------------|------------|------|
+| MOD10A1 | Terra | `MODIS/061/MOD10A1` | `NDSI_Snow_Cover`, `NDSI_Snow_Cover_Class` | 2000-02-24 to 2026-12-01 |
+| MYD10A1 | Aqua | `MODIS/061/MYD10A1` | `NDSI_Snow_Cover`, `NDSI_Snow_Cover_Class` | From 2002-07-04 |
 
 ### DEM Data
 

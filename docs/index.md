@@ -125,7 +125,7 @@ snowmappy -p your-gee-project -s study_area.shp --start 2020-01-01 --end 2020-12
 
     ---
 
-    Combines Terra (morning pass) and Aqua (afternoon pass) observations: Terra first, Aqua where Terra is missing. Before Aqua's first images (2002-07-04) the run uses Terra only.
+    Combines Terra (morning pass) and Aqua (afternoon pass) observations: Terra first, Aqua where Terra is missing. Before Aqua's first images (2002-07-04) the run uses Terra only, and after Terra's last ones (2026-12-01) Aqua only.
 
 -   :material-speedometer:{ .lg .middle } **Compiled Core**
 

@@ -23,6 +23,10 @@ from typing import Tuple, Optional
 MODIS_FIRST_AVAILABLE_DATE = "2000-02-24"
 MODIS_TERRA_FIRST_AVAILABLE_DATE = "2000-02-24"
 
+# Last MODIS Terra (MOD10A1) snow cover data: NASA ended Terra's data collection that day.
+# The days after it are gap-filled from Aqua alone.
+MODIS_TERRA_LAST_AVAILABLE_DATE = "2026-12-01"
+
 # First available MODIS Aqua (MYD10A1) snow cover data
 # NOTE: Aqua satellite launched July 4, 2002 - data available after this date
 MODIS_AQUA_FIRST_AVAILABLE_DATE = "2002-07-04"
@@ -96,7 +100,8 @@ def validate_modis_date_range(
     Validate and adjust date range for MODIS data availability.
     
     MODIS Terra/Aqua snow cover data (MOD10A1/MYD10A1) is available from
-    2000-02-24 onwards. This function validates and adjusts dates accordingly.
+    2000-02-24 onwards (from Aqua alone after 2026-12-01, Terra's last day).
+    This function validates and adjusts dates accordingly.
     
     Parameters
     ----------
@@ -200,7 +205,8 @@ def validate_modis_date_range(
 
 def _get_latest_modis_date(project_name: str) -> Optional[str]:
     """
-    Query Google Earth Engine for the latest available MODIS snow cover image.
+    Query Google Earth Engine for the latest available MODIS snow cover image:
+    Terra's, or Aqua's once Terra has reached its last day.
     
     Parameters
     ----------
@@ -221,15 +227,16 @@ def _get_latest_modis_date(project_name: str) -> Optional[str]:
         except Exception:
             pass
         
-        # Query Terra collection for latest image
-        terra = ee.ImageCollection('MODIS/061/MOD10A1')
-        latest_image = terra.sort('system:time_start', False).first()
+        # The date of a collection's latest image
+        def latest_of(collection):
+            latest_image = ee.ImageCollection(collection).sort('system:time_start', False).first()
+            latest_time = latest_image.get('system:time_start').getInfo()
+            return pd.Timestamp(latest_time, unit='ms').strftime('%Y-%m-%d') if latest_time else None
         
-        # Get the date
-        latest_time = latest_image.get('system:time_start').getInfo()
-        if latest_time:
-            latest_date = pd.Timestamp(latest_time, unit='ms').strftime('%Y-%m-%d')
-            return latest_date
+        latest_date = latest_of('MODIS/061/MOD10A1')
+        if latest_date and latest_date >= MODIS_TERRA_LAST_AVAILABLE_DATE:
+            latest_date = max(latest_date, latest_of('MODIS/061/MYD10A1') or latest_date)
+        return latest_date
             
     except Exception:
         pass

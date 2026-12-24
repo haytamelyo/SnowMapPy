@@ -2,8 +2,9 @@
 //! Engine does (same requests, same answer formats), with pixel values made up from their
 //! place and day. Checks: the requests (dates, grid, tiles, bands), coordinates, the DEM and
 //! its mask, the frames given to the core (rows north to south, the class mask, the mask
-//! value, Aqua only where Terra has none, NaN outside the region), the date clamps, that a region
-//! without elevation is refused, and that the project id never shows in an error.
+//! value, Aqua only where Terra has none, NaN outside the region), the date clamps, the days
+//! after Terra's last one (Aqua's alone), that a region without elevation is refused, and that the
+//! project id never shows in an error.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -43,9 +44,9 @@ fn elevation(x: usize, y: usize) -> i64 {
     if (x + y) % 19 == 0 { 2147483647 } else { 500 + (x * 37 + y * 11) as i64 % 2500 }
 }
 
-/// The days the server has: Terra every day but two, Aqua every other day.
+/// The days the server has: Terra every day but two, up to its last one, Aqua every other day.
 fn has(aqua: bool, d: i64) -> bool {
-    if aqua { d % 2 == 0 } else { (d - day(2020, 1, 1)) % 9 != 4 }
+    if aqua { d % 2 == 0 } else { (d - day(2020, 1, 1)) % 9 != 4 && d <= day(2026, 12, 1) }
 }
 
 fn npy(fields: &[(String, &str)], h: usize, w: usize, data: &[u8]) -> Vec<u8> {
@@ -75,8 +76,9 @@ fn find_all<'a>(v: &'a Value, name: &str, out: &mut Vec<&'a Value>) {
     }
 }
 
-/// The stand-in server. Returns its address and the request bodies it saw.
-fn serve(latest: i64, bounds: [f64; 4]) -> (String, Arc<Mutex<Vec<String>>>) {
+/// The stand-in server, whose newest images are of the days `latest` (Terra, Aqua). Returns its
+/// address and the request bodies it saw.
+fn serve(latest: [i64; 2], bounds: [f64; 4]) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -157,7 +159,7 @@ fn typed(node: &Value) -> Result<(), String> {
     }
 }
 
-fn answer(path: &str, auth: &str, body: &str, latest: i64, [x0, y0, x1, y1]: [f64; 4]) -> (&'static str, Vec<u8>) {
+fn answer(path: &str, auth: &str, body: &str, latest: [i64; 2], [x0, y0, x1, y1]: [f64; 4]) -> (&'static str, Vec<u8>) {
     if auth != "Authorization: Bearer token-abc" || !path.starts_with(&format!("/v1/projects/{PROJECT}/")) {
         // like Google's: the project number first, then the project asked for, from character 295 on
         let asked = path.strip_prefix("/v1/projects/").and_then(|p| p.split('/').next()).unwrap_or("");
@@ -173,12 +175,15 @@ fn answer(path: &str, auth: &str, body: &str, latest: i64, [x0, y0, x1, y1]: [f6
     if path.ends_with("value:compute") {
         let mut found = Vec::new();
         find_all(e, "Element.get", &mut found);
-        if found.first().is_some_and(|f| *f == &e["values"]["0"]["functionInvocationValue"]) {
-            return ("200 OK", json!({"result": latest}).to_string().into_bytes()); // the latest day alone
-        }
         if !found.is_empty() {
-            let ring = json!([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]);
-            return ("200 OK", json!({"result": [latest, {"type": "Polygon", "coordinates": [ring]}]}).to_string().into_bytes());
+            // the newest image of Terra, that of Aqua, and the bounds when they are asked for too
+            let asked: Vec<bool> = found.iter().map(|f| f.to_string().contains("MYD")).collect();
+            assert_eq!(asked, [false, true]);
+            let mut out: Vec<Value> = latest.iter().map(|d| json!(d * DAY_MS + 3_600_000)).collect();
+            if e["values"]["0"]["arrayValue"]["values"].as_array().unwrap().len() > 2 {
+                out.push(json!({"type": "Polygon", "coordinates": [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]]}));
+            }
+            return ("200 OK", json!({"result": out}).to_string().into_bytes());
         }
         let props = |item: &Value| -> Value {
             let mut filters = Vec::new();
@@ -194,6 +199,9 @@ fn answer(path: &str, auth: &str, body: &str, latest: i64, [x0, y0, x1, y1]: [f6
         };
         // Terra's images, the scale, then Aqua's images
         let items = e["values"]["0"]["arrayValue"]["values"].as_array().unwrap();
+        // the grid is read from an image there is
+        let first = props(&items[1]);
+        assert!(!first[0].as_array().unwrap().is_empty(), "the scale of no image");
         let mut out = vec![props(&items[0]), json!(SCALE)];
         if items.len() > 2 {
             out.push(props(&items[2]));
@@ -357,32 +365,42 @@ fn shapefile_at(dir: &Path, k: f64, at: [f64; 2]) -> PathBuf {
 
 #[test]
 fn earth_source_against_a_stand_in_server() {
-    check([-7.9, 30.8, -7.2, 31.25], 1.0, "2020-04-30", "small");
+    // the end is after the latest image: clamped to its date, which is then left out. Aqua's newest
+    // day says nothing while Terra goes on
+    check([-7.9, 30.8, -7.2, 31.25], 1.0, ["2020-01-01", "2020-04-30"], [day(2020, 3, 20), day(2020, 3, 26)], [day(2020, 1, 1), day(2020, 3, 19)], "small");
+}
+
+/// After Terra's last day the series goes on with the days of Aqua's images (here every other
+/// day: 3, 5 ... 21 December), up to the day before its newest.
+#[test]
+fn earth_source_after_terras_last_day() {
+    let newest = [day(2026, 12, 1), day(2026, 12, 22)];
+    check([-7.9, 30.8, -7.2, 31.25], 1.0, ["2026-10-20", "2027-02-01"], newest, [day(2026, 10, 20), day(2026, 12, 21)], "across");
+    check([-7.9, 30.8, -7.2, 31.25], 1.0, ["2026-12-05", "2026-12-20"], newest, [day(2026, 12, 5), day(2026, 12, 19)], "after");
 }
 
 /// A grid of 2 x 2 tiles and several requests per window.
 #[test]
 fn earth_source_on_several_tiles() {
-    check([-11.0, 28.5, -5.0, 31.5], 8.0, "2020-01-20", "tiles");
+    check([-11.0, 28.5, -5.0, 31.5], 8.0, ["2020-01-01", "2020-01-20"], [day(2020, 3, 20); 2], [day(2020, 1, 1), day(2020, 1, 19)], "tiles");
 }
 
-fn check(bounds: [f64; 4], k: f64, end: &str, label: &str) {
+/// A run from `start` to `end` on a server with the newest images `latest` (Terra, Aqua): its first
+/// and last day are `ends`.
+fn check(bounds: [f64; 4], k: f64, [start, end]: [&str; 2], latest: [i64; 2], ends: [i64; 2], label: &str) {
     let dir = std::env::temp_dir().join(format!("snowee-{}-{label}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let shp = shapefile(&dir, k);
-    let latest = day(2020, 3, 20) * DAY_MS + 3_600_000;
     let (url, seen) = serve(latest, bounds);
 
-    // the end is after the latest image: clamped to its date, which is then left out
-    let ask = Ask { shapefile: &shp, start: "2020-01-01", end };
+    let ask = Ask { shapefile: &shp, start, end };
     let earth = Earth::open(&ask, Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).unwrap();
-    assert_eq!(latest_day(&Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).unwrap(), day(2020, 3, 20), "the latest day alone");
+    let newest = if latest[0] < day(2026, 12, 1) { latest[0] } else { latest[1] };
+    assert_eq!(latest_day(&Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).unwrap(), newest, "the latest day alone");
     let scale = SCALE * 0.00001;
     let (nx, ny) = (((bounds[2] - bounds[0]) / scale).round_ties_even() as usize, ((bounds[3] - bounds[1]) / scale).round_ties_even() as usize);
     assert_eq!((earth.lon().len(), earth.lat().len()), (nx, ny));
-    if end == "2020-04-30" {
-        assert_eq!(earth.days(), (day(2020, 1, 1), day(2020, 3, 19)), "the end clamp");
-    }
+    assert_eq!(earth.days(), (ends[0], ends[1]), "the first and the last day");
     assert!(earth.has_aqua());
     // coordinates: lon west to east, lat north to south, as the server computed them
     assert_eq!(earth.lon()[0], bounds[0] + scale * 0.5);
@@ -436,7 +454,7 @@ fn check(bounds: [f64; 4], k: f64, end: &str, label: &str) {
     let starts = |d: i64| log.iter().any(|r| r.contains(&format!("\"constantValue\":{}", d * DAY_MS)));
     // the end clamp is checked on the days above: the listing asks up to the end given, then drops
     // the images from the latest date on
-    assert!(starts(day(2020, 1, 1)), "filterDate(start, end)");
+    assert!(starts(ends[0]), "filterDate(start, end)");
     drop(log); // the server takes this lock for every request
 
     // errors from the server never show the project id
@@ -491,7 +509,7 @@ fn regions_without_a_pixel_to_fill() {
         std::fs::create_dir_all(&dir).unwrap();
         let shp = shapefile_at(&dir, k, at);
         let bounds = [at[0] - 0.35 * k, at[1] - 0.2 * k, at[0] + 0.35 * k, at[1] + 0.25 * k];
-        let (url, _) = serve(day(2020, 3, 20) * DAY_MS, bounds);
+        let (url, _) = serve([day(2020, 3, 20); 2], bounds);
         let ask = Ask { shapefile: &shp, start: "2020-01-01", end: "2020-02-15" };
         let refused = Earth::open(&ask, Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(refused.contains(said), "{label}: {refused:?}");
@@ -509,7 +527,7 @@ fn a_whole_run_from_the_stand_in_server() {
     std::fs::create_dir_all(&dir).unwrap();
     let shp = shapefile(&dir, 1.0);
     let bounds = [-8.0, 31.0, -7.5, 31.4];
-    let (url, _) = serve(day(2020, 3, 20) * DAY_MS, bounds);
+    let (url, _) = serve([day(2020, 3, 20); 2], bounds);
     let ask = Ask { shapefile: &shp, start: "2020-01-01", end: "2020-02-15" };
     let earth = Earth::open(&ask, Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).unwrap();
     let last = Mutex::new(None);
@@ -554,7 +572,7 @@ fn a_run_stopped_and_resumed() {
     let dir = std::env::temp_dir().join(format!("snowee-{}-resume", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let shp = shapefile(&dir, 1.0);
-    let (url, _) = serve(day(2020, 3, 20) * DAY_MS, [-8.0, 31.0, -7.5, 31.4]);
+    let (url, _) = serve([day(2020, 3, 20); 2], [-8.0, 31.0, -7.5, 31.4]);
     let ask = Ask { shapefile: &shp, start: "2020-01-01", end: "2020-03-19" };
     let go = |name: &str, resume: bool, stop_at: usize| -> bool {
         let earth = Earth::open(&ask, Client::at(&url, PROJECT, Box::new(Fixed)).unwrap()).unwrap();

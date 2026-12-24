@@ -18,7 +18,7 @@ Earth Engine reprojects the data to the coordinate system you ask for and limits
 
 The SRTM elevation covers the land between 56° S and 60° N. A pixel beyond these latitudes has no elevation, and SnowMapPy gives it no value.
 
-MODIS Terra data start on 2000-02-24 and Aqua data on 2002-07-04; before 2002-07-04 the run uses Terra only. A start date before 2000-02-24 is moved to that day, and an end date after the latest available image is moved back to it.
+MODIS Terra data run from 2000-02-24 to 2026-12-01, and Aqua data start on 2002-07-04; before 2002-07-04 the run uses Terra only, and after 2026-12-01 Aqua only. A start date before 2000-02-24 is moved to that day, and an end date after the latest available image is moved back to it.
 
 To use Earth Engine, SnowMapPy needs two things from you:
 
